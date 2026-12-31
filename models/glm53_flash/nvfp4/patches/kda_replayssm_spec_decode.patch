@@ -1,0 +1,17 @@
+--- a/kda_replayssm_spec_decode.py
++++ b/kda_replayssm_spec_decode.py
+@@ -339,7 +339,13 @@
+         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
+         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
+         SEPARATE_RING_INDEX=ring_indices is not None,
+-        num_warps=1,
++        num_warps=(
++            4
++            if checkpoint_state.is_cuda
++            and torch.cuda.get_device_capability(checkpoint_state.device) == (12, 0)
++            and num_k_heads == HV == 8 and K == V == 128 and 1 <= B <= 64
++            else 1
++        ),
+         num_stages=3,
+     )
+ 

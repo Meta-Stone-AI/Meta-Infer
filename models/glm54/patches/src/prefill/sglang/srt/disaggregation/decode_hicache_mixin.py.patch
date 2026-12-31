@@ -1,0 +1,15 @@
+--- a/sglang/srt/disaggregation/decode_hicache_mixin.py
++++ b/sglang/srt/disaggregation/decode_hicache_mixin.py
+@@ -368,6 +368,12 @@
+             decode_req.hicache_restored_kv_indices,
+         )
+         req.prefix_len = prefix_match.decode_prefix_len
++        if prefix_match.l2_host_hit_length and getattr(self, "tp_rank", 0) == 0:
++            logger.info(
++                "GLM54_HC D_RESTORE host=%d device=%d",
++                prefix_match.l2_host_hit_length,
++                prefix_match.l1_prefix_len,
++            )
+         req.last_node = restore_lock.node
+         req.lock = restore_lock
+         # Prevent abort cleanup from releasing the transferred lock.

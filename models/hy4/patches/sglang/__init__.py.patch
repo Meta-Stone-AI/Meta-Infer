@@ -1,0 +1,26 @@
+--- a/__init__.py
++++ b/__init__.py
+@@ -1,4 +1,5 @@
+ """SGLang public API."""
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import platform as _platform
+ import sys as _sys
+@@ -8,11 +9,17 @@
+ # sglang.srt.environ must run before anything imports torch or FlashInfer:
+ # those claim these cache dirs early, and the first value set is the one that
+ # sticks. Safe here -- environ has no heavy dependency (no torch).
++if _mi_hy4:
++    from sglang.srt.environ import (
++        keep_triton_blackwell_ptxas as _keep_triton_blackwell_ptxas,
++    )
+ from sglang.srt.environ import (
+     redirect_third_party_caches as _redirect_third_party_caches,
+ )
+ 
+ _redirect_third_party_caches()
++if _mi_hy4:
++    _keep_triton_blackwell_ptxas()
+ 
+ from sglang._logging_once import install_logging_once as _install_logging_once
+ 

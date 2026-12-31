@@ -1,0 +1,54 @@
+--- a/sglang/srt/disaggregation/common/conn.py
++++ b/sglang/srt/disaggregation/common/conn.py
+@@ -2465,13 +2465,15 @@
+                 "Prefill reported invalid pipeline stage attention TP widths: "
+                 f"stages={widths}, prefill pp_size={info.pp_size}."
+             )
+-        # Every stage rank then serves exactly one decode rank per request, the
+-        # count each prefill rank waits for; a remainder would leave ranks unmapped.
++        # A narrower MLA stage sends to TP_decode // TP_stage peers.
++        # Carry this count per stage in both the bootstrap and transfer frames.
++        allow_fanout = self.is_mla_backend and self.transfer_backend == "mooncake" and self.dcp_size in (4, 8)
+         if self.attn_tp_size <= 0 or any(
+-            w < self.attn_tp_size or w % self.attn_tp_size for w in widths
++            (not allow_fanout or self.attn_tp_size % w) if w < self.attn_tp_size else w % self.attn_tp_size
++            for w in widths
+         ):
+             raise RuntimeError(
+-                "Each prefill stage's attention TP width must be a multiple of the "
++                "Each prefill stage needs compatible integral fan-out or a multiple of the "
+                 f"decode attention TP when the stages differ: decode={self.attn_tp_size}, "
+                 f"stages={widths}, prefill pp_size={info.pp_size}."
+             )
+@@ -3744,7 +3746,7 @@
+                                 room=self.bootstrap_room,
+                                 host=self.kv_mgr.local_ip,
+                                 port=self.kv_mgr.rank_port,
+-                                required_dst_info_num=self.required_dst_info_num,
++                                required_dst_info_num=self._dst_count_for_stage(info),
+                             )
+                         )
+                     )
+@@ -3794,6 +3796,13 @@
+         return sorted(
+             {r for ranks in self.target_tp_ranks_by_pp.values() for r in ranks}
+         )
++
++    def _dst_count_for_stage(self, endpoint: dict) -> int:
++        widths = self.prefill_info.stage_attn_tp_sizes
++        if widths is None:
++            return self.required_dst_info_num
++        width = widths[endpoint["pp_rank"]]
++        return max(1, self.kv_mgr.attn_tp_size // width)
+ 
+     def _connects_to(self, tp_rank: int, pp_rank: int) -> bool:
+         return (
+@@ -4087,7 +4096,7 @@
+             message = self.kv_mgr.build_transfer_frames(
+                 version=self.wire_version,
+                 bootstrap_room=self.bootstrap_room,
+-                required_dst_info_num=self.required_dst_info_num,
++                required_dst_info_num=self._dst_count_for_stage(bootstrap_info),
+                 kv_indices=kv_indices,
+                 aux_index=aux_index,
+                 state_indices=state_indices,

@@ -1,0 +1,11 @@
+--- a/srt/entrypoints/openai/serving_completions.py
++++ b/srt/entrypoints/openai/serving_completions.py
+@@ -192,7 +192,7 @@
+                 request.response_format.model_dump(by_alias=True)
+             )
+ 
+-        return sampling_params
++        return self._resolve_speculative_sampling_defaults(request, sampling_params)
+ 
+     async def _handle_streaming_request(
+         self,

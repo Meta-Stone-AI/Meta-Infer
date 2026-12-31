@@ -1,0 +1,12 @@
+--- a/fused_moe.py
++++ b/fused_moe.py
+@@ -1493,3 +1493,9 @@
+ _metainfer_hook=_metainfer_util.module_from_spec(_metainfer_spec)
+ _metainfer_spec.loader.exec_module(_metainfer_hook)
+ _metainfer_hook.install(globals())
++
++# Low-M TMA kernel.
++import sys as _lowm_sys
++_lowm_sys.path.insert(0,'/opt/meta-infer/glm_flash')
++from lowm_tma import install as _lowm_install
++_lowm_install(globals())

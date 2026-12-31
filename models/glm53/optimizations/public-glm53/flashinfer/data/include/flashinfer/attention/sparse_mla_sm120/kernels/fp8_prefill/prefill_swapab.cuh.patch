@@ -1,0 +1,64 @@
+--- a/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_swapab.cuh
++++ b/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_swapab.cuh
+@@ -30,6 +30,7 @@
+ 
+ #include "../../arch/matrix_memory.cuh"
+ #include "../../arch/mma_sm120.cuh"
++#include "../../common/glm_fp4_staging.cuh"
+ #include "../../common/lse.cuh"
+ #include "../../compute/online_softmax.cuh"
+ #include "../../compute/q_stage.cuh"
+@@ -72,13 +73,23 @@
+   static_assert(BI <= IO_THREADS, "per-thread index staging assumes one candidate per IO thread");
+   static_assert(STRIDE <= SPARSE_MLA_ZERO_ROW_BYTES);
+ 
+-  if (io_tid == 0) flashinfer::sparse_mla_sm120::pipeline::BulkReady::expect(mbar, BI * STRIDE);
++  using namespace flashinfer::sparse_mla_sm120;
++  const bool fp4 = MT == ModelType::GLM_NSA && row_stride_bytes == GLM_FP4_ROW_BYTES;
++  if (io_tid == 0) pipeline::BulkReady::expect(mbar, BI * (fp4 ? GLM_FP4_ROW_BYTES : STRIDE));
+   if (io_tid >= BI) return;
+ 
+   // The smem row packs the payload only (KV_STRIDE); the gmem row advance is
+   // the validated row stride, which may be wider than the payload.
+   const uint8_t* src = idx >= 0 ? kv_ptr + (size_t)idx * row_stride_bytes : sparse_mla_zero_row;
+-  cp_async_bulk_g2s_l2hint(dst + io_tid * STRIDE, src, STRIDE, mbar, cache_policy);
++  uint8_t* dst_row = dst + io_tid * STRIDE;
++  if (fp4) {
++    cp_async_bulk_g2s_l2hint(dst_row, src, GLM_FP4_ROPE_OFFSET, mbar, cache_policy);
++    constexpr int ROPE_DST = KVCacheTraits<MT>::KV_ROPE_GMEM_OFFSET;
++    cp_async_bulk_g2s_l2hint(dst_row + ROPE_DST, src + GLM_FP4_ROPE_OFFSET,
++                             GLM_FP4_ROW_BYTES - GLM_FP4_ROPE_OFFSET, mbar, cache_policy);
++  } else {
++    cp_async_bulk_g2s_l2hint(dst_row, src, STRIDE, mbar, cache_policy);
++  }
+ }
+ 
+ // Warm L2 for a tile gathered one iteration later; addressing matches
+@@ -90,7 +101,10 @@
+                                                            uint64_t cache_policy) {
+   constexpr int STRIDE = SmemLayoutSwapAB<MT>::KV_STRIDE;
+   if (io_tid >= BI || idx < 0) return;
+-  cp_async_bulk_prefetch_l2_hint(kv_ptr + (size_t)idx * row_stride_bytes, STRIDE, cache_policy);
++  constexpr int FP4_ROW_BYTES = flashinfer::sparse_mla_sm120::GLM_FP4_ROW_BYTES;
++  const int bytes = MT == ModelType::GLM_NSA && row_stride_bytes == FP4_ROW_BYTES
++                        ? FP4_ROW_BYTES : STRIDE;
++  cp_async_bulk_prefetch_l2_hint(kv_ptr + (size_t)idx * row_stride_bytes, bytes, cache_policy);
+ }
+ 
+ template <ModelType MT, int NUM_HEADS>
+@@ -211,7 +225,14 @@
+     for (int ti = 0; ti < actual_ni; ti++) {
+       const int buf = ti & 1;
+       Ring::Ready::wait(sm.mbar_kv + buf, kv_phase);
+-      const uint8_t* kv_smem = sm.kv_bufs[0] + buf * L::SMEM_KV_BUF;
++      uint8_t* kv_smem = sm.kv_bufs[0] + buf * L::SMEM_KV_BUF;
++      if constexpr (MT == ModelType::GLM_NSA) {
++        using namespace flashinfer::sparse_mla_sm120;
++        if (cold.kv_stride_bytes == GLM_FP4_ROW_BYTES) {
++          expand_glm_fp4_rows<BI, MATH_THREADS, L::KV_STRIDE>(kv_smem, threadIdx.x);
++          bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
++        }
++      }
+       const int32_t* ib = idx_base + ti * BI;
+       auto kv_scale = [&](int slot) {
+         return reinterpret_cast<const float*>(kv_smem + (size_t)slot * L::KV_STRIDE + KV::D_NOPE);

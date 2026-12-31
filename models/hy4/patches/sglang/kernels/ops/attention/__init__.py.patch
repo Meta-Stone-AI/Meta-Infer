@@ -1,0 +1,23 @@
+--- a/kernels/ops/attention/__init__.py
++++ b/kernels/ops/attention/__init__.py
+@@ -7,6 +7,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from typing import TYPE_CHECKING
+ 
+@@ -767,3 +768,12 @@
+         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+     )
+ )
++if _mi_hy4:
++    register_kernel(
++        KernelSpec(
++            op="attention.build_dfly_sparse_indices_stacked",
++            backend=KernelBackend.TRITON,
++            target="sglang.kernels.ops.attention.dfly:build_dfly_sparse_indices_stacked",
++            capabilities=CUDA_ONLY,
++        )
++    )

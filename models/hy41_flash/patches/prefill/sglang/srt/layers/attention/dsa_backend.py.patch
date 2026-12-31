@@ -1,0 +1,307 @@
+--- a/srt/layers/attention/dsa_backend.py
++++ b/srt/layers/attention/dsa_backend.py
+@@ -170,6 +170,23 @@
+         return k_nope, k_pe
+     strategy = get_cp_strategy()
+     assert strategy is not None
++    # The native SM120 path consumes only the stored cache. Pass local rows
++    # down to the packed writer instead of gathering BF16 and quantizing 4x.
++    from sglang.srt.model_executor.forward_context import get_attn_backend
++    backend=get_attn_backend()
++    n=k_nope.size(0)
++    meta=forward_batch.attn_cp_metadata
++    if (getattr(backend,"hy4_fp8",False) and strategy.cp_size==2
++            and n in (1632,3264,4096) and meta.gather_index is None
++            and int(meta.total_seq_lens)==2*n and list(map(int,meta.per_rank_actual_token))==[n]*2
++            and k_nope.shape==(n,1,512) and k_pe is not None and k_pe.shape==(n,1,64)
++            and k_nope.dtype==k_pe.dtype==torch.bfloat16
++            and forward_batch.out_cache_loc.numel()==2*n):
++        view=backend.kv_layers.layer(attn_mla.attn_mqa.layer_id).view
++        import os
++        if (os.getenv("METAINFER_HY41_FLASH_PACK_KV","0")=="1" and getattr(view,"dsa_kv_cache_store_fp8",False)
++                and hasattr(view,"_write_mla_kv_buffer") and hasattr(view,"kv_scale_ue8m0")):
++            return k_nope,k_pe
+     return strategy.materialize_full_mla_kv(
+         forward_batch,
+         attn_mla.attn_mqa,
+@@ -1035,6 +1052,20 @@
+         else:
+             self.device_capability = torch.cuda.get_device_capability()
+         self.device_sm_major = self.device_capability[0]
++        import os
++        self.hy4_tuned = (
++            os.getenv("METAINFER_HY41_FLASH_SM120_PREFILL") == "1"
++            and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
++            and self.device_capability == (12, 0)
++            and self.dsa_prefill_impl == self.dsa_decode_impl == "flashmla_sparse"
++            and not self.dsa_shards_index_k and self.hisparse_coordinator is None
++        )
++        self.hy4_fp8 = self.hy4_tuned and model_runner.kv_cache_dtype == torch.float8_e4m3fn
++        if self.hy4_fp8:
++            if not self.dsa_kv_cache_store_fp8 or self.kv_cache_dim != 656:
++                raise RuntimeError("HY4 SM120 requires packed 656-byte FP8 KV rows")
++            self.supports_mha_one_shot = False
++        self.hy4_seen = set()
+         self.kv_cache_dtype = model_runner.kv_cache_dtype
+         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
+             self.device_sm_major,
+@@ -2998,9 +3029,9 @@
+                 else:
+                     kv_cache = _cat([k, k_rope], dim=-1)
+ 
+-            if q_rope is not None:
+-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+             if dsa_impl == "triton_sparse_mla":
++                if q_rope is not None:
++                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                 return self._forward_triton_sparse_mla(
+                     q_all=q_all,
+                     kv_cache=kv_cache,
+@@ -3018,6 +3049,7 @@
+                 topk_length=metadata.dsa_cache_seqlens_int32,
+                 attn_sink=attn_sink,
+                 allow_small_heads=True,
++                q_parts=(q_nope, q_rope) if q_rope is not None else None,
+             )
+         elif dsa_impl == "flashinfer_sparse_mla":
+             if q_rope is not None:
+@@ -3215,8 +3247,17 @@
+             )
+ 
+         if dsa_impl == "flashmla_sparse":
+-            if q_rope is not None:
+-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
++            if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
++                return self._forward_triton_sink_decode(
++                    q_nope=q_nope,
++                    q_rope=q_rope,
++                    kv_cache=kv_cache,
++                    page_table_1=page_table_1,
++                    sm_scale=layer.scaling,
++                    v_head_dim=layer.v_head_dim,
++                    topk_length=metadata.dsa_cache_seqlens_int32,
++                    attn_sink=attn_sink,
++                )
+             return self._forward_flashmla_sparse(
+                 q_all=q_all,
+                 kv_cache=kv_cache,
+@@ -3225,6 +3266,7 @@
+                 v_head_dim=layer.v_head_dim,
+                 topk_length=metadata.dsa_cache_seqlens_int32,
+                 attn_sink=attn_sink,
++                q_parts=(q_nope, q_rope) if q_rope is not None else None,
+             )
+         elif dsa_impl == "flashinfer_sparse_mla":
+             if q_all is None:
+@@ -3409,23 +3451,48 @@
+         topk_length: Optional[torch.Tensor] = None,
+         attn_sink: Optional[torch.Tensor] = None,
+         allow_small_heads: bool = False,
++        q_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+     ) -> torch.Tensor:
++        """`q_parts` (q_nope, q_rope) replaces `q_all`: the concatenation is then
++        written straight into the head-padded query when padding is needed."""
++        # FlashMLA's sparse BF16 kernel is unavailable on SM120. Each query
++        # row already has its causal KV indices, including during prefill.
++        if (
++            self.device_capability == (12, 0)
++            and attn_sink is not None
++            and (kv_cache.dtype == torch.bfloat16 or self.hy4_fp8)
++        ):
++            if q_parts is None:
++                q_parts = (q_all[..., :v_head_dim], q_all[..., v_head_dim:])
++            return self._forward_triton_sink_decode(
++                *q_parts, kv_cache, page_table_1, sm_scale, v_head_dim,
++                topk_length, attn_sink,
++            )
++
+         # FlashMLA sparse kernels are instantiated at 64 heads (Hopper and
+         # Blackwell) and 128 heads (Blackwell); with TP the local head count may
+         # be smaller (e.g., 64 // 4 = 16) and is padded up.
+-        num_tokens, num_heads, head_dim = q_all.shape
++        if q_parts is not None:
++            num_tokens, num_heads = q_parts[0].shape[:2]
++            head_dim = q_parts[0].shape[-1] + q_parts[1].shape[-1]
++            q_dtype = q_parts[0].dtype
++        else:
++            num_tokens, num_heads, head_dim = q_all.shape
++            q_dtype = q_all.dtype
+         use_small_heads = (
+             allow_small_heads
+             and self.sparse_prefill_small_heads
+             and 0 < num_heads <= 32
+             and head_dim in (512, 576)
+             and kv_cache.dtype == torch.bfloat16
+-            and q_all.dtype == torch.bfloat16
++            and q_dtype == torch.bfloat16
+             and v_head_dim == 512
+             and page_table_1.shape[-1] >= 128
+             and page_table_1.shape[-1] % 64 == 0
+         )
+ 
++        # The compact kernel computes 8 or 32 heads out of a Q64 tile.
++        active_heads = 8 if num_heads <= 8 else 32
+         # Compact calls use Q64; native calls retain their existing padding.
+         required_padding = (
+             64 if use_small_heads else (128 if self.device_sm_major >= 10 else 64)
+@@ -3439,11 +3506,31 @@
+                 f"TP size may be too large for this model."
+             )
+ 
+-            # Pad q to required size
+-            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
+-            q_padded[:, :num_heads, :] = q_all
++            device = (q_parts[0] if q_parts is not None else q_all).device
++            if use_small_heads:
++                # The compact kernel reads only the first `active_heads` heads,
++                # so zero just the gap up to them instead of all 64.
++                q_padded = torch.empty(
++                    (num_tokens, required_padding, head_dim),
++                    dtype=q_dtype,
++                    device=device,
++                )
++                if active_heads > num_heads:
++                    q_padded[:, num_heads:active_heads, :].zero_()
++            else:
++                q_padded = torch.zeros(
++                    (num_tokens, required_padding, head_dim),
++                    dtype=q_dtype,
++                    device=device,
++                )
++            if q_parts is not None:
++                concat_mla_absorb_q_general(*q_parts, out=q_padded[:, :num_heads, :])
++            else:
++                q_padded[:, :num_heads, :] = q_all
+             q_input = q_padded
+         else:
++            if q_parts is not None:
++                q_all = concat_mla_absorb_q_general(*q_parts)
+             q_input = q_all
+ 
+         sink_input = attn_sink
+@@ -3469,6 +3556,14 @@
+             # helpers keep them aligned); fall back to full-width compute if
+             # they ever diverge.
+             topk_length = None
++        if (
++            topk_length is not None
++            and self.dsa_index_topk is not None
++            and page_table_1.shape[-1] < self.dsa_index_topk
++        ):
++            # A narrower selection (e.g. a sliding window) holds at most its
++            # width of valid indices; don't scan past it.
++            topk_length = topk_length.clamp(max=page_table_1.shape[-1])
+ 
+         if use_small_heads:
+             o, _, _ = self._call_flash_mla_sparse_fwd_small_heads(
+@@ -3476,7 +3571,7 @@
+                 kv_cache,
+                 indices_input,
+                 sm_scale,
+-                8 if num_heads <= 8 else 32,
++                active_heads,
+                 sink_input,
+                 topk_length,
+             )
+@@ -4207,6 +4302,92 @@
+             d_v=v_head_dim,
+         ).squeeze(0)
+ 
++    # Decode rows x selection width up to which the Triton split-K kernel beats
++    # FlashMLA's head-padded sparse kernel for sink models with few local heads
++    # (B300: 4 heads x 2048 at bs 32 is 20.4 vs 32.3 us; 8 x 512 at bs 64 is
++    # 13.7 vs 16.9 us; 4 x 2048 at bs 64 is 42.1 vs 40.5 us).
++    _TRITON_SINK_DECODE_MAX_WORK = 64 * 1024
++
++    def _use_triton_sink_decode(self, q_nope, kv_cache, page_table_1, attn_sink):
++        return (
++            attn_sink is not None
++            and _is_cuda
++            and q_nope.shape[1] <= 16
++            and q_nope.dtype == torch.bfloat16
++            and (kv_cache.dtype == torch.bfloat16 or self.hy4_fp8)
++            and q_nope.shape[0] * page_table_1.shape[-1]
++            <= self._TRITON_SINK_DECODE_MAX_WORK
++        )
++
++    def _forward_triton_sink_decode(
++        self,
++        q_nope: torch.Tensor,
++        q_rope: torch.Tensor,
++        kv_cache: torch.Tensor,
++        page_table_1: torch.Tensor,
++        sm_scale: float,
++        v_head_dim: int,
++        topk_length: Optional[torch.Tensor],
++        attn_sink: torch.Tensor,
++    ) -> torch.Tensor:
++        from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
++            triton_sparse_mla_decode_splitk,
++        )
++
++        rows, width = page_table_1.shape
++        if topk_length is not None and topk_length.shape[0] == rows:
++            lengths = topk_length.clamp(max=width).to(torch.int32)
++        else:
++            lengths = None
++        stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
++        if self.hy4_tuned:
++            if self.hy4_fp8:
++                assert kv_cache.dtype in (torch.float8_e4m3fn, torch.uint8) and kv_cache.size(-1)==656
++                kv_cache = kv_cache.view(torch.float8_e4m3fn)
++            h = q_nope.size(1)
++            direct = (rows >= 512 and (h,width) in ((32,2048),(64,512))
++                      and q_nope.dtype == q_rope.dtype == torch.bfloat16
++                      and q_nope.stride(-1) == q_rope.stride(-1) == 1
++                      and q_nope.size(-1) == v_head_dim == 512 and q_rope.size(-1) == 64
++                      and kv_cache.is_contiguous() and kv_cache.numel() < 2**31
++                      and rows * h * v_head_dim < 2**31 and rows * width < 2**31
++                      and all(rows*x.stride(0)+h*x.stride(1)+512 < 2**31 for x in (q_nope,q_rope))
++                      and page_table_1.dtype == torch.int32 and attn_sink.is_contiguous()
++                      and attn_sink.shape == (h,) and attn_sink.dtype == torch.float32)
++            tag=(h,width,direct)
++            if tag not in self.hy4_seen:
++                self.hy4_seen.add(tag)
++                logging.getLogger(__name__).debug("HY4_MLA %s", (tag, "prefill_native", direct and self.hy4_fp8,rows,kv_cache.shape,kv_cache.dtype,"packed",self.hy4_fp8,))
++            if direct:
++                from sglang.kernels.ops.attention.dsa.hy4_prefill import launch
++                if self.hy4_fp8:
++                    from sglang.kernels.ops.attention.dsa.hy4_native import launch
++                cfg = (32,32,4,2,True)
++                return launch(q_nope,q_rope,kv_cache,page_table_1.contiguous(),lengths,attn_sink,sm_scale,cfg)[0]
++        if self.hy4_fp8 and (h, width) in ((8, 2048), (8, 2176), (16, 512)):
++            from sglang.kernels.ops.attention.dsa.hy4_decode import eligible, launch_decode
++            if eligible(q_nope, q_rope, kv_cache, page_table_1, lengths, attn_sink):
++                workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
++                out, _, splits = launch_decode(q_nope, q_rope, kv_cache, page_table_1,
++                                              lengths, attn_sink, sm_scale, workspace)
++                key = ("decode", h, width, rows, splits)
++                if key not in self.hy4_seen:
++                    self.hy4_seen.add(key)
++                    logging.getLogger(__name__).debug("HY4_FP8_DECODE %s", (h, width, rows, splits,))
++                return out
++        workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
++        return triton_sparse_mla_decode_splitk(
++            q_nope=q_nope,
++            q_rope=q_rope,
++            kv=kv_cache,
++            indices=page_table_1.unsqueeze(1),
++            sm_scale=sm_scale,
++            d_v=v_head_dim,
++            workspace=workspace,
++            lengths=lengths,
++            attn_sink=attn_sink,
++        ).squeeze(0)
++
+     def _forward_triton_decode(
+         self,
+         q_nope: torch.Tensor,
+@@ -5101,6 +5282,8 @@
+         SGLANG_DSA_FUSE_TOPK controls whether to fuse the topk transform into the topk kernel.
+         This method is used to select the topk transform method which can be fused or unfused.
+         """
++        if self.hy4_fp8:
++            return TopkTransformMethod.PAGED
+         if (
+             # disable for MTP
+             (

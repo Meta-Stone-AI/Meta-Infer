@@ -1,0 +1,27 @@
+--- a/dfly_worker_v2.py
++++ b/dfly_worker_v2.py
+@@ -967,14 +967,21 @@
+                     f"target {geometry[1]}"
+                 )
+             key_buffer = pool.get_key_buffer(target_id)
+-            packed_fp8 = (
++            packed_mla = (
+                 os.getenv("HY4_EXPERIMENTAL_DFLY_FP8") == "1"
+                 and pool.dtype == torch.float8_e4m3fn
+-                and key_buffer.element_size() == 1 and key_buffer.shape[-1] == 656
++                and key_buffer.element_size() == 1
++                and (
++                    key_buffer.shape[-1] == 656
++                    or (
++                        key_buffer.shape[-1] == 432
++                        and os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") == "1"
++                    )
++                )
+                 and self.model_runner.attn_backend.dsa_decode_impl == "triton"
+                 and torch.cuda.get_device_capability() == (12, 0)
+             )
+-            if key_buffer.dtype != torch.bfloat16 and not packed_fp8:
++            if key_buffer.dtype != torch.bfloat16 and not packed_mla:
+                 raise ValueError(
+                     f"DFLY writes BF16 MLA KV into target layer {target_id}, "
+                     f"whose cache is {key_buffer.dtype}"

@@ -1,0 +1,20 @@
+--- a/kda_backend.py
++++ b/kda_backend.py
+@@ -1619,7 +1619,16 @@
+ 
+         seq_len, dim = mixed_qkv.shape
+         batch_size = seq_len // draft_token_num
+-        if replayssm_on and (
++        sm120_replay = (
++            replayssm_on
++            and mixed_qkv.is_cuda
++            and torch.cuda.get_device_capability(mixed_qkv.device) == (12, 0)
++            and 1 <= batch_size <= 64
++            and draft_token_num == 4
++            and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads == 8
++            and layer.head_k_dim == layer.head_v_dim == 128
++        )
++        if replayssm_on and not sm120_replay and (
+             batch_size != 1 or not (get_platform().is_sm90 or get_platform().is_sm100)
+         ):
+             # The runtime still uses BV=4, not the benchmark's best-BV sweep:

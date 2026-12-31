@@ -1,0 +1,137 @@
+--- a/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from enum import Enum, IntEnum, auto
+ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+@@ -6,6 +7,9 @@
+ import torch
+ 
+ from sglang.srt.environ import envs
++if not _mi_hy4:
++    from sglang.srt.layers.attention.glm53_prefill import TOPK_PAGE_VIEW, singleton_page_table_view
++    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+ from sglang.srt.runtime_context import get_exec, get_spec
+ 
+ if TYPE_CHECKING:
+@@ -192,41 +196,87 @@
+         # dispatched to v2 above.
+         assert attn_metadata.page_table_1 is not None
+ 
+-        if self.is_sgl_kernel():
+-            from sgl_kernel import (
+-                fast_topk_transform_fused,
+-                fast_topk_transform_ragged_fused,
+-            )
+-
+-            if topk_transform_method == TopkTransformMethod.PAGED:
+-                page_table_size_1 = (
+-                    attn_metadata.page_table_1[batch_idx_list]
+-                    if batch_idx_list is not None
+-                    else attn_metadata.page_table_1
++        if _mi_hy4:
++            if self.is_sgl_kernel():
++                from sgl_kernel import (
++                    fast_topk_transform_fused,
++                    fast_topk_transform_ragged_fused,
+                 )
+-                return fast_topk_transform_fused(
+-                    score=logits,
+-                    lengths=lengths,
+-                    page_table_size_1=page_table_size_1,
+-                    cu_seqlens_q=cu_seqlens_q_topk,
+-                    topk=topk,
+-                    row_starts=row_starts,
+-                )
+-            if topk_transform_method == TopkTransformMethod.RAGGED:
+-                if topk_indices_offset is None:
+-                    raise RuntimeError(
+-                        "RAGGED topk_transform requires topk_indices_offset; "
+-                        "expected extend-without-speculative metadata."
++
++                if topk_transform_method == TopkTransformMethod.PAGED:
++                    page_table_size_1 = (
++                        attn_metadata.page_table_1[batch_idx_list]
++                        if batch_idx_list is not None
++                        else attn_metadata.page_table_1
+                     )
+-                return fast_topk_transform_ragged_fused(
+-                    score=logits,
+-                    lengths=lengths,
+-                    topk_indices_offset=topk_indices_offset,
+-                    topk=topk,
+-                    row_starts=row_starts,
++                    return fast_topk_transform_fused(
++                        score=logits,
++                        lengths=lengths,
++                        page_table_size_1=page_table_size_1,
++                        cu_seqlens_q=cu_seqlens_q_topk,
++                        topk=topk,
++                        row_starts=row_starts,
++                    )
++                if topk_transform_method == TopkTransformMethod.RAGGED:
++                    if topk_indices_offset is None:
++                        raise RuntimeError(
++                            "RAGGED topk_transform requires topk_indices_offset; "
++                            "expected extend-without-speculative metadata."
++                        )
++                    return fast_topk_transform_ragged_fused(
++                        score=logits,
++                        lengths=lengths,
++                        topk_indices_offset=topk_indices_offset,
++                        topk=topk,
++                        row_starts=row_starts,
++                    )
++                raise RuntimeError(f"Unsupported {topk_transform_method = }.")
++        else:
++            if self.is_sgl_kernel():
++                from sgl_kernel import (
++                    fast_topk_transform_fused,
++                    fast_topk_transform_ragged_fused,
+                 )
+-            raise RuntimeError(f"Unsupported {topk_transform_method = }.")
+ 
++                if topk_transform_method == TopkTransformMethod.PAGED:
++                    page_table_size_1 = None
++                    if TOPK_PAGE_VIEW:
++                        page_table_size_1 = singleton_page_table_view(
++                            attn_metadata.page_table_1, batch_idx_list,
++                            plan=getattr(attn_metadata, "glm53_indexer_plan", None),
++                            eligible=(logits.is_cuda and not get_is_capture_mode()
++                                      and not torch.cuda.is_current_stream_capturing()
++                                      and torch.cuda.get_device_capability(logits.device) == (12, 0)),
++                        )
++                    if page_table_size_1 is None:
++                        page_table_size_1 = (
++                            attn_metadata.page_table_1[batch_idx_list]
++                            if batch_idx_list is not None
++                            else attn_metadata.page_table_1
++                        )
++                    return fast_topk_transform_fused(
++                        score=logits,
++                        lengths=lengths,
++                        page_table_size_1=page_table_size_1,
++                        cu_seqlens_q=cu_seqlens_q_topk,
++                        topk=topk,
++                        row_starts=row_starts,
++                    )
++                if topk_transform_method == TopkTransformMethod.RAGGED:
++                    if topk_indices_offset is None:
++                        raise RuntimeError(
++                            "RAGGED topk_transform requires topk_indices_offset; "
++                            "expected extend-without-speculative metadata."
++                        )
++                    return fast_topk_transform_ragged_fused(
++                        score=logits,
++                        lengths=lengths,
++                        topk_indices_offset=topk_indices_offset,
++                        topk=topk,
++                        row_starts=row_starts,
++                    )
++                raise RuntimeError(f"Unsupported {topk_transform_method = }.")
++
+         if self.is_flashinfer():
+             import flashinfer
+ 

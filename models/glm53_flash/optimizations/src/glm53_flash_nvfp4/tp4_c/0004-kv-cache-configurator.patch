@@ -1,0 +1,24 @@
+--- a/kv_cache_configurator.py
++++ b/kv_cache_configurator.py
+@@ -3854,6 +3854,21 @@
+     if not is_dsa_model:
+         return kv_cache_dim
+ 
++    from os import environ
++
++    if (
++        environ.get("METAINFER_GLM_FLASH_KV_FP4") == "1"
++        and model_config.hf_config.model_type in ("glm5_next", "glm5_next_text")
++    ):
++        from sglang.kernels.ops.kvcache.glm_flash_fp4 import ROW_BYTES
++
++        assert kv_cache_dtype == torch.float8_e4m3fn
++        assert kv_lora_rank == 512 and qk_rope_head_dim == 0
++        assert get_parallel().attn_dcp_size == 1
++        assert get_exec().kernel.dsa_prefill_backend == "tilelang"
++        assert get_exec().kernel.dsa_decode_backend == "tilelang"
++        return ROW_BYTES
++
+     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
+     # only the backend for the local role determines the local pool layout; the
+     # inactive role may legitimately have a different default backend.

@@ -1,0 +1,97 @@
+--- a/ops.py
++++ b/ops.py
+@@ -523,6 +523,76 @@
+ CP_AG_FP8_TAG = "CP-AG-fp8"
+ 
+ 
++"""CP4 blockwise INT6 wire for 4096-channel BF16 prefill activations."""
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++
++WIDTH = 4096
++GROUP = 32
++STRIDE = 3328
++
++@triton.jit
++def _wire6_encode(X, DATA, SCALE, TILE:tl.constexpr):
++    row = tl.program_id(0)
++    start = tl.program_id(1) * TILE
++    cols = start + tl.arange(0,TILE)
++    grouped = tl.reshape(tl.load(X + row*4096 + cols).to(tl.float32),(TILE//32,32))
++    peak = tl.maximum(tl.max(tl.abs(grouped),axis=1), 1e-10)
++    # BF16 has a wider exponent range than IEEE FP16 and preserves outliers.
++    scales = (peak / 31.).to(tl.bfloat16)
++    z = grouped / scales.to(tl.float32)[:,None]
++    signed = tl.extra.cuda.libdevice.rint(tl.minimum(tl.maximum(z,-31.),31.)).to(tl.int32)
++    codes = tl.reshape(signed & 63,(TILE//4,4))
++    lanes = tl.arange(0,4)
++    bits = tl.sum(codes << (lanes[None,:] * 6),axis=1)
++    offsets = row*3328 + (start//4 + tl.arange(0,TILE//4))*3
++    tl.store(DATA+offsets,bits.to(tl.uint8))
++    tl.store(DATA+offsets+1,(bits>>8).to(tl.uint8))
++    tl.store(DATA+offsets+2,(bits>>16).to(tl.uint8))
++    tl.store(SCALE+row*1664+1536+start//32+tl.arange(0,TILE//32),scales)
++
++@triton.jit
++def _wire6_read(DATA, SCALE, row, start, TILE:tl.constexpr):
++    offsets=row*3328+(start//4+tl.arange(0,TILE//4))*3
++    bits = tl.load(DATA+offsets).to(tl.uint32)
++    bits |= tl.load(DATA+offsets+1).to(tl.uint32)<<8
++    bits |= tl.load(DATA+offsets+2).to(tl.uint32)<<16
++    codes = (bits[:,None] >> (tl.arange(0,4)[None,:]*6)) & 63
++    signed = tl.reshape((codes.to(tl.int32)^32)-32,(TILE,))
++    sc=tl.load(SCALE+row*1664+1536+(start+tl.arange(0,TILE))//32)
++    return signed.to(tl.float32)*sc.to(tl.float32)
++
++@triton.jit
++def _wire6_decode(DATA, SCALE, OUT, LOCAL, PEERS:tl.constexpr, TILE:tl.constexpr):
++    row,start=tl.program_id(0),tl.program_id(1)*TILE
++    acc=tl.full((TILE,),0,tl.float32)
++    for peer in tl.static_range(PEERS):
++        acc+=_wire6_read(DATA,SCALE,peer*LOCAL+row,start,TILE)
++    tl.store(OUT+row*4096+start+tl.arange(0,TILE),acc.to(tl.bfloat16))
++
++def wire6_pack(x):
++    assert x.shape[1]==WIDTH and x.dtype==torch.bfloat16 and x.is_contiguous()
++    packet=torch.empty((len(x),STRIDE),device=x.device,dtype=torch.uint8)
++    _wire6_encode[(len(x),4)](x,packet,packet.view(torch.bfloat16),1024)
++    return packet
++
++def wire6_reduce(output,x,group):
++    packet=wire6_pack(x)
++    gathered=torch.empty_like(packet)
++    dist.all_to_all_single(gathered,packet,group=group)
++    _wire6_decode[(len(output),4)](gathered,gathered.view(torch.bfloat16),output,len(output),4,1024)
++    return output
++
++def wire6_gather(gather,coordinator,output,x):
++    packet=wire6_pack(x)
++    gathered=torch.empty((len(output),STRIDE),device=x.device,dtype=torch.uint8)
++    gather(coordinator,gathered,packet)
++    _wire6_decode[(len(output),4)](gathered,gathered.view(torch.bfloat16),output,len(output),1,1024)
++    return output
++
++
+ def _install_cp_ag_fp8():
+     import os
+ 
+@@ -678,6 +748,8 @@
+                 )
+             return output
+ 
++        if self.world_size==4 and rows in (1668, 2048) and output.is_contiguous() and output.dtype==torch.bfloat16:
++            return wire6_gather(orig,self,output,local)
+         q, scale = per_token_group_quant_fp8(local, gs)
+         out_q = torch.empty(
+             (out_rows, cols), dtype=torch.uint8, device=q.device
+@@ -851,6 +923,8 @@
+         r = rows // ws
+         # Read before write: `output` may alias `input` (the CP boundary passes a dim-0 slice of it),
+         # so the quantise has to be complete before the kernel stores into `output`.
++        if self.world_size==4 and rows in (6672, 8192) and output.is_contiguous() and output.dtype==torch.bfloat16:
++            return wire6_reduce(output,input_,self.device_group)
+         q, scale = per_token_group_quant_fp8(input_, gs)
+         q_recv = torch.empty((rows, cols), dtype=torch.uint8, device=q.device)
+         s_recv = torch.empty(

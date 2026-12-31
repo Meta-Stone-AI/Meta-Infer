@@ -1,0 +1,21 @@
+--- a/sglang/srt/disaggregation/mooncake/wire/v1.py
++++ b/sglang/srt/disaggregation/mooncake/wire/v1.py
+@@ -126,9 +126,7 @@
+         mooncake_session_id=export.session_id,
+         dst_kv_ptrs=bases.kv,
+         dst_aux_ptrs=bases.aux,
+-        dst_aux_item_lens=(
+-            None if register.aux_item_lens is None else list(register.aux_item_lens)
+-        ),
++        dst_aux_item_lens=(None if register.aux_item_lens is None else list(register.aux_item_lens)),
+         dst_state_data_ptrs=bases.state,
+         dst_tp_rank=register.tp_rank,
+         dst_attn_tp_size=register.attn_tp_size,
+@@ -143,6 +141,7 @@
+         dst_dcp_rank=register.dcp_rank,
+         dst_kv_item_lens=list(register.kv_item_lens),
+         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
++        dst_dsa_index_k_sharded=getattr(register, "dsa_index_k_sharded", None),
+         num_draft_entries=register.num_draft_entries,
+         dst_needs_full_draft_kv=register.needs_full_draft_kv,
+         staging=staging,

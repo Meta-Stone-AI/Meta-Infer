@@ -1,0 +1,131 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/models/hy4_nvfp4_packed_cp.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/models/hy4_nvfp4_packed_cp.py
+@@ -15,10 +15,10 @@
+     maybe_fuse_routed_scale_and_shared_add,
+ )
+ from sglang.srt.models.hy4_packed_cp_moe import shared_weights
++from sglang.srt.models.hy4_prefill_alignment import ARM, shared_forward
+ from sglang.srt.runtime_context import get_parallel
+ import torch
+ import torch.distributed as dist
+-import torch.nn.functional as F
+ import triton
+ import triton.language as tl
+ 
+@@ -27,6 +27,7 @@
+ ACTIVATION_WIDTH = 3072
+ SCALE_WIDTH = 384
+ EXPERTS_PER_TOKEN = 8
++_LOCAL_CP_GRAPH = os.environ.get("METAINFER_HY4_ENABLE_PREFILL_LOCAL_CP_GRAPH") == "1"
+ 
+ 
+ @triton.jit
+@@ -116,6 +117,69 @@
+     return verified
+ 
+ 
++def _prepare_packet(mlp, local, *, word_pack=False):
++    experts = mlp.experts
++    quant, scales = fp4_quantize(
++        local, experts.w13_input_scale_quant[:1], is_sf_swizzled_layout=False
++    )
++    topk = mlp.topk(local, mlp.gate(local))
++    if not isinstance(topk, StandardTopKOutput):
++        raise ValueError("Hy4 NVFP4 packed CP requires standard TopK output")
++    weights = topk.topk_weights.to(torch.float32)
++    ids = topk.topk_ids.to(torch.int32)
++    if word_pack:
++        from sglang.srt.models.hy4_cp_packet_words import pack
++
++        return pack(quant.contiguous(), scales.contiguous(), weights.contiguous(), ids.contiguous())
++    return torch.cat(
++        [
++            item.contiguous().view(torch.uint8).reshape(local.size(0), -1)
++            for item in (quant, scales, weights, ids)
++        ],
++        dim=1,
++    )
++
++
++def _packet_for_forward(mlp, local):
++    if not (
++        _LOCAL_CP_GRAPH
++        and local.shape == (896, 6144)
++        and local.is_contiguous()
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        return _prepare_packet(mlp, local)
++
++    stream = torch.cuda.current_stream(local.device)
++    cached = getattr(mlp, "_hy4_local_cp_graph", None)
++    if cached is None:
++        # The NCCL transfer and shared expert remain outside the captured region.
++        reference = _prepare_packet(mlp, local)
++        static_input = local.clone()
++        _prepare_packet(mlp, static_input, word_pack=True)
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
++            packet = _prepare_packet(mlp, static_input, word_pack=True)
++        graph.replay()
++        if not torch.equal(reference, packet):
++            mlp._hy4_local_cp_graph = False
++            logging.getLogger(__name__).warning(
++                "HY4 local CP packet graph mismatch, layer=%d", mlp.layer_id
++            )
++            return reference
++        mlp._hy4_local_cp_graph = (graph, static_input, packet, stream)
++        logging.getLogger(__name__).info(
++            "HY4 local CP packet graph active, layer=%d rows=896", mlp.layer_id
++        )
++        return packet
++
++    if cached is False or cached[3] != stream:
++        return _prepare_packet(mlp, local)
++    graph, static_input, packet, _ = cached
++    static_input.copy_(local)
++    graph.replay()
++    return packet
++
++
+ def packed_forward(mlp, local):
+     group = get_parallel().attn_cp_group.device_group
+     experts = mlp.experts
+@@ -126,24 +190,12 @@
+             "HY4 Prefill packed CP tail active, layer=%d local_rows=%d", mlp.layer_id, local_rows
+         )
+         mlp._hy4_packed_tail_logged = True
+-    quant, scales = fp4_quantize(
+-        local, experts.w13_input_scale_quant[:1], is_sf_swizzled_layout=False
+-    )
+-    topk = mlp.topk(local, mlp.gate(local))
+-    if not isinstance(topk, StandardTopKOutput):
+-        raise ValueError("Hy4 NVFP4 packed CP requires standard TopK output")
+-    weights = topk.topk_weights.to(torch.float32)
+-    ids = topk.topk_ids.to(torch.int32)
+-    packet = torch.cat(
+-        [
+-            item.contiguous().view(torch.uint8).reshape(local.size(0), -1)
+-            for item in (quant, scales, weights, ids)
+-        ],
+-        dim=1,
+-    )
++    packet = _packet_for_forward(mlp, local)
+     full = packet.new_empty((local.size(0) * group.size(), packet.size(1)))
+     transfer = dist.all_gather_into_tensor(full, packet, group=group, async_op=True)
+-    local_shared = F.linear(mlp.shared_experts.act_fn(F.linear(local, gate_up)), down)
++    defer_shared = 'shared-rs' in ARM.get()
++    if not defer_shared:
++        local_shared = shared_forward(mlp, local, gate_up, down)
+     transfer.wait()
+     if os.getenv("METAINFER_HY4_ENABLE_PREFILL_FUSED_CP_UNPACK") == "1":
+         x, scales, weights, ids = unpack_nvfp4_packet(full)
+@@ -184,5 +236,8 @@
+         experts, routed, None, mlp.routed_scaling_factor
+     )
+     # The unchanged FFN boundary owns the cross-rank sum and residual.
+-    routed.narrow(0, group.rank() * local.size(0), local.size(0)).add_(local_shared)
++    if defer_shared:
++        routed._hy4_shared_for_rs = (mlp, local, gate_up, down)
++    else:
++        routed.narrow(0, group.rank() * local.size(0), local.size(0)).add_(local_shared)
+     return routed

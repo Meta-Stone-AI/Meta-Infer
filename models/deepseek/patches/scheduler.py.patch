@@ -1,0 +1,64 @@
+--- a/srt/managers/scheduler.py
++++ b/srt/managers/scheduler.py
+@@ -1440,6 +1440,15 @@
+     def init_chunked_prefill(self):
+         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
++        parallel = get_parallel()
++        self._use_adaptive_prefill = (
++            os.getenv("METAINFER_DSV41_ENABLE_ADAPTIVE_PREFILL", "0") == "1"
++            and parallel.pp_size == parallel.dp_size == parallel.attn_dp_size == 1
++            and not self.prefill_decode_interval
++        )
++        from sglang.srt import dsv41_schedule
++        self._prefill_policy = dsv41_schedule
++        self._prefill_wait_steps = 0
+         self._prefill_decode_interval_remaining = 0
+         self.prefill_decode_interval_min_bs = (
+             get_schedule().prefill_decode_interval_min_bs
+@@ -1486,7 +1495,20 @@
+         if sizer.profile_and_fit():
+             self.dynamic_chunk_sizer = sizer
+ 
++    def _defer_for_decode(self, running_batch: ScheduleBatch) -> bool:
++        # Keep decode progress deterministic across TP ranks. An active chunk
++        # may use the decode interval but never incurs the extra queue delay.
++        if running_batch.is_empty() or running_batch.is_prefill_only:
++            self._prefill_decode_interval_remaining = self._prefill_wait_steps = 0
++            return False
++        if self._prefill_decode_interval_remaining:
++            self._prefill_decode_interval_remaining -= 1
++            return True
++        return self._prefill_policy.delay(self, running_batch.batch_size())
++
+     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
++        if self._use_adaptive_prefill:
++            return self._defer_for_decode(running_batch)
+         if self._prefill_decode_interval_remaining == 0:
+             return False
+ 
+@@ -4440,7 +4462,14 @@
+         # A converted running batch stays the running batch; next step it comes
+         # back as last_batch and is filtered in place, not merged with itself.
+         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
+-        self._arm_prefill_decode_interval(ret)
++        if self._use_adaptive_prefill:
++            if ret is not None and ret.forward_mode.is_extend():
++                tokens = ret.extend_num_tokens or 0
++                self._prefill_decode_interval_remaining = (
++                    self._prefill_policy.slots(tokens, running_batch.batch_size())
++                )
++        else:
++            self._arm_prefill_decode_interval(ret)
+ 
+         # Handle ngram embedding
+         ret = self.ngram_embedding_manager.prepare_for_forward(
+@@ -4644,7 +4673,7 @@
+             return None, running_batch
+ 
+         # Determine chunked_prefill_size for this batch
+-        chunked_prefill_size = self.chunked_prefill_size
++        chunked_prefill_size = self._prefill_policy.chunk(self.chunked_prefill_size, running_bs)
+         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+             history_len = self.chunked_req.prefix_len
+             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)

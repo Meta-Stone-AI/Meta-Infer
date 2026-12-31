@@ -1,0 +1,33 @@
+--- a/srt/models/deepseek_v4_mhc.py
++++ b/srt/models/deepseek_v4_mhc.py
+@@ -333,6 +333,17 @@
+ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
+     if not cfg.pre_from_prev:
+         return False
++    if get_platform().is_sm120:
++        import os
++
++        mode = int(os.getenv("METAINFER_DSV41_HC_OVERLAP", "0"))
++        if (
++            mode & 2
++            and x.shape[0] >= 128
++            and forward_batch.forward_mode.is_extend_without_speculative()
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            return True
+     decode_like = forward_batch.forward_mode.is_decode() or (
+         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
+     )
+@@ -437,8 +448,10 @@
+                 cfg.eps,
+             )
+         else:
+-            pre, post, comb = hc_mix_stats_sinkhorn(
+-                x_flat,
++            from sglang.srt import dsv41_mhc
++
++            pre, post, comb = dsv41_mhc.dispatch(
++                hc_mix_stats_sinkhorn, x_flat,
+                 hc.fn,
+                 hc.scale,
+                 hc.base,

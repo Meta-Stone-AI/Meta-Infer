@@ -1,0 +1,362 @@
+{
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/csrc/sparse_mla_sm120/attention_binding.cu": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/csrc/sparse_mla_sm120/attention_binding.cu.patch",
+      "method": "patch",
+      "source_sha256": "8974cd709433e7c194b97fbd3a27deaebc83c515ff3039a2e46d92296dd5250f",
+      "base_sha256": "3dcc9ad2f2d6e40631739b0d5fa71aa57f4557894bdc3dfa478077c7f7089c53",
+      "output_sha256": "20e1cf19fee9cb401aa8be655c2a4c33847c3e531334fbb9c880de7afa92e07c"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/csrc/sparse_mla_sm120/attention_resolve.cu": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/prefill/flashinfer/data/csrc/sparse_mla_sm120/attention_resolve.cu.patch",
+      "method": "patch",
+      "source_sha256": "9eebe38c1cec0908834c71b72172f8bc8fa56e4f0284cd28d5653a16151cecf7",
+      "base_sha256": "a1d5dd6ec9181cc48163e7944bd3d6e27befcd6c60f5dc33c55e57e2f08b4aaa",
+      "output_sha256": "aa1e1fa259ead1601424c4eba9f4937d7df8e1e896e2c498fc866122512acc91"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/csrc/sparse_mla_sm120/attention_validation.h": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/csrc/sparse_mla_sm120/attention_validation.h.patch",
+      "method": "patch",
+      "source_sha256": "cc72eef899da2002a28c650d469a5639b0c8ab94980f257f20d292122edb5ad2",
+      "base_sha256": "4bc0a6ae1f12ece146366f18a7f53170578565402cbbeee639762bf463ed1908",
+      "output_sha256": "4155ca5feff8b30dbd1c18d18194a79300bf459770f8db4e32ac433a4276cb63"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/common/glm_fp4_staging.cuh": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/common/glm_fp4_staging.cuh",
+      "method": "overlay",
+      "source_sha256": "53d2ea72fb7d496455b9ddaa419085615591e94f0ecd3dce9be8d73e934aad61",
+      "base_sha256": null,
+      "output_sha256": "53d2ea72fb7d496455b9ddaa419085615591e94f0ecd3dce9be8d73e934aad61"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/common/kv_cache_io.cuh": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/common/kv_cache_io.cuh.patch",
+      "method": "patch",
+      "source_sha256": "8a8d1be3bc4c5b10fe0b08bf8b77803a8edc0094c4a1d4329b5937b55df4e030",
+      "base_sha256": "75f97c83426fe781264c7426aef6ba20bab49e74758ac4991cbe5c48d3689186",
+      "output_sha256": "e24a73d487e2e8f4fb4187c0274b13836fd7b5ea1e06975137c4fdf9eee1f39b"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/decode.cuh": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/decode.cuh.patch",
+      "method": "patch",
+      "source_sha256": "bb6cc564c33c1bde85346ec020cecfa895868f32fb26307a48413f3df854c245",
+      "base_sha256": "15d4a869ce1a2da17f5a49b8426746c1d0e5e6b5cc9ebde7820627780436acfd",
+      "output_sha256": "56753a0579fa70919cd8e92c27bac8fa7bc1552e35a2cb6d4ec7138fc85843a1"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh.patch",
+      "method": "patch",
+      "source_sha256": "77fa006f98e70871adbe6e4dcd7d2c34705aa71f26d638636791a1e3af994ade",
+      "base_sha256": "ed1d65fc8f1be7b22503709784d6f87eb691340f1a9392071a31ce488fabe771",
+      "output_sha256": "404b48c151d52ece526b88d3605f2811f6d13e61b8cf30302e700ff58c2b0c7f"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/common/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh.patch",
+      "method": "patch",
+      "source_sha256": "1323fd76431a885b28da034277e600bd0306d3f7b975be4e4e1f08a2c423c77c",
+      "base_sha256": "b0f23f89353603fc759e74f12d24f0bc04e7db9924aac7064bbf2a299364b137",
+      "output_sha256": "0b8d886d7a17d948d9dcce780d2bb87142430b2fd05fd517e37cee212ba0cae7"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_swapab.cuh": [
+    {
+      "source": "shared:src/glm53_fp4_kv_cache/prefill/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_swapab.cuh.patch",
+      "method": "patch",
+      "source_sha256": "19dba6f4d617c17761738a6b6d11b3801cc5f9f6730c5c4b9485685b1e9d9927",
+      "base_sha256": "e99fddd39a2bee1056b3fb8c768d5c39856200b5dc164cf9bd10d2c116b15eeb",
+      "output_sha256": "ac725de1b77b5d4a7090468a4427f8edc21ee226a4209a7d8770f3f9f6a14a93"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/jit/mla.py": [
+    {
+      "source": "src/glm53_pd_fp4_worker/0001-name-unified-sparse-mla-module.patch",
+      "method": "patch",
+      "source_sha256": "e0fcdc7c61e8f08a25b49770439766fce274007b609cc40f35938694d176b9cf",
+      "base_sha256": "5e2d5d3a5f833cc709f448aab59054b1063811cc568acc2d3432dc374ff37c0b",
+      "output_sha256": "4daff77cf608c2d14e48e81b07de594aeecd37de6bcc0b8c319f1422e4218927"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/mla/_core.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/flashinfer/mla/_core.py.patch",
+      "method": "patch",
+      "source_sha256": "b680b5b225075e71b18e96fa410c169888aed7d7817a6d6340faff04e63339ea",
+      "base_sha256": "1b94253d9cdf1f305b19e5820d4136de5fcaa7ff2f2fed85ee38515c0a06181c",
+      "output_sha256": "72010bdf17c0f3611f69fff404a5cd7fbc1c474a4106f7ef9e8368c86769250c"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/mla/_sparse_mla_sm120/_api.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/flashinfer/mla/_sparse_mla_sm120/_api.py.patch",
+      "method": "patch",
+      "source_sha256": "c0168607f8e30cb782c801d970b4ed846aae54a1c7d06db5e72c5f1014a4412a",
+      "base_sha256": "d39c8df711823f4c4b0b7d906174f64548643d181f39667d0e82a80f41fb6cdb",
+      "output_sha256": "3608dbc154213f8d2d62dc4960e9a56a10dc9d4d64a7c14d0f4474007ffdcd0d"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/flashinfer/mla/_sparse_mla_sm120/_calibration.py": [
+    {
+      "source": "src/glm53_dcp4/0001-isolate-flashinfer-calibration-stream.patch",
+      "method": "patch",
+      "source_sha256": "cdb571a5d5b585c9415db2fb6bc49c809e2968eaaf05c5ae282fc4a2b566124e",
+      "base_sha256": "7e9a7c3caca18e9e576f86ac29d6f17c78020eff370b77e6b169a91ad15947a2",
+      "output_sha256": "914c7cc26d06d6baf43fd555978c5202bd1913d1f5b1fb0b1421632bde52cadc"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/flash_mla_sm120.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/kernels/ops/attention/flash_mla_sm120.py.patch",
+      "method": "patch",
+      "source_sha256": "bb1bfdef2f8f4d871ad294b4b93c7d02c9112ce9fd206586c2dc5187e28f27a0",
+      "base_sha256": "bf6f52caef6f09a812d0adb3668e9c6e2c168166cdc6598e1a0ffca7e44c4b9e",
+      "output_sha256": "105eb77a21e325a1214f42d4d484efc109042a27df9b9488a4751dda8f98be25"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/kvcache/glm_fp4_cache.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/kernels/ops/kvcache/glm_fp4_cache.py",
+      "method": "overlay",
+      "source_sha256": "0b76d208241933be213694013794e501d6365199dcefdbebb2cd32c6f61c32b0",
+      "base_sha256": null,
+      "output_sha256": "0b76d208241933be213694013794e501d6365199dcefdbebb2cd32c6f61c32b0"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/kv_cache_hook.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/arg_groups/kv_cache_hook.py.patch",
+      "method": "patch",
+      "source_sha256": "5cc4f3d27a5524c586b64bbe18e8a79bdc262d102f01157024d789e2f0320ddf",
+      "base_sha256": "c7045a5b7abc1d69cb72a3105da5fed981b83f88dcc8d57f977ff98e162851cf",
+      "output_sha256": "3d8b62682043b7f010f17a929fdaffe6581082e9a128f2d0d517a373f5d03245"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/arg_groups/model_overrides/deepseek_v2.py.patch",
+      "method": "patch",
+      "source_sha256": "9ae52de4e834e4e9db5b5fee087dc852bed603bb6066da9e75b4b392ad3cfde5",
+      "base_sha256": "a03ca6d4d55f8ab3081b01190542da9a70727b5c219fdf795f8b907150ddd6cb",
+      "output_sha256": "b5f73fb8fd4acbdcad437e586388001d275ca7505ecb782ea0045e993ea889a7"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/overrides.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/arg_groups/overrides.py.patch",
+      "method": "patch",
+      "source_sha256": "7857944044b00a1bb039588eaebcea1618149cba9abb242e10b11986ddd97f3b",
+      "base_sha256": "9e0105985a1fdb23c1bfe6d81c29f77ff41cbefcc77680d12cb68bcdf27f769b",
+      "output_sha256": "e57dfca789312745457f1c1d23b134b4a7987126904d1cfa4622c9dd6a5116ee"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/disaggregation/decode.py": [
+    {
+      "source": "src/glm53_request_lifecycle_admission_dedup/patches/0002-dedup-decode-admission.patch",
+      "method": "patch",
+      "source_sha256": "560c88d12c9ee04d9158501f9df5fe975585011ba7125db3b47962d50eeab56f",
+      "base_sha256": "9f24424fa414ce0ad4c60c3231f14b24176e749aad7faba3b10999b767a64288",
+      "output_sha256": "67351252a9b3a84d5ebdb52234e50d03c9ab29245ceff69bb84cbd900bb9a3a1"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/anthropic/protocol.py": [
+    {
+      "source": "shared:src/glm53_anthropic_stream_usage/patches/0002-document-usage-event-fields.patch",
+      "method": "patch",
+      "source_sha256": "dcec8bee39f4106e610f0ffae1a0f3ff60c4de082abbdaa672ad26270ca5884f",
+      "base_sha256": "5176952339ce7efb651ada841a59dfceed5e992975641b60b951ad8f6d79b699",
+      "output_sha256": "c6e3600a7dfcd4cb668576518410ea7b2cfa2f1296c80348ae8560db2c4e1fd3"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/anthropic/serving.py": [
+    {
+      "source": "shared:src/glm53_anthropic_stream_usage/patches/0001-align-stream-usage-with-glm.patch",
+      "method": "patch",
+      "source_sha256": "ee4ab2c9463048f96a4ed12fd51361de35fb691f99e0f5d07704b3f4d38eda22",
+      "base_sha256": "a65f86ae9cd64d15f757ce10880a47b5809c7df4ec69c119ec22cf2a316b44d9",
+      "output_sha256": "01eaa7ae0eb98e56f2486f4928a4ce282622d491f625e1c2f8674d1017b3fcbe"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dcp_verify_indexer_rows.py": [
+    {
+      "source": "src/glm53_dcp4/dcp_verify_indexer_rows.py",
+      "method": "overlay",
+      "source_sha256": "a4c8e33f0a1f3b21bb7107de82c3b4fd116df77abdfe9ed384ff22e708a65742",
+      "base_sha256": null,
+      "output_sha256": "a4c8e33f0a1f3b21bb7107de82c3b4fd116df77abdfe9ed384ff22e708a65742"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dsa_indexer.py": [
+    {
+      "source": "src/glm53_pd_fp4_worker/0002-combine-prefill-and-verify-indexer.patch",
+      "method": "patch",
+      "source_sha256": "f6e778bd2214b7026508764e2262791f10008fc3879d79f0edaddec06ac46819",
+      "base_sha256": "f60b6693392e160ea7329f594d361c3bfe1fb3b4862adba5acdd2bc8c52ac465",
+      "output_sha256": "b35c4e1017b4d0a4d55f771c8221cb9756adc044d43885b41b6bdff1b71238b4"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/__init__.py": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/__init__.py",
+      "method": "overlay",
+      "source_sha256": "f4dce09a8ab59d3daa5831009965e958c5d4b6dfc09b31be7a2962f30d2bda4e",
+      "base_sha256": null,
+      "output_sha256": "f4dce09a8ab59d3daa5831009965e958c5d4b6dfc09b31be7a2962f30d2bda4e"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/_api.py": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/_api.py",
+      "method": "overlay",
+      "source_sha256": "bdd6ce84bda03d08810ad4eca98ecc4123d0de3bc42225a8a9f2b8d45a919511",
+      "base_sha256": null,
+      "output_sha256": "bdd6ce84bda03d08810ad4eca98ecc4123d0de3bc42225a8a9f2b8d45a919511"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/batched.enabled": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/batched.enabled",
+      "method": "overlay",
+      "source_sha256": "e056a35db086947e2f5969d747f0a7517bff00c7ffff1f9e7b47b72bfac9d948",
+      "base_sha256": null,
+      "output_sha256": "e056a35db086947e2f5969d747f0a7517bff00c7ffff1f9e7b47b72bfac9d948"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/binding.cu": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/binding.cu",
+      "method": "overlay",
+      "source_sha256": "a015727ff24d20be74fb7cb4836bfc900a6947588981b6529b540c496167a78f",
+      "base_sha256": null,
+      "output_sha256": "a015727ff24d20be74fb7cb4836bfc900a6947588981b6529b540c496167a78f"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/decode_common.cuh": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/decode_common.cuh",
+      "method": "overlay",
+      "source_sha256": "8977fce581d459516b1f4e5d58782d48ea3040bf564406605bc103e511dfafcf",
+      "base_sha256": null,
+      "output_sha256": "8977fce581d459516b1f4e5d58782d48ea3040bf564406605bc103e511dfafcf"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/decode_scan.cuh": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/decode_scan.cuh",
+      "method": "overlay",
+      "source_sha256": "7cbdd15e69def677cd9fa446f197f928d00cc7fa964f9888b1cbc5cb2c551e57",
+      "base_sha256": null,
+      "output_sha256": "7cbdd15e69def677cd9fa446f197f928d00cc7fa964f9888b1cbc5cb2c551e57"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/decode_select_long.cuh": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/decode_select_long.cuh",
+      "method": "overlay",
+      "source_sha256": "f3e827bbcc2370cb4fc2507659820ef7a34be7948e0251deb8d3b1d16e2d0fa6",
+      "base_sha256": null,
+      "output_sha256": "f3e827bbcc2370cb4fc2507659820ef7a34be7948e0251deb8d3b1d16e2d0fa6"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/decode_select_row.cuh": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/decode_select_row.cuh",
+      "method": "overlay",
+      "source_sha256": "696a825614d372e9e03d102f81a8da8e4d32a39b9635a8c35e7e83255f129353",
+      "base_sha256": null,
+      "output_sha256": "696a825614d372e9e03d102f81a8da8e4d32a39b9635a8c35e7e83255f129353"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/fused_sm120/csrc/sm120_dsa_indexer.cuh": [
+    {
+      "source": "src/glm53_prefill_packed_indexer/fused_sm120/csrc/sm120_dsa_indexer.cuh",
+      "method": "overlay",
+      "source_sha256": "3fc3dd2be6fe78641c80ed723c1c189b9974c8950d56c5917de609b817c1089a",
+      "base_sha256": null,
+      "output_sha256": "3fc3dd2be6fe78641c80ed723c1c189b9974c8950d56c5917de609b817c1089a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa_backend.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/layers/attention/dsa_backend.py.patch",
+      "method": "patch",
+      "source_sha256": "eb12cba11fdfc3b7b279c914bb684dea908a52e1a6c2bf9d31761996be460f6e",
+      "base_sha256": "b084907a284159abdee880260d0f65fbe1c754be695a60631fdd9ea4139e5f1c",
+      "output_sha256": "ff7ef552915a2adb2e0952a9b464f50ac194952e821cba13b0e3f92ae076ced5"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/glm53_cp_kv.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/layers/attention/glm53_cp_kv.py.patch",
+      "method": "patch",
+      "source_sha256": "c826850d1e7d490b6c92827e172f0ee70e3510118c97ab83a64dc1e96f04ac42",
+      "base_sha256": "326d33ed387667661724d37c66d043c0dc0281eae08df219adc2d1b9d25910dc",
+      "output_sha256": "dd76254ea3b63f54f190265d8f64d53683994e18f00e2fd0267875b3915c5302"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/glm53_b12x_decode.py": [
+    {
+      "source": "src/glm53_dcp4/0002-limit-b12x-to-16-rows.patch",
+      "method": "patch",
+      "source_sha256": "d5c9d0c7dbe02180e5a0edc220b2e3a6e4403ef86a63687de6c86ec9231e322f",
+      "base_sha256": "f0c796044baee4e54f1df11d840405e6378fe2801d1e6b31fe5a8922e11886ac",
+      "output_sha256": "60f790e99cd5ec5c656662c4946fc6b6e5b7d128e30d610d4e9c5b1fe143b62c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/scheduler.py": [
+    {
+      "source": "src/glm53_request_lifecycle_admission_dedup/patches/0001-dedup-scheduler-admission.patch",
+      "method": "patch",
+      "source_sha256": "c8f19cc0a6051bae2bb56eaff58fa911600929ea1599a854466efc2ef7f9e970",
+      "base_sha256": "941abbcbea0fca6a86b5308f80493aa0e4c1234d1ab786463b8a83c973cfbe48",
+      "output_sha256": "00a11199ad080fd5f59faaf1f0d1f804595caf6ac78ee0a60e22a8412564b8ad"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/mem_cache/kv_cache_configurator.py.patch",
+      "method": "patch",
+      "source_sha256": "b6fcb2089a178e2e014da31bb181722d90b5cbe98acda67d475f39f159f8754f",
+      "base_sha256": "d744e9b2810e7e303410a739f04502a7f3bf745a0f70438695486e193b71148a",
+      "output_sha256": "580b53185a5b7ead81841b062ec402c7e21bcb6fdb1c4189234919b9c4f2ac68"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/mem_cache/memory_pool.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/mem_cache/memory_pool.py.patch",
+      "method": "patch",
+      "source_sha256": "776c5f4b5b0b8a8f54b4397ce3c4591f20b521077e99af4766941335ad28b280",
+      "base_sha256": "5276fdcd072ca1e1db805dc1f82766aa130fab51339b23baec40abf86b5056c5",
+      "output_sha256": "2a8e0a2d748464787151e6dfe1517ff7cf04907d7a0b9011f8f1595e6e24e827"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner.py": [
+    {
+      "source": "src/glm53_fp4_kv_cache/common/sglang/srt/model_executor/model_runner.py.patch",
+      "method": "patch",
+      "source_sha256": "c1352aa6443df776f40eb5a05af60f859ff0ef0fee4c818b65befd423aab5a80",
+      "base_sha256": "19e430e8e5cadb03c259efada3967685f33a290a31e059fc17469a88fff7a102",
+      "output_sha256": "db15ed2d85fe137f934b5c94a3ef47c2cab320f714e430515a19cc4a82320c08"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/utils/request_lifecycle_admission.py": [
+    {
+      "source": "src/sglang/python/sglang/srt/utils/request_lifecycle_admission.py",
+      "method": "overlay",
+      "source_sha256": "d7103bec815ab1f0b83528ba81e5767fb3b0b1ccd85a5aebaa5540a7ade59cc7",
+      "base_sha256": null,
+      "output_sha256": "d7103bec815ab1f0b83528ba81e5767fb3b0b1ccd85a5aebaa5540a7ade59cc7"
+    }
+  ]
+}

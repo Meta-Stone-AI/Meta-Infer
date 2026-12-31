@@ -1,0 +1,19 @@
+--- a/srt/layers/quantization/unquant.py
++++ b/srt/layers/quantization/unquant.py
+@@ -1245,9 +1245,15 @@
+         self,
+         use_flashinfer_trtllm_moe: bool = False,
+         use_deep_gemm: bool = False,
++        use_flashinfer_cutlass: bool | None = None,
+     ):
+         super().__init__()
+-        self.use_flashinfer_cutlass = get_moe_runner_backend().is_flashinfer_cutlass()
++        if use_flashinfer_cutlass is not None:
++            from mi_runtime import MODEL
++            if MODEL != "step5":
++                raise ValueError("explicit CUTLASS choice only supported for Step5")
++        self.use_flashinfer_cutlass = (get_moe_runner_backend().is_flashinfer_cutlass()
++            if use_flashinfer_cutlass is None else use_flashinfer_cutlass)
+         self.with_bias = False
+         self.use_flashinfer_trtllm_moe = use_flashinfer_trtllm_moe
+         self.use_deep_gemm = use_deep_gemm

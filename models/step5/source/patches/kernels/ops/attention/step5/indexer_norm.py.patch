@@ -1,0 +1,13 @@
+--- a/kernels/ops/attention/step5/indexer_norm.py
++++ b/kernels/ops/attention/step5/indexer_norm.py
+@@ -68,8 +68,8 @@
+     """
+     if q.device.type != "cuda" or torch.version.hip is not None:
+         raise ValueError("Step5 indexer requires NVIDIA CUDA")
+-    if q.ndim != 3 or q.shape[1] not in (2, 4) or q.shape[2] != 256:
+-        raise ValueError("Step5 index Q requires [tokens, 2 or 4, 256]")
++    if q.ndim != 3 or q.shape[1] not in (2, 4, 8, 16) or q.shape[2] != 256:
++        raise ValueError("Step5 index Q requires [tokens, 2, 4, 8, or 16, 256]")
+     if not math.isfinite(eps) or eps <= 0 or not isinstance(zero_centered, bool):
+         raise ValueError(
+             "Step5 indexer requires positive finite eps and bool zero_centered"

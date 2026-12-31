@@ -1,0 +1,43 @@
+--- a/srt/models/glm5_next.py
++++ b/srt/models/glm5_next.py
+@@ -810,6 +810,10 @@
+                 skip_rope=True,
+             )
+ 
++            # GLM's DSA boundary owns only ATTN_TP, which is one rank under CP.
++            # Sum the sliced output projection inline before updating the residual.
++            self.self_attn.defer_cp_decode_attn_tp = False
++
+         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
+             raise ValueError(
+                 "SGLANG_USE_AG_AFTER_QLORA only supports the model with q_lora_rank"
+@@ -1039,14 +1043,21 @@
+             hidden_states, forward_batch, capture=capture_output
+         )
+ 
+-        hidden_states = self.self_attn(
+-            positions=positions,
+-            hidden_states=hidden_states,
+-            forward_batch=forward_batch,
+-            zero_allocator=zero_allocator,
+-            input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
+-            prev_topk_indices=prev_topk_indices,
+-        )
++        if self.is_linear_attn:
++            _decode_attn_tp_ctx = nullcontext()
++        else:
++            _decode_attn_tp_ctx = self.self_attn.maybe_use_decode_attn_tp(
++                forward_batch
++            )
++        with _decode_attn_tp_ctx:
++            hidden_states = self.self_attn(
++                positions=positions,
++                hidden_states=hidden_states,
++                forward_batch=forward_batch,
++                zero_allocator=zero_allocator,
++                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
++                prev_topk_indices=prev_topk_indices,
++            )
+         if isinstance(hidden_states, tuple):
+             hidden_states, topk_indices = hidden_states
+         else:

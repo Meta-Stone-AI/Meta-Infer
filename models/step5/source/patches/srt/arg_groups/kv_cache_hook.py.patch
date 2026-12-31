@@ -1,0 +1,28 @@
+--- a/srt/arg_groups/kv_cache_hook.py
++++ b/srt/arg_groups/kv_cache_hook.py
+@@ -48,6 +48,13 @@
+             )
+         return
+ 
++    from mi_runtime import MODEL
++    if MODEL == "step5" and cfg.kv_cache_dtype == "nvfp4":
++        from sglang.srt.configs.step5 import get_step5_text_config
++        if get_step5_text_config(model_config_of(cfg).hf_config) is not None:
++            if requested_dtype != "auto":
++                raise ValueError("Step5 NVFP4 unpacks selected KV inside sparse attention")
++            return
+     if not _mi_hy4:
+         if model_config_of(cfg).hf_config.model_type == "glm_moe_dsa":
+             if requested_dtype != "auto":
+@@ -165,6 +172,11 @@
+     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
+         return
+ 
++    from mi_runtime import MODEL
++    if MODEL == "step5" and cfg.kv_cache_dtype == "nvfp4":
++        from sglang.srt.configs.step5 import get_step5_text_config
++        if get_step5_text_config(model_config_of(cfg).hf_config) is not None:
++            return
+     if not _mi_hy4:
+         if (
+             cfg.kv_cache_dtype == "nvfp4"

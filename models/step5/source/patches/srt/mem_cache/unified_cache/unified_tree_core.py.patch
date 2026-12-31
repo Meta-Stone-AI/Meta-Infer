@@ -1,0 +1,10 @@
+--- a/srt/mem_cache/unified_cache/unified_tree_core.py
++++ b/srt/mem_cache/unified_cache/unified_tree_core.py
+@@ -1007,6 +1007,7 @@
+         return tuple(
+             comp.create_match_validator(match_device_only=match_device_only)
+             for comp in self.components
++            if params.require_swa or comp.component_type != ComponentType.SWA
+         )
+ 
+     def _match_prefix_helper(

@@ -1,0 +1,54 @@
+--- a/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
++++ b/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+@@ -973,7 +973,24 @@
+ 
+                 if q_replicate_active:
+                     # full-head Q from the gathered weight (skips Q all-gather)
++                    projection_input = q
+                     q = self.q_b_proj_replicated_forward(q)
++                    if (
++                        not getattr(self, "_glm54_rep_check", False)
++                        and not torch.cuda.is_current_stream_capturing()
++                    ):
++                        before = self.q_b_proj_forward(projection_input)
++                        rank = get_parallel().dcp_group.rank_in_group
++                        after = q[:, rank * self.num_local_heads : (rank + 1) * self.num_local_heads]
++                        rel = float(
++                            (after.float() - before.float()).norm() / before.float().norm().clamp_min(1e-8)
++                        )
++                        print(
++                            "GLM54 Qrep activation", self.layer_id, "rows", q.shape[0], "rel", rel, flush=True
++                        )
++                        if not rel < 0.015:
++                            raise RuntimeError("GLM54 qrep invalid")
++                        self._glm54_rep_check = True
+                 else:
+                     q = self.q_b_proj_forward(q)
+ 
+@@ -1612,10 +1629,13 @@
+                         and (
+                             # gfx950: the unprojected xGMI exchange bottlenecks decode
+                             attn_output.shape[0] >= (32 if _is_gfx95_supported else 512)
++                            or (
++                                self.dcp_size == 4
++                                and self._dcp_v_weights is not None
++                                and attn_output.shape[0] <= 64
++                            )
+                             # the push-combine reduce wins at any batch size
+-                            or dcp_push_combine_fits(
+-                                attn_output.shape[0] * self.num_local_heads
+-                            )
++                            or dcp_push_combine_fits(attn_output.shape[0] * self.num_local_heads)
+                         )
+                         and self.w_vc is not None
+                         and self.w_vc.dtype == torch.bfloat16
+@@ -1637,6 +1657,9 @@
+                                 attn_output.transpose(0, 1), weights
+                             ).transpose(0, 1)
+                             dcp_v_projected = True
++                            if not getattr(self, "_glm54_vlog", False):
++                                print("GLM54 Vrep", self.layer_id, tuple(attn_output.shape), flush=True)
++                                self._glm54_vlog = True
+                     reduced = None
+                     if dcp_v_projected:
+                         # One kernel pushes the peers' heads over NVLink and

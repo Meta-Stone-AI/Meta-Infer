@@ -1,0 +1,37 @@
+--- a/data/csrc/sparse_mla_sm120/attention_validation.h
++++ b/data/csrc/sparse_mla_sm120/attention_validation.h
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause
+ #pragma once
+ 
++#include <flashinfer/attention/sparse_mla_sm120/common/glm_fp4_staging.cuh>
+ #include <flashinfer/attention/sparse_mla_sm120/model/dsv41_layout.cuh>
+ #include <flashinfer/attention/sparse_mla_sm120/model/dsv4_nvfp4_layout.cuh>
+ #include <flashinfer/attention/sparse_mla_sm120/model/kv_cache_traits.cuh>
+@@ -53,6 +54,17 @@
+   TVM_FFI_ICHECK_GE(page_stride, rows * advance)
+       << name << " block stride is smaller than page capacity";
+   return {static_cast<int>(rows), static_cast<size_t>(page_stride), static_cast<int>(advance)};
++}
++
++inline int glm_packed_bytes(const TensorView& cache, ModelType model) {
++  const bool fp4 = model == ModelType::GLM_NSA && cache.ndim() >= 3 &&
++                   cache.size(-1) == GLM_FP4_ROW_BYTES;
++  if (fp4) {
++    const int token_axis = cache.ndim() == 4 && cache.size(1) == 1 ? 2 : 1;
++    TVM_FFI_ICHECK_EQ(cache.stride(token_axis), GLM_FP4_ROW_BYTES)
++        << "packed GLM KV requires tightly packed token rows";
++  }
++  return fp4 ? GLM_FP4_ROW_BYTES : bytes_per_token(model);
+ }
+ 
+ inline void check_attention_device(const TensorView& q, const TensorView& tensor,
+@@ -203,7 +215,7 @@
+     check_attention_device(q, value, "kv_cache");
+     const int bpt = IsDsv4Nvfp4  ? Dsv4Nvfp4Layout::BYTES_PER_TOKEN
+                     : compressed ? Dsv41Fp4Layout::BYTES_PER_TOKEN
+-                                 : format.bytes_per_token;
++                                 : glm_packed_bytes(value, static_cast<ModelType>(model));
+     if constexpr (IsDsv4Nvfp4) {
+       TVM_FFI_ICHECK(value.ndim() == 2 || value.size(-1) == bpt) << "NVFP4 cache width mismatch";
+     }

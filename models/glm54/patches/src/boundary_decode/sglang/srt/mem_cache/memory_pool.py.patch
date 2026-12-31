@@ -1,0 +1,13 @@
+--- a/sglang/srt/mem_cache/memory_pool.py
++++ b/sglang/srt/mem_cache/memory_pool.py
+@@ -5753,6 +5753,10 @@
+         if self.dsa_kv_cache_store_fp4:
+             from sglang.kernels.ops.kvcache.dsa_fp4 import store_dsa_fp4
+ 
++            # store_dsa_fp4 skips negative slots. Replicated draft and
++            # CP writes use span 1. DCP target receives widened global ids.
++            if self._write_loc_dcp_span > 1:
++                loc = self.owned_write_rows(loc)
+             store_dsa_fp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
+             return
+         if (

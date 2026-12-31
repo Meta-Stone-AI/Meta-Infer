@@ -1,0 +1,78 @@
+--- a/srt/managers/scheduler.py
++++ b/srt/managers/scheduler.py
+@@ -401,6 +401,10 @@
+ from sglang.srt.session.session_controller import SessionController
+ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+ from sglang.srt.speculative.dflash_utils import validate_dflash_request
++from sglang.srt.speculative.dfly_validation import (
++    dfly_targets_hy4_flash,
++    validate_dfly_request,
++)
+ from sglang.srt.speculative.eagle_utils import (
+     get_draft_recurrent_hidden_state_spec_from_config,
+ )
+@@ -433,6 +437,10 @@
+ from sglang.srt.utils.device import is_confidential_compute, is_npu
+ from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
++from sglang.srt.utils.request_lifecycle_logger import (
++    REQUEST_LIFECYCLE_LOG_ENABLED,
++    log_request_lifecycle,
++)
+ from sglang.srt.utils.weight_versions import record_weight_version_events
+ 
+ if is_mps():
+@@ -1551,6 +1559,8 @@
+             self.schedule_low_priority_values_first,
+             shortest_prefill_aging_factor=get_schedule().shortest_prefill_aging_factor,
+             bounded_lpm_enabled=self.dllm_config is None,
++            uniboost_gamma=get_schedule().uniboost_gamma,
++            uniboost_rank_invariant=get_parallel().tp_size > 1 or get_parallel().pp_size > 1,
+         )
+         self.policy._on_bounded_state_change = lambda active: (
+             self.waiting_queue.set_on_leave(
+@@ -3340,7 +3350,10 @@
+         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
+     ) -> Req:
+         """Extension point for request-local state, including session requests."""
+-        return Req(*args, **kwargs)
++        req = Req(*args, **kwargs)
++        if REQUEST_LIFECYCLE_LOG_ENABLED:
++            req.no_logs = recv_req.no_logs
++        return req
+ 
+     def handle_generate_request(
+         self,
+@@ -3540,8 +3553,17 @@
+             )
+             return
+ 
+-        if self.spec_algorithm.is_dflash_family():
+-            error_msg = validate_dflash_request(req, self.enable_overlap)
++        if self.spec_algorithm.uses_block_verify():
++            if self.spec_algorithm.is_dfly():
++                error_msg = validate_dfly_request(
++                    req,
++                    enable_overlap=self.enable_overlap,
++                    targets_hy4_flash=dfly_targets_hy4_flash(
++                        self.model_config.hf_config.architectures
++                    ),
++                )
++            else:
++                error_msg = validate_dflash_request(req, self.enable_overlap)
+             if error_msg is not None:
+                 req.set_finish_with_abort(error_msg)
+                 self.init_req_max_new_tokens(req)
+@@ -4916,6 +4938,12 @@
+             can_run_list=can_run_list, running_batch=running_batch, adder=adder
+         )
+ 
++        if REQUEST_LIFECYCLE_LOG_ENABLED:
++            for req in can_run_list:
++                if req.time_stats.forward_entry_time == 0.0:
++                    log_request_lifecycle(
++                        "scheduler.admitted", req, side=self.disaggregation_mode.value
++                    )
+         set_time_batch(can_run_list, "set_forward_entry_time")
+ 
+         # Create a new batch

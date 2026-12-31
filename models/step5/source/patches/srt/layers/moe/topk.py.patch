@@ -1,0 +1,83 @@
+--- a/srt/layers/moe/topk.py
++++ b/srt/layers/moe/topk.py
+@@ -252,7 +252,9 @@
+     from sglang.srt.hardware_backend.musa.kernels.topk import topk_sigmoid, topk_softmax
+ 
+ # -------------------------------- TopKConfig ---------------------------------------
++
+ 
++from mi_runtime import MODEL as _mi_model
+ 
+ @dataclass
+ class TopKConfig:
+@@ -281,6 +283,8 @@
+     # Draft-side MoE blocks set this False so they never write the target's
+     # process-global routed-experts capture buffer.
+     allow_routed_experts_capture: bool = True
++    if _mi_model == "step5":
++        custom_routing_handles_padding: bool = False
+     # Lazy materialization still needs the producer's solver and capture slot.
+     layer_id: Optional[int] = None
+     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
+@@ -697,6 +701,8 @@
+         num_expert_group: Optional[int] = None,
+         renormalize: bool = True,
+         custom_routing_function: Optional[Callable] = None,
++        num_fused_shared_experts: Optional[int] = None,
++        custom_routing_handles_padding: bool = False,
+         scoring_func: str = "softmax",
+         correction_bias: Optional[torch.Tensor] = None,
+         quant_config: Optional[QuantizationConfig] = None,
+@@ -723,6 +729,12 @@
+         self._runner_backend_bound = False
+ 
+         shared_experts = get_model().shared_experts
++        if num_fused_shared_experts is not None or custom_routing_handles_padding:
++            if _mi_model != "step5":
++                raise ValueError("Legacy routing options require METAINFER_MODEL=step5")
++            if num_fused_shared_experts not in (None, 0) or shared_experts.num_shared_topk_slots or shared_experts.use_waterfill:
++                raise ValueError("Step5 routes shared experts separately")
++
+         self.enable_waterfill = shared_experts.use_waterfill
+         self.waterfill_balancer = None
+         num_shared_slots = shared_experts.num_shared_topk_slots
+@@ -739,6 +751,8 @@
+             num_expert_group=num_expert_group,
+             shared_experts=shared_experts,
+             custom_routing_function=custom_routing_function,
++            **({"custom_routing_handles_padding": custom_routing_handles_padding}
++               if _mi_model == "step5" else {}),
+             correction_bias=correction_bias,
+             routed_scaling_factor=routed_scaling_factor,
+             apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+@@ -3127,16 +3141,26 @@
+                 **_fused_topk_kwargs,
+             )
+     else:
+-        # custom_routing_function itself is padding-unaware; its output on
+-        # padded rows is garbage. That is fine because _post_process_topk_ids
+-        # below masks rows >= num_token_non_padded (-1 on CUDA, 0 + zeroed
+-        # weights on HIP) after the logical->physical remap.
++        # v4 retains ownership of masking when remapping or capture needs logical IDs.
++        padded_rows_masked = (
++            _mi_model == "step5"
++            and _is_cuda
++            and topk_config.custom_routing_handles_padding
++            and num_token_non_padded is not None
++            and expert_location_dispatch_info is None
++            and not is_expert_remapping_enabled()
++            and num_shared_topk_slots == 0
++            and get_global_experts_capturer() is None
++            and not routing_overridden
++        )
+         fold_scale_after_routing = True
+         topk_weights, topk_ids = custom_routing_function(
+             hidden_states=hidden_states,
+             gating_output=router_logits,
+             topk=top_k_for_gate,
+             renormalize=renormalize,
++            **({"num_token_non_padded": num_token_non_padded}
++               if padded_rows_masked else {}),
+         )
+ 
+     if (

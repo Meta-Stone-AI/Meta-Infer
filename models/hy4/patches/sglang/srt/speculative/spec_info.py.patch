@@ -1,0 +1,447 @@
+--- a/srt/speculative/spec_info.py
++++ b/srt/speculative/spec_info.py
+@@ -1,13 +1,22 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
++if _mi_hy4:
++    if not _mi_prefill:
++        import os
+ from abc import ABC
+ from enum import Enum, IntEnum, auto
+ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
+ 
+ import torch
+ 
+-from sglang.srt.arg_groups.model_override_base import resolving_view
++if _mi_hy4:
++    from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
++else:
++    from sglang.srt.arg_groups.model_override_base import resolving_view
+ from sglang.srt.runtime_context import get_spec as get_spec_config
++if _mi_hy4:
++    from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+ from sglang.srt.speculative.spec_registry import (
+     _RESERVED_ALIASES,
+     CustomSpecAlgo,
+@@ -36,6 +45,8 @@
+     """
+ 
+     DFLASH = auto()
++    if _mi_hy4:
++        DFLY = auto()
+     UNO = auto()
+     DSPARK = auto()
+     EAGLE = auto()
+@@ -116,6 +127,10 @@
+     def is_dflash(self) -> bool:
+         return self == SpeculativeAlgorithm.DFLASH
+ 
++    if _mi_hy4:
++        def is_dfly(self) -> bool:
++            return self == SpeculativeAlgorithm.DFLY
++
+     def is_uno(self) -> bool:
+         return self == SpeculativeAlgorithm.UNO
+ 
+@@ -125,6 +140,10 @@
+     def is_dflash_family(self) -> bool:
+         return self.is_dflash() or self.is_dspark()
+ 
++    if _mi_hy4:
++        def uses_block_verify(self) -> bool:
++            return self.is_dflash_family() or self.is_dfly()
++
+     def is_standalone(self) -> bool:
+         return self == SpeculativeAlgorithm.STANDALONE
+ 
+@@ -198,72 +217,174 @@
+             needs_confidence_relay,
+         )
+ 
+-    def build_disagg_draft_input(
+-        self,
+-        batch: ScheduleBatch,
+-        last_tokens_tensor: torch.Tensor,
+-        future_map: FutureMap,
+-    ) -> Optional[SpecInput]:
+-        if self.is_eagle():
+-            from sglang.srt.speculative.eagle_disaggregation import (
+-                build_eagle_disagg_draft_input,
+-            )
++    if _mi_hy4:
++        if _mi_prefill:
++            def build_disagg_draft_input(
++                self,
++                batch: ScheduleBatch,
++                last_tokens_tensor: torch.Tensor,
++                future_map: FutureMap,
++            ) -> Optional[SpecInput]:
++                if self.is_eagle():
++                    from sglang.srt.speculative.eagle_disaggregation import (
++                        build_eagle_disagg_draft_input,
++                    )
+ 
+-            return build_eagle_disagg_draft_input(batch, last_tokens_tensor, future_map)
+-        if self.is_dspark():
+-            from sglang.srt.speculative.dspark_disaggregation import (
+-                build_dspark_disagg_draft_input,
+-            )
++                    return build_eagle_disagg_draft_input(batch, last_tokens_tensor, future_map)
++                if self.is_dspark():
++                    from sglang.srt.speculative.dspark_disaggregation import (
++                        build_dspark_disagg_draft_input,
++                    )
+ 
+-            return build_dspark_disagg_draft_input(
+-                batch, last_tokens_tensor, future_map
+-            )
+-        if self.is_dflash():
+-            from sglang.srt.speculative.dflash_disaggregation import (
+-                build_dflash_disagg_draft_input,
+-            )
++                    return build_dspark_disagg_draft_input(
++                        batch, last_tokens_tensor, future_map
++                    )
++                if self.is_dflash():
++                    from sglang.srt.speculative.dflash_disaggregation import (
++                        build_dflash_disagg_draft_input,
++                    )
+ 
+-            return build_dflash_disagg_draft_input(
+-                batch, last_tokens_tensor, future_map
+-            )
+-        return None
++                    return build_dflash_disagg_draft_input(
++                        batch, last_tokens_tensor, future_map
++                    )
++                return None
++        else:
++            def build_disagg_draft_input(
++                self,
++                batch: ScheduleBatch,
++                last_tokens_tensor: torch.Tensor,
++                future_map: FutureMap,
++            ) -> Optional[SpecInput]:
++                if self.is_eagle():
++                    from sglang.srt.speculative.eagle_disaggregation import (
++                        build_eagle_disagg_draft_input,
++                    )
+ 
++                    return build_eagle_disagg_draft_input(batch, last_tokens_tensor, future_map)
++                if self.is_dspark():
++                    from sglang.srt.speculative.dspark_disaggregation import (
++                        build_dspark_disagg_draft_input,
++                    )
++
++                    return build_dspark_disagg_draft_input(
++                        batch, last_tokens_tensor, future_map
++                    )
++                # On a new pool generation the DFly state is not live. The first
++                # verify scores the transferred bonus token, commits one target token,
++                # and records the target hidden and five index rows locally.
++                if self.is_dflash() or (self.is_dfly() and os.getenv("METAINFER_HY4_ENABLE_DFLY_PD") == "1"):
++                    from sglang.srt.speculative.dflash_disaggregation import (
++                        build_dflash_disagg_draft_input,
++                    )
++
++                    return build_dflash_disagg_draft_input(
++                        batch, last_tokens_tensor, future_map
++                    )
++                return None
++    else:
++        def build_disagg_draft_input(
++            self,
++            batch: ScheduleBatch,
++            last_tokens_tensor: torch.Tensor,
++            future_map: FutureMap,
++        ) -> Optional[SpecInput]:
++            if self.is_eagle():
++                from sglang.srt.speculative.eagle_disaggregation import (
++                    build_eagle_disagg_draft_input,
++                )
++
++                return build_eagle_disagg_draft_input(batch, last_tokens_tensor, future_map)
++            if self.is_dspark():
++                from sglang.srt.speculative.dspark_disaggregation import (
++                    build_dspark_disagg_draft_input,
++                )
++
++                return build_dspark_disagg_draft_input(
++                    batch, last_tokens_tensor, future_map
++                )
++            if self.is_dflash():
++                from sglang.srt.speculative.dflash_disaggregation import (
++                    build_dflash_disagg_draft_input,
++                )
++
++                return build_dflash_disagg_draft_input(
++                    batch, last_tokens_tensor, future_map
++                )
++            return None
++
+     def need_topk(self) -> bool:
+         return self.is_eagle() or self.is_standalone()
+ 
+-    def handle_server_args(self, server_args: ServerArgs) -> None:
+-        """Hook for per-algorithm server args mutation.
++    if _mi_hy4:
++        def handle_server_args(self, server_args: ServerArgs) -> None:
++            """Hook for per-algorithm server args mutation.
+ 
+         In-place updated.
+         """
+-        from sglang.srt.arg_groups.speculative_hook import (
+-            _handle_dflash,
+-            _handle_dspark,
+-            _handle_eagle_family,
+-            _handle_frozen_kv_mtp,
+-            _handle_ngram,
+-            _handle_uno,
+-        )
++            from sglang.srt.arg_groups.speculative_hook import (
++                _handle_dflash,
++                _handle_dfly,
++                _handle_dspark,
++                _handle_eagle_family,
++                _handle_frozen_kv_mtp,
++                _handle_ngram,
++                _handle_uno,
++            )
+ 
+-        # Validate for every algorithm at startup: the metrics paths read the
+-        # ragged-verify mode env and must not be where a typo'd value raises.
+-        from sglang.srt.speculative.ragged_verify import read_ragged_verify_mode
++            # Validate for every algorithm at startup: the metrics paths read the
++            # ragged-verify mode env and must not be where a typo'd value raises.
++            from sglang.srt.speculative.ragged_verify import read_ragged_verify_mode
+ 
+-        read_ragged_verify_mode()
++            read_ragged_verify_mode()
+ 
+-        if self.is_dflash():
+-            _handle_dflash(server_args)
+-        elif self.is_uno():
+-            _handle_uno(server_args)
+-        elif self.is_dspark():
+-            _handle_dspark(server_args)
+-        elif self.is_frozen_kv_mtp():
+-            _handle_frozen_kv_mtp(server_args)
+-        elif self.is_eagle() or self.is_standalone():
+-            _handle_eagle_family(server_args)
+-        elif self.is_ngram():
+-            _handle_ngram(server_args)
++            if self.is_dflash():
++                _handle_dflash(server_args)
++            elif self.is_dfly():
++                _handle_dfly(server_args)
++            elif self.is_uno():
++                _handle_uno(server_args)
++            elif self.is_dspark():
++                _handle_dspark(server_args)
++            elif self.is_frozen_kv_mtp():
++                _handle_frozen_kv_mtp(server_args)
++            elif self.is_eagle() or self.is_standalone():
++                _handle_eagle_family(server_args)
++            elif self.is_ngram():
++                _handle_ngram(server_args)
++    else:
++        def handle_server_args(self, server_args: ServerArgs) -> None:
++            """Hook for per-algorithm server args mutation.
+ 
++        In-place updated.
++        """
++            from sglang.srt.arg_groups.speculative_hook import (
++                _handle_dflash,
++                _handle_dspark,
++                _handle_eagle_family,
++                _handle_frozen_kv_mtp,
++                _handle_ngram,
++                _handle_uno,
++            )
++
++            # Validate for every algorithm at startup: the metrics paths read the
++            # ragged-verify mode env and must not be where a typo'd value raises.
++            from sglang.srt.speculative.ragged_verify import read_ragged_verify_mode
++
++            read_ragged_verify_mode()
++
++            if self.is_dflash():
++                _handle_dflash(server_args)
++            elif self.is_uno():
++                _handle_uno(server_args)
++            elif self.is_dspark():
++                _handle_dspark(server_args)
++            elif self.is_frozen_kv_mtp():
++                _handle_frozen_kv_mtp(server_args)
++            elif self.is_eagle() or self.is_standalone():
++                _handle_eagle_family(server_args)
++            elif self.is_ngram():
++                _handle_ngram(server_args)
++
+     def resolve_max_speculative_num_draft_tokens(
+         self, server_args: ServerArgs
+     ) -> Optional[int]:
+@@ -326,7 +447,21 @@
+             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+ 
+             return DFlashWorkerV2
++
++        if _mi_hy4:
++            if self.is_dfly():
++                if dfly_targets_hy4_flash(
++                    model_config_of(server_args).hf_config.architectures
++                ):
++                    from sglang.srt.speculative.dfly_flash_worker_v2 import (
++                        DFlyFlashWorkerV2,
++                    )
++
++                    return DFlyFlashWorkerV2
++                from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+ 
++                return DFlyWorkerV2
++
+         if self.is_uno():
+             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
+ 
+@@ -487,53 +622,103 @@
+     spec = get_spec_config()
+ 
+     spec_info = None
+-    if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
+-        from sglang.srt.speculative.eagle_info import EagleVerifyInput
++    if _mi_hy4:
++        if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
++            from sglang.srt.speculative.eagle_info import EagleVerifyInput
+ 
+-        if is_draft_worker:
+-            raise RuntimeError("This should not happen.")
+-        else:
+-            spec_info = EagleVerifyInput(
++            if is_draft_worker:
++                raise RuntimeError("This should not happen.")
++            else:
++                spec_info = EagleVerifyInput(
++                    draft_token=None,
++                    custom_mask=custom_mask,
++                    positions=None,
++                    retrieve_index=None,
++                    retrieve_next_token=None,
++                    retrieve_next_sibling=None,
++                    retrieve_cum_len=None,
++                    spec_steps=spec.speculative_num_steps,
++                    topk=spec.speculative_eagle_topk,
++                    draft_token_num=spec.speculative_num_draft_tokens,
++                    capture_hidden_mode=CaptureHiddenMode.FULL,
++                    seq_lens_sum=None,
++                    seq_lens_cpu=None,
++                )
++        elif spec_algorithm.uses_block_verify():
++            from sglang.srt.speculative.dflash_info import DFlashVerifyInput
++
++            # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
++            spec_info = DFlashVerifyInput(
+                 draft_token=None,
++                positions=None,
++                draft_token_num=spec.speculative_num_draft_tokens,
++                custom_mask=None,
++                capture_hidden_mode=(
++                    CaptureHiddenMode.NULL if is_draft_worker else CaptureHiddenMode.FULL
++                ),
++            )
++
++        elif spec_algorithm.is_ngram():
++            from sglang.srt.speculative.ngram_info import NgramVerifyInput
++
++            spec_info = NgramVerifyInput(
++                draft_token=None,
+                 custom_mask=custom_mask,
+                 positions=None,
+                 retrieve_index=None,
+                 retrieve_next_token=None,
+                 retrieve_next_sibling=None,
+-                retrieve_cum_len=None,
+-                spec_steps=spec.speculative_num_steps,
+-                topk=spec.speculative_eagle_topk,
+-                draft_token_num=spec.speculative_num_draft_tokens,
+-                capture_hidden_mode=CaptureHiddenMode.FULL,
+-                seq_lens_sum=None,
+-                seq_lens_cpu=None,
++                draft_token_num=num_tokens_per_req,
+             )
+-    elif spec_algorithm.is_dflash_family():
+-        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
++            spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
++    else:
++        if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
++            from sglang.srt.speculative.eagle_info import EagleVerifyInput
+ 
+-        # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
+-        spec_info = DFlashVerifyInput(
+-            draft_token=None,
+-            positions=None,
+-            draft_token_num=spec.speculative_num_draft_tokens,
+-            custom_mask=None,
+-            capture_hidden_mode=(
+-                CaptureHiddenMode.NULL if is_draft_worker else CaptureHiddenMode.FULL
+-            ),
+-        )
++            if is_draft_worker:
++                raise RuntimeError("This should not happen.")
++            else:
++                spec_info = EagleVerifyInput(
++                    draft_token=None,
++                    custom_mask=custom_mask,
++                    positions=None,
++                    retrieve_index=None,
++                    retrieve_next_token=None,
++                    retrieve_next_sibling=None,
++                    retrieve_cum_len=None,
++                    spec_steps=spec.speculative_num_steps,
++                    topk=spec.speculative_eagle_topk,
++                    draft_token_num=spec.speculative_num_draft_tokens,
++                    capture_hidden_mode=CaptureHiddenMode.FULL,
++                    seq_lens_sum=None,
++                    seq_lens_cpu=None,
++                )
++        elif spec_algorithm.is_dflash_family():
++            from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ 
+-    elif spec_algorithm.is_ngram():
+-        from sglang.srt.speculative.ngram_info import NgramVerifyInput
++            # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
++            spec_info = DFlashVerifyInput(
++                draft_token=None,
++                positions=None,
++                draft_token_num=spec.speculative_num_draft_tokens,
++                custom_mask=None,
++                capture_hidden_mode=(
++                    CaptureHiddenMode.NULL if is_draft_worker else CaptureHiddenMode.FULL
++                ),
++            )
+ 
+-        spec_info = NgramVerifyInput(
+-            draft_token=None,
+-            custom_mask=custom_mask,
+-            positions=None,
+-            retrieve_index=None,
+-            retrieve_next_token=None,
+-            retrieve_next_sibling=None,
+-            draft_token_num=num_tokens_per_req,
+-        )
+-        spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
++        elif spec_algorithm.is_ngram():
++            from sglang.srt.speculative.ngram_info import NgramVerifyInput
+ 
++            spec_info = NgramVerifyInput(
++                draft_token=None,
++                custom_mask=custom_mask,
++                positions=None,
++                retrieve_index=None,
++                retrieve_next_token=None,
++                retrieve_next_sibling=None,
++                draft_token_num=num_tokens_per_req,
++            )
++            spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
++
+     return spec_info

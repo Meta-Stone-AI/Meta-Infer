@@ -1,0 +1,28 @@
+--- a/srt/disaggregation/mooncake/conn.py
++++ b/srt/disaggregation/mooncake/conn.py
+@@ -2119,7 +2119,11 @@
+             dst_aux_item_lens = prefill_aux_item_lens
+ 
+         # Stop at the shorter list; see check_peer_aux_buffer_count.
+-        for i in range(min(len(prefill_aux_ptrs), len(dst_aux_ptrs))):
++        if (self.pp_size!=2 or len(prefill_aux_ptrs)!=len(dst_aux_ptrs)
++                or len(prefill_aux_ptrs)<10 or self.pp_rank not in (0,1)):
++            raise RuntimeError("PP2 metadata registration mismatch")
++        pivot=len(prefill_aux_ptrs)-2
++        for i in (range(pivot) if self.pp_rank==0 else range(pivot,pivot+2)):
+             length = prefill_aux_item_lens[i]
+             src_addr = prefill_aux_ptrs[i] + length * prefill_aux_index
+             dst_addr = dst_aux_ptrs[i] + dst_aux_item_lens[i] * req.dst_aux_index
+@@ -2136,7 +2140,11 @@
+         prefill_aux_ptrs = self.kv_args.aux_data_ptrs
+         prefill_aux_item_lens = self.kv_args.aux_item_lens
+ 
+-        for i in range(min(len(prefill_aux_ptrs), len(dst_aux_ptrs))):
++        if (self.pp_size!=2 or len(prefill_aux_ptrs)!=len(dst_aux_ptrs)
++                or len(prefill_aux_ptrs)<10 or self.pp_rank not in (0,1)):
++            raise RuntimeError("PP2 metadata registration mismatch")
++        pivot=len(prefill_aux_ptrs)-2
++        for i in (range(pivot) if self.pp_rank==0 else range(pivot,pivot+2)):
+             length = prefill_aux_item_lens[i]
+             src_addr = prefill_aux_ptrs[i] + length * prefill_aux_index
+             data = AuxDataCodec.serialize_data_from_buffer(src_addr, length)

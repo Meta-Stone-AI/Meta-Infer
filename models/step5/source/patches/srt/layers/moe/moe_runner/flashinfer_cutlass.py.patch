@@ -1,0 +1,194 @@
+--- a/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -8,6 +8,9 @@
+ 
+ from __future__ import annotations
+ from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
++
++from mi_runtime import MODEL as _mi_model, ROLE as _mi_role
++_STEP5_DECODE = _mi_model == "step5" and _mi_role == "decode"
+ 
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Optional
+@@ -41,6 +44,8 @@
+ from sglang.srt.utils import is_flashinfer_available
+ from sglang.srt.utils.device import is_sm120
+ from sglang.srt.utils.triton_utils import next_power_of_2
++
++_TUNE_STEP5_SM120_MOE = _STEP5_DECODE and os.environ.get("METAINFER_STEP5_ENABLE_SM120_NVFP4_MOE_TUNING") == "1"
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+@@ -187,6 +192,61 @@
+     )
+ 
+ 
++from contextvars import ContextVar
++
++full_block_layer = ContextVar("step5_full_block_layer", default=None)
++_verified_profiles = {}
++
++
++def _run_full_block(fn, **kw):
++    layer = full_block_layer.get()
++    x = kw["input"]
++    if not (
++        layer is not None
++        and x.shape[0] == 9856
++        and kw["ep_size"] == 4
++        and kw["input_sf"] is not None
++        and not kw["use_fused_finalize"]
++    ):
++        return fn(**kw)
++
++    weight = kw["fc1_expert_weights"]
++    key = (layer, weight.device, weight.data_ptr(), tuple(weight.shape))
++    if torch.cuda.is_current_stream_capturing():
++        profile = _verified_profiles.get(key)
++        if profile is not None:
++            kw["profile_ids"] = profile
++        return fn(**kw)
++
++    # The graph audit always compares against the caller's original profile.
++    # The candidate must not overwrite the eager output, even on failure.
++    reference = fn(**kw)
++    if key not in _verified_profiles:
++        import logging
++
++        pair = [14, 26]
++        trial = dict(kw, profile_ids=pair, output=torch.empty_like(kw["output"]))
++        try:
++            candidate = fn(**trial)[0]
++        except (RuntimeError, ValueError, NotImplementedError) as exc:
++            # Only recover from unsupported launch configurations. Device
++            # errors and unrelated failures must invalidate the run.
++            message = str(exc).lower()
++            if not isinstance(exc, NotImplementedError) and not (
++                any(word in message for word in ("profile", "tactic", "config"))
++                and any(word in message for word in (
++                    "unsupported", "not supported", "invalid", "out of range", "unavailable"
++                ))
++            ):
++                raise
++            logging.getLogger(__name__).warning("Step5 layer %s: %s", layer, exc)
++            _verified_profiles[key] = None
++        else:
++            exact = torch.equal(reference[0].view(torch.uint8), candidate.view(torch.uint8))
++            _verified_profiles[key] = pair if exact else None
++    return reference
++
++
+ def _activation_type(runner_config: MoeRunnerConfig):
+     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import get_activation_type
+ 
+@@ -197,6 +257,9 @@
+             is_gated=runner_config.is_gated,
+         )
+     )
++    if (_mi_model == "step5" and runner_config.is_gated
++            and runner_config.activation == "silu" and runner_config.silu_clamp_mode == "post"):
++        return ActivationType.SwigluStep
+     supported = {
+         ActivationType.Swiglu,
+         ActivationType.Geglu,
+@@ -319,7 +382,7 @@
+     output: Optional[torch.Tensor] = None,
+     enable_alltoall: bool = False,
+ ) -> torch.Tensor:
+-    flashinfer_cutlass_fused_moe, _ = _flashinfer_cutlass_fused_moe()
++    flashinfer_cutlass_fused_moe, ActivationType = _flashinfer_cutlass_fused_moe()
+ 
+     dispatch_output = _prescale_router_weight_on_input(dispatch_output, runner_config)
+     topk_output = dispatch_output.topk_output
+@@ -385,7 +448,7 @@
+             quant_scales[5],
+         ]
+ 
+-    if not _mi_hy4:
++    if not _mi_hy4 and _mi_model != "step5":
+         if _GLM53_B12X_PREFILL:
+             from .glm53_b12x_prefill import try_run as try_prefill
+             if try_prefill(x=x, x_sf=x_sf, topk_ids=topk_ids,
+@@ -401,7 +464,68 @@
+                        runner_config=runner_config, output=output,
+                        enable_alltoall=enable_alltoall):
+                 return output
+-    output = flashinfer_cutlass_fused_moe(
++    activation_type = _activation_type(runner_config)
++    fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
++    tuned_kwargs = {}
++    if (
++        _TUNE_STEP5_SM120_MOE
++        and quant_info.quant_type == "fp4"
++        and x.dtype == torch.bfloat16
++        and x_sf is None
++        and 0 < x.shape[0] <= 104
++        and (
++            x.shape[0] <= 96
++            or (
++                getattr(quant_info.w13_weight, "_step5_warp_ready", False)
++                and quant_info.swiglu_limit is not None
++                and x.is_contiguous()
++                and output.is_contiguous()
++                and topk_ids.dtype == torch.int32
++                and output.dtype == torch.bfloat16
++            )
++        )
++        and x.shape[0] % 4 == 0
++        and x.shape[1] == 4096
++        and (
++            w13_weight.shape[0] == 44
++            or (os.environ.get("METAINFER_STEP5_ENABLE_EXPERT_BALANCING") == "1" and w13_weight.shape[0] in (48, 52))
++        )
++        and w13_weight.shape[1:] == (3072, 256)
++        and w2_weight.shape == (w13_weight.shape[0], 4096, 96)
++        and topk_ids.shape[1] == 8
++        and runner_config.moe_tp_size == 1
++        and runner_config.moe_ep_size == 8
++        and activation_type == ActivationType.SwigluStep
++        and not enable_alltoall
++        and fused_finalize
++        and torch.cuda.get_device_capability(x.device) == (12, 0)
++    ):
++        # Measured with rotating NVFP4 weights and EP=8 sparse routing.
++        # These profile IDs are from the pinned FlashInfer 0.7.1 SM120 build.
++        tuned_kwargs["profile_ids"] = [13, 36]
++
++    if _STEP5_DECODE and getattr(quant_info.w13_weight, "_step5_warp_ready", False):
++        from sglang.srt.models import stream_moe as warp_moe
++        if (tuned_kwargs and quant_info.swiglu_limit is not None
++                and x.is_contiguous() and output.is_contiguous()
++                and topk_ids.dtype == torch.int32 and output.dtype == torch.bfloat16):
++            return warp_moe.serving(
++                (w13_weight, w2_weight, *quant_scales, quant_info.swiglu_limit),
++                topk_ids.contiguous(), x, topk_weights.contiguous(), output, runner_config.moe_ep_rank,
++            )
++        # For non-decode inputs restore the original bit layout for CUTLASS.
++        w13_weight, quant_scales[1] = warp_moe.unpack(w13_weight, quant_scales[1])
++        w2_weight, quant_scales[4] = warp_moe.unpack(w2_weight, quant_scales[4])
++
++
++    if tuned_kwargs:
++        # IDs are version-specific. The independent stream kernel above does not use them.
++        import flashinfer
++        if flashinfer.__version__.split("+")[0] != "0.7.1":
++            tuned_kwargs.clear()
++
++    output = _run_full_block(
++        flashinfer_cutlass_fused_moe,
+         output=output,
+         input=x,
+         token_selected_experts=topk_ids.to(torch.int),
+@@ -419,9 +543,10 @@
+         tp_size=runner_config.moe_tp_size,
+         tp_rank=runner_config.moe_tp_rank,
+         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
+-        activation_type=_activation_type(runner_config),
++        activation_type=activation_type,
+         enable_alltoall=enable_alltoall,
+-        use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
++        use_fused_finalize=fused_finalize,
++        **tuned_kwargs,
+     )[0]
+ 
+     if quant_info.quant_type in ("bf16", "fp8"):

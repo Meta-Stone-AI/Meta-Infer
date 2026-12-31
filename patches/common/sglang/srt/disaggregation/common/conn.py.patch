@@ -1,0 +1,839 @@
+--- a/srt/disaggregation/common/conn.py
++++ b/srt/disaggregation/common/conn.py
+@@ -1,9 +1,11 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import asyncio
+ import concurrent.futures
+ import dataclasses
+ import logging
++import os
+ import threading
+ import time
+ from collections import defaultdict
+@@ -44,16 +46,30 @@
+ )
+ from sglang.srt.disaggregation.mode import DisaggregationMode
+ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+-from sglang.srt.disaggregation.utils import (
+-    MetadataBuffers,
+-    check_stage_state_wires,
+-    check_state_wire,
+-    filter_kv_indices_for_cp_rank,
+-    filter_kv_indices_for_shard_rank,
+-    get_dsv41_spec_layout,
+-    get_spec_kv_layout,
+-    state_wire,
+-)
++if _mi_hy4:
++    from sglang.srt.disaggregation.utils import (
++        MetadataBuffers,
++        check_stage_state_wires,
++        check_state_wire,
++        filter_kv_indices_for_cp_rank,
++        filter_kv_indices_for_shard_rank,
++        get_dsv41_spec_layout,
++        get_spec_kv_layout,
++        state_wire,
++    )
++else:
++    from sglang.srt.disaggregation.utils import (
++        MetadataBuffers,
++        check_stage_state_wires,
++        check_state_wire,
++        carries_pd_draft_state,
++        check_pd_draft_state_compat,
++        filter_kv_indices_for_cp_rank,
++        filter_kv_indices_for_shard_rank,
++        get_dsv41_spec_layout,
++        get_spec_kv_layout,
++        state_wire,
++    )
+ from sglang.srt.environ import envs
+ from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
+ from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
+@@ -106,6 +122,31 @@
+     return session
+ 
+ 
++if _mi_hy4:
++    def _kv_cache_dtype_for_transfer(args, is_mla_backend: bool) -> str:
++        if os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") != "1":
++            return args.kv_cache_dtype_str
++
++        # P and D register target buffers first and append the draft buffers.
++        # Each registered MLA target item is one page of actual pool storage.
++        target_count = len(args.kv_item_lens) - args.num_draft_entries
++        target_page_bytes = set(args.kv_item_lens[:max(0, target_count)])
++        expected_page_bytes = 432 * args.page_size
++        if (
++            not is_mla_backend
++            or args.kv_cache_dtype_str != "fp8_e4m3"
++            or target_page_bytes != {expected_page_bytes}
++        ):
++            raise RuntimeError(
++                "METAINFER_HY4_ENABLE_NVFP4_MLA_KV=1 requires 432-byte packed target MLA KV "
++                "before PD registration; "
++                f"got dtype={args.kv_cache_dtype_str}, mla={is_mla_backend}, "
++                f"target page bytes={sorted(target_page_bytes)}, "
++                f"expected page bytes={expected_page_bytes}."
++            )
++        return "hy4_nvfp4_mla_432"
++
++
+ class KVTransferError(Exception):
+     def __init__(
+         self,
+@@ -150,6 +191,8 @@
+     # already knows the prefill host (the bootstrap_addr host), so it can POST
+     # /generate to http://{bootstrap_host}:{prefill_http_port} to trigger a KV
+     # recompute -- no router-injected pd_rebootstrap_prefill_url needed.
++    if not _mi_hy4:
++        carries_draft_state: Optional[bool] = None
+     prefill_http_port: Optional[int] = None
+ 
+     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
+@@ -160,21 +203,40 @@
+     required_dst_info_num: Optional[int] = None
+     required_prefill_response_num: Optional[int] = None
+ 
+-    def __post_init__(self):
+-        self.attn_tp_size = int(self.attn_tp_size)
+-        self.attn_cp_size = int(self.attn_cp_size)
+-        self.dp_size = int(self.dp_size)
+-        self.pp_size = int(self.pp_size)
+-        self.page_size = int(self.page_size) if self.page_size is not None else None
+-        self.kv_cache_dtype = (
+-            str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
+-        )
+-        self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
+-        self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
+-        self.stores_to_linker = bool(self.stores_to_linker)
+-        self.prefill_http_port = (
+-            int(self.prefill_http_port) if self.prefill_http_port is not None else None
+-        )
++    if _mi_hy4:
++        def __post_init__(self):
++            self.attn_tp_size = int(self.attn_tp_size)
++            self.attn_cp_size = int(self.attn_cp_size)
++            self.dp_size = int(self.dp_size)
++            self.pp_size = int(self.pp_size)
++            self.page_size = int(self.page_size) if self.page_size is not None else None
++            self.kv_cache_dtype = (
++                str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
++            )
++            self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
++            self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
++            self.stores_to_linker = bool(self.stores_to_linker)
++            self.prefill_http_port = (
++                int(self.prefill_http_port) if self.prefill_http_port is not None else None
++            )
++    else:
++        def __post_init__(self):
++            self.attn_tp_size = int(self.attn_tp_size)
++            self.attn_cp_size = int(self.attn_cp_size)
++            self.dp_size = int(self.dp_size)
++            self.pp_size = int(self.pp_size)
++            self.page_size = int(self.page_size) if self.page_size is not None else None
++            self.kv_cache_dtype = (
++                str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
++            )
++            self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
++            self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
++            self.stores_to_linker = bool(self.stores_to_linker)
++            self.prefill_http_port = (
++                int(self.prefill_http_port) if self.prefill_http_port is not None else None
++            )
++            if self.carries_draft_state is not None:
++                self.carries_draft_state = bool(self.carries_draft_state)
+ 
+ 
+ @dataclasses.dataclass
+@@ -308,6 +370,22 @@
+         self.finished = 0
+ 
+ 
++if not _mi_hy4:
++    def _glm53_dcp_full_cp_prefill_compatible(manager, info):
++        # The validated GLM P path reconstructs complete history on every CP rank.
++        # Select only CP0 for transfer; retain native DCP relayout, PP mapping,
++        # buffer geometry checks, draft replication and DSA side-state handling.
++        return (
++            os.environ.get("METAINFER_GLM53_ENABLE_DCP_PD") == "1"
++            and manager.dcp_size in (2, 4, 8)
++            and manager.attn_cp_size == 1
++            and manager.is_mla_backend
++            and not manager.enable_all_cp_ranks_for_transfer
++            and info.attn_cp_size == 4
++            and info.attn_tp_size == 1
++            and not info.enable_dsa_cache_layer_split
++            and not info.enable_kv_cache_sharding
++        )
+ class CommonKVManager(BaseKVManager):
+     defer_decode_allocation: bool = False
+     deferred_bootstrap: Optional[DeferredBootstrap] = None
+@@ -334,6 +412,8 @@
+ 
+     # Logical-page KV sharding (PD prefill only): this rank's slot in the
+     # shard group. Each rank owns a subset of logical KV pages.
++    if not _mi_hy4:
++        carries_draft_state: bool = False
+     kv_shard_rank: int = 0
+     kv_shard_size: int = 1
+     # QSA prefill KV sharding under CP-TP group sharing: decode pulls KV pages from
+@@ -361,10 +441,15 @@
+             get_disagg().disaggregation_max_top_logprobs_num
+             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+         )
+-        self.kv_cache_dtype_str = args.kv_cache_dtype_str
++        if _mi_hy4:
++            self.kv_cache_dtype_str = _kv_cache_dtype_for_transfer(args, is_mla_backend)
++        else:
++            self.kv_cache_dtype_str = args.kv_cache_dtype_str
+         self.kv_layout = args.kv_layout
+         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
+         self.spec_kv_layout = get_spec_kv_layout(args)
++        if not _mi_hy4:
++            self.carries_draft_state = carries_pd_draft_state()
+         self.kv_item_lens_sum = sum(args.kv_item_lens)
+         self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
+         self.is_mla_backend = is_mla_backend
+@@ -1550,6 +1635,10 @@
+ 
+         self._check_prefill_state_entries(info)
+ 
++        if not _mi_hy4:
++            check_pd_draft_state_compat(
++                info.carries_draft_state, self.carries_draft_state
++            )
+         local_layout = self.dsv41_spec_layout
+         if local_layout is not None or info.dsv41_spec_layout is not None:
+             if local_layout != info.dsv41_spec_layout:
+@@ -1616,21 +1705,49 @@
+                     f"state types {[st.value for st in block_scale_states]}."
+                 )
+ 
+-        if self.dcp_size > 1:
+-            if not (self.is_mla_backend or self.is_hybrid_mla_backend):
+-                raise RuntimeError(
+-                    "PD decode DCP requires an MLA or hybrid-MLA KV pool."
++        if _mi_hy4:
++            if self.dcp_size > 1:
++                if not (self.is_mla_backend or self.is_hybrid_mla_backend):
++                    raise RuntimeError(
++                        "PD decode DCP requires an MLA or hybrid-MLA KV pool."
++                    )
++                replicated_hyv4_cp = (
++                    os.getenv("METAINFER_HY4_ENABLE_REPLICATED_PD_CP") == "1"
++                    and self.is_mla_backend
++                    and not self.is_hybrid_mla_backend
++                    and StateType.DSA in self.kv_args.state_types
++                    and info.attn_cp_size == 4
++                    and not info.enable_dsa_cache_layer_split
++                    and not info.enable_kv_cache_sharding
++                    and not self.enable_all_cp_ranks_for_transfer
+                 )
+-            if info.attn_cp_size != 1:
+-                raise RuntimeError(
+-                    "PD decode DCP currently requires prefill attention CP=1, "
+-                    f"got {info.attn_cp_size}."
+-                )
+-            if info.enable_kv_cache_sharding:
+-                raise RuntimeError(
+-                    "PD decode DCP does not support a prefill with "
+-                    "--enable-kv-cache-sharding."
+-                )
++                if info.attn_cp_size != 1 and not replicated_hyv4_cp:
++                    raise RuntimeError(
++                        "PD decode DCP requires a CP1 prefill or qualified replicated CP4, "
++                        f"got {info.attn_cp_size}."
++                    )
++                if info.enable_kv_cache_sharding:
++                    raise RuntimeError(
++                        "PD decode DCP does not support a prefill with "
++                        "--enable-kv-cache-sharding."
++                    )
++        else:
++            if self.dcp_size > 1:
++                if not (self.is_mla_backend or self.is_hybrid_mla_backend):
++                    raise RuntimeError(
++                        "PD decode DCP requires an MLA or hybrid-MLA KV pool."
++                    )
++                if (info.attn_cp_size != 1
++                        and not _glm53_dcp_full_cp_prefill_compatible(self, info)):
++                    raise RuntimeError(
++                        "PD decode DCP currently requires prefill attention CP=1 or the bounded GLM CP4 experiment, "
++                        f"got {info.attn_cp_size}."
++                    )
++                if info.enable_kv_cache_sharding:
++                    raise RuntimeError(
++                        "PD decode DCP does not support a prefill with "
++                        "--enable-kv-cache-sharding."
++                    )
+ 
+         self._resolve_rank_mapping(info)
+         self.prefill_info_table[bootstrap_addr] = info
+@@ -1784,33 +1901,63 @@
+         if get_parallel().enable_cp_tp_group_sharing:
+             # Decode pairs its TP rank r with this CP rank r (see __init__).
+             attn_tp, attn_cp = attn_cp, (1, 0)
+-        payload = {
+-            "attn_tp_size": attn_tp[0],
+-            "attn_tp_rank": attn_tp[1],
+-            "attn_cp_size": attn_cp[0],
+-            "attn_cp_rank": attn_cp[1],
+-            "attn_dp_size": self.attn_dp_size,
+-            "attn_dp_rank": self.attn_dp_rank,
+-            "pp_size": self.pp_size,
+-            "pp_rank": self.pp_rank,
+-            "system_dp_size": self.system_dp_size,
+-            "system_dp_rank": self.system_dp_rank,
+-            "rank_ip": self.local_ip,
+-            "rank_port": self.rank_port,
+-            "page_size": self.kv_args.page_size,
+-            "kv_cache_dtype": self.kv_cache_dtype_str,
+-            "kv_layout": self.kv_layout,
+-            "dsv41_spec_layout": self.dsv41_spec_layout,
+-            "spec_kv_layout": self.spec_kv_layout or None,
+-            "load_balance_method": get_parallel().load_balance_method,
+-            "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
+-            "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
+-            "stores_to_linker": get_memory().enable_unified_cache_external_linker,
+-            # Self-register the HTTP API port so the decode can derive the PD
+-            # retract rebootstrap /generate URL from bootstrap info instead of a
+-            # router-injected pd_rebootstrap_prefill_url.
+-            "prefill_http_port": get_serving().port,
+-        }
++        if _mi_hy4:
++            payload = {
++                "attn_tp_size": attn_tp[0],
++                "attn_tp_rank": attn_tp[1],
++                "attn_cp_size": attn_cp[0],
++                "attn_cp_rank": attn_cp[1],
++                "attn_dp_size": self.attn_dp_size,
++                "attn_dp_rank": self.attn_dp_rank,
++                "pp_size": self.pp_size,
++                "pp_rank": self.pp_rank,
++                "system_dp_size": self.system_dp_size,
++                "system_dp_rank": self.system_dp_rank,
++                "rank_ip": self.local_ip,
++                "rank_port": self.rank_port,
++                "page_size": self.kv_args.page_size,
++                "kv_cache_dtype": self.kv_cache_dtype_str,
++                "kv_layout": self.kv_layout,
++                "dsv41_spec_layout": self.dsv41_spec_layout,
++                "spec_kv_layout": self.spec_kv_layout or None,
++                "load_balance_method": get_parallel().load_balance_method,
++                "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
++                "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
++                "stores_to_linker": get_memory().enable_unified_cache_external_linker,
++                # Self-register the HTTP API port so the decode can derive the PD
++                # retract rebootstrap /generate URL from bootstrap info instead of a
++                # router-injected pd_rebootstrap_prefill_url.
++                "prefill_http_port": get_serving().port,
++            }
++        else:
++            payload = {
++                "attn_tp_size": attn_tp[0],
++                "attn_tp_rank": attn_tp[1],
++                "attn_cp_size": attn_cp[0],
++                "attn_cp_rank": attn_cp[1],
++                "attn_dp_size": self.attn_dp_size,
++                "attn_dp_rank": self.attn_dp_rank,
++                "pp_size": self.pp_size,
++                "pp_rank": self.pp_rank,
++                "system_dp_size": self.system_dp_size,
++                "system_dp_rank": self.system_dp_rank,
++                "rank_ip": self.local_ip,
++                "rank_port": self.rank_port,
++                "page_size": self.kv_args.page_size,
++                "kv_cache_dtype": self.kv_cache_dtype_str,
++                "kv_layout": self.kv_layout,
++                "dsv41_spec_layout": self.dsv41_spec_layout,
++                "spec_kv_layout": self.spec_kv_layout or None,
++                "carries_draft_state": self.carries_draft_state,
++                "load_balance_method": get_parallel().load_balance_method,
++                "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
++                "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
++                "stores_to_linker": get_memory().enable_unified_cache_external_linker,
++                # Self-register the HTTP API port so the decode can derive the PD
++                # retract rebootstrap /generate URL from bootstrap info instead of a
++                # router-injected pd_rebootstrap_prefill_url.
++                "prefill_http_port": get_serving().port,
++            }
+ 
+         payload["decode_allocation_policy"] = (
+             get_disagg().disaggregation_decode_allocation_policy
+@@ -2512,45 +2659,129 @@
+ 
+         return kv_indices, index_slice, is_last_chunk, False
+ 
+-    def send(
+-        self,
+-        kv_indices: npt.NDArray[np.int32],
+-        state_indices: Optional[List] = None,
+-        num_kv_tokens: Optional[int] = None,
+-        indices_event: Optional[object] = None,
+-    ):
+-        if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+-            return
++    if _mi_hy4:
++        if _mi_prefill:
++            def send(
++                self,
++                kv_indices: npt.NDArray[np.int32],
++                state_indices: Optional[List] = None,
++                num_kv_tokens: Optional[int] = None,
++                indices_event: Optional[object] = None,
++                *,
++                omit_aux: bool = False,
++            ):
++                if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
++                    return
+ 
+-        kv_indices, index_slice, is_last_chunk, should_skip = (
+-            self._prepare_send_indices(kv_indices, state_indices)
+-        )
+-        if should_skip:
+-            return
++                kv_indices, index_slice, is_last_chunk, should_skip = (
++                    self._prepare_send_indices(kv_indices, state_indices)
++                )
++                if should_skip:
++                    return
+ 
+-        state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
+-        if self._transfer_start_time is None and (
+-            len(kv_indices) > 0 or state_indices is not None
+-        ):
+-            self._transfer_start_time = time.perf_counter()
++                state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
++                if self._transfer_start_time is None and (
++                    len(kv_indices) > 0 or state_indices is not None
++                ):
++                    self._transfer_start_time = time.perf_counter()
+ 
+-        # The early-send event belongs to exactly one chunk; the Mooncake, Mori
+-        # and NIXL workers synchronize on it before reading source KV.
+-        wait_event = self._early_send_wait_event
+-        self._early_send_wait_event = None
+-        self.kv_mgr.add_transfer_request(
+-            self.bootstrap_room,
+-            kv_indices,
+-            index_slice,
+-            is_last_chunk,
+-            aux_index=self.aux_index if is_last_chunk else None,
+-            state_indices=state_indices if is_last_chunk else None,
+-            num_kv_tokens=num_kv_tokens,
+-            wait_event=wait_event,
+-            indices_event=indices_event,
+-            trace_ctx=self.trace_ctx.copy_for_thread(),
+-        )
+-        self._record_transfer_indices(kv_indices, state_indices)
++                # The early-send event belongs to exactly one chunk; the Mooncake, Mori
++                # and NIXL workers synchronize on it before reading source KV.
++                wait_event = self._early_send_wait_event
++                self._early_send_wait_event = None
++                self.kv_mgr.add_transfer_request(
++                    self.bootstrap_room,
++                    kv_indices,
++                    index_slice,
++                    is_last_chunk,
++                    aux_index=self.aux_index if is_last_chunk and not omit_aux else None,
++                    state_indices=state_indices if is_last_chunk else None,
++                    num_kv_tokens=num_kv_tokens,
++                    wait_event=wait_event,
++                    indices_event=indices_event,
++                    trace_ctx=self.trace_ctx.copy_for_thread(),
++                )
++                self._record_transfer_indices(kv_indices, state_indices)
++        else:
++            def send(
++                self,
++                kv_indices: npt.NDArray[np.int32],
++                state_indices: Optional[List] = None,
++                num_kv_tokens: Optional[int] = None,
++                indices_event: Optional[object] = None,
++            ):
++                if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
++                    return
++
++                kv_indices, index_slice, is_last_chunk, should_skip = (
++                    self._prepare_send_indices(kv_indices, state_indices)
++                )
++                if should_skip:
++                    return
++
++                state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
++                if self._transfer_start_time is None and (
++                    len(kv_indices) > 0 or state_indices is not None
++                ):
++                    self._transfer_start_time = time.perf_counter()
++
++                # The early-send event belongs to exactly one chunk; the Mooncake, Mori
++                # and NIXL workers synchronize on it before reading source KV.
++                wait_event = self._early_send_wait_event
++                self._early_send_wait_event = None
++                self.kv_mgr.add_transfer_request(
++                    self.bootstrap_room,
++                    kv_indices,
++                    index_slice,
++                    is_last_chunk,
++                    aux_index=self.aux_index if is_last_chunk else None,
++                    state_indices=state_indices if is_last_chunk else None,
++                    num_kv_tokens=num_kv_tokens,
++                    wait_event=wait_event,
++                    indices_event=indices_event,
++                    trace_ctx=self.trace_ctx.copy_for_thread(),
++                )
++                self._record_transfer_indices(kv_indices, state_indices)
++    else:
++        def send(
++            self,
++            kv_indices: npt.NDArray[np.int32],
++            state_indices: Optional[List] = None,
++            num_kv_tokens: Optional[int] = None,
++            indices_event: Optional[object] = None,
++        ):
++            if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
++                return
++
++            kv_indices, index_slice, is_last_chunk, should_skip = (
++                self._prepare_send_indices(kv_indices, state_indices)
++            )
++            if should_skip:
++                return
++
++            state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
++            if self._transfer_start_time is None and (
++                len(kv_indices) > 0 or state_indices is not None
++            ):
++                self._transfer_start_time = time.perf_counter()
++
++            # The early-send event belongs to exactly one chunk; the Mooncake, Mori
++            # and NIXL workers synchronize on it before reading source KV.
++            wait_event = self._early_send_wait_event
++            self._early_send_wait_event = None
++            self.kv_mgr.add_transfer_request(
++                self.bootstrap_room,
++                kv_indices,
++                index_slice,
++                is_last_chunk,
++                aux_index=self.aux_index if is_last_chunk else None,
++                state_indices=state_indices if is_last_chunk else None,
++                num_kv_tokens=num_kv_tokens,
++                wait_event=wait_event,
++                indices_event=indices_event,
++                trace_ctx=self.trace_ctx.copy_for_thread(),
++            )
++            self._record_transfer_indices(kv_indices, state_indices)
+ 
+     def poll(self) -> KVPoll:
+         return self._poll_with_status(self.kv_mgr.check_status)
+@@ -3238,47 +3469,90 @@
+ 
+ 
+ class CommonKVBootstrapServer(BaseKVBootstrapServer):
+-    def __init__(self, host: str, port: int):
+-        self.host = host
+-        self.port = port
+-        self.app = web.Application()
+-        self.store = dict()
+-        self.lock = asyncio.Lock()
+-        # The event loop only keeps weak references to tasks, so a long-lived
+-        # task needs a strong reference to survive garbage collection.
+-        self._background_tasks: Set[asyncio.Task] = set()
+-        self._setup_routes()
+-        self.pp_size = None
+-        self.attn_tp_size = None
+-        self.attn_cp_size = None
+-        self.dp_size = None
+-        self.page_size = None
+-        self.kv_cache_dtype: Optional[str] = None
+-        self.kv_layout: Optional[str] = None
+-        self.dsv41_spec_layout: Optional[dict] = None
+-        self.spec_kv_layout: Optional[dict] = None
+-        self.state_wire_by_stage: Dict[int, Optional[list]] = {}
+-        self.follow_bootstrap_room: Optional[bool] = None
+-        self.enable_dsa_cache_layer_split: Optional[bool] = None
+-        self.enable_kv_cache_sharding: Optional[bool] = None
+-        self.stores_to_linker: Optional[bool] = None
+-        self.prefill_http_port: Optional[int] = None
+-        self.decode_allocation_policy = "early"
+-        self.prefill_port_table: Dict[
+-            int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
+-        ] = {}
+-        self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
+-        self._registered_count = 0
+-        self.entry_cleanup_interval = (
+-            envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
+-        )
++    if _mi_hy4:
++        def __init__(self, host: str, port: int):
++            self.host = host
++            self.port = port
++            self.app = web.Application()
++            self.store = dict()
++            self.lock = asyncio.Lock()
++            # The event loop only keeps weak references to tasks, so a long-lived
++            # task needs a strong reference to survive garbage collection.
++            self._background_tasks: Set[asyncio.Task] = set()
++            self._setup_routes()
++            self.pp_size = None
++            self.attn_tp_size = None
++            self.attn_cp_size = None
++            self.dp_size = None
++            self.page_size = None
++            self.kv_cache_dtype: Optional[str] = None
++            self.kv_layout: Optional[str] = None
++            self.dsv41_spec_layout: Optional[dict] = None
++            self.spec_kv_layout: Optional[dict] = None
++            self.state_wire_by_stage: Dict[int, Optional[list]] = {}
++            self.follow_bootstrap_room: Optional[bool] = None
++            self.enable_dsa_cache_layer_split: Optional[bool] = None
++            self.enable_kv_cache_sharding: Optional[bool] = None
++            self.stores_to_linker: Optional[bool] = None
++            self.prefill_http_port: Optional[int] = None
++            self.decode_allocation_policy = "early"
++            self.prefill_port_table: Dict[
++                int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
++            ] = {}
++            self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
++            self._registered_count = 0
++            self.entry_cleanup_interval = (
++                envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
++            )
+ 
+-        # Start bootstrap server
+-        self._loop: Optional[asyncio.AbstractEventLoop] = None
+-        self._runner: Optional[web.AppRunner] = None
+-        self.thread = threading.Thread(target=self._run_server, daemon=True)
+-        self.run()
++            # Start bootstrap server
++            self._loop: Optional[asyncio.AbstractEventLoop] = None
++            self._runner: Optional[web.AppRunner] = None
++            self.thread = threading.Thread(target=self._run_server, daemon=True)
++            self.run()
++    else:
++        def __init__(self, host: str, port: int):
++            self.host = host
++            self.port = port
++            self.app = web.Application()
++            self.store = dict()
++            self.lock = asyncio.Lock()
++            # The event loop only keeps weak references to tasks, so a long-lived
++            # task needs a strong reference to survive garbage collection.
++            self._background_tasks: Set[asyncio.Task] = set()
++            self._setup_routes()
++            self.pp_size = None
++            self.attn_tp_size = None
++            self.attn_cp_size = None
++            self.dp_size = None
++            self.page_size = None
++            self.kv_cache_dtype: Optional[str] = None
++            self.kv_layout: Optional[str] = None
++            self.dsv41_spec_layout: Optional[dict] = None
++            self.spec_kv_layout: Optional[dict] = None
++            self.state_wire_by_stage: Dict[int, Optional[list]] = {}
++            self.carries_draft_state: Optional[bool] = None
++            self.follow_bootstrap_room: Optional[bool] = None
++            self.enable_dsa_cache_layer_split: Optional[bool] = None
++            self.enable_kv_cache_sharding: Optional[bool] = None
++            self.stores_to_linker: Optional[bool] = None
++            self.prefill_http_port: Optional[int] = None
++            self.decode_allocation_policy = "early"
++            self.prefill_port_table: Dict[
++                int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
++            ] = {}
++            self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
++            self._registered_count = 0
++            self.entry_cleanup_interval = (
++                envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
++            )
+ 
++            # Start bootstrap server
++            self._loop: Optional[asyncio.AbstractEventLoop] = None
++            self._runner: Optional[web.AppRunner] = None
++            self.thread = threading.Thread(target=self._run_server, daemon=True)
++            self.run()
++
+     def run(self):
+         self.thread.start()
+ 
+@@ -3367,6 +3641,17 @@
+             return web.Response(
+                 text="Speculative KV layout differs across prefill ranks", status=400
+             )
++        if not _mi_hy4:
++            carries_draft_state = data.get("carries_draft_state")
++            if (
++                self._registered_count
++                and self.carries_draft_state != carries_draft_state
++            ):
++                return web.Response(
++                    text="Speculative algorithm differs across prefill ranks",
++                    status=400,
++                )
++            self.carries_draft_state = carries_draft_state
+         policy = data.get("decode_allocation_policy", "early")
+         if self._registered_count and self.decode_allocation_policy != policy:
+             return web.Response(
+@@ -3469,55 +3754,109 @@
+         ):
+             return web.Response(text="Missing inputs for bootstrap server.", status=400)
+ 
+-        if (
+-            int(prefill_dp_rank) == -1
+-            and int(prefill_cp_rank) == -1
+-            and int(target_tp_rank) == -1
+-            and int(target_pp_rank) == -1
+-        ):
+-            if not self._is_ready():
+-                return web.Response(
+-                    text=f"Prefill server not fully registered yet"
+-                    f" ({self._registered_count} workers registered).",
+-                    status=503,
++        if _mi_hy4:
++            if (
++                int(prefill_dp_rank) == -1
++                and int(prefill_cp_rank) == -1
++                and int(target_tp_rank) == -1
++                and int(target_pp_rank) == -1
++            ):
++                if not self._is_ready():
++                    return web.Response(
++                        text=f"Prefill server not fully registered yet"
++                        f" ({self._registered_count} workers registered).",
++                        status=503,
++                    )
++                info = PrefillServerInfo(
++                    attn_tp_size=self.attn_tp_size,
++                    attn_cp_size=self.attn_cp_size,
++                    dp_size=self.dp_size,
++                    pp_size=self.pp_size,
++                    page_size=self.page_size,
++                    kv_cache_dtype=self.kv_cache_dtype,
++                    kv_layout=self.kv_layout,
++                    dsv41_spec_layout=self.dsv41_spec_layout,
++                    spec_kv_layout=self.spec_kv_layout,
++                    state_wire=self._state_wire(),
++                    state_wires=self._state_wires(),
++                    follow_bootstrap_room=(
++                        self.follow_bootstrap_room
++                        if self.follow_bootstrap_room is not None
++                        else True
++                    ),
++                    enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
++                    enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
++                    stores_to_linker=bool(self.stores_to_linker),
++                    prefill_http_port=self.prefill_http_port,
++                    decode_allocation_policy=self.decode_allocation_policy,
+                 )
+-            info = PrefillServerInfo(
+-                attn_tp_size=self.attn_tp_size,
+-                attn_cp_size=self.attn_cp_size,
+-                dp_size=self.dp_size,
+-                pp_size=self.pp_size,
+-                page_size=self.page_size,
+-                kv_cache_dtype=self.kv_cache_dtype,
+-                kv_layout=self.kv_layout,
+-                dsv41_spec_layout=self.dsv41_spec_layout,
+-                spec_kv_layout=self.spec_kv_layout,
+-                state_wire=self._state_wire(),
+-                state_wires=self._state_wires(),
+-                follow_bootstrap_room=(
+-                    self.follow_bootstrap_room
+-                    if self.follow_bootstrap_room is not None
+-                    else True
+-                ),
+-                enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
+-                enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
+-                stores_to_linker=bool(self.stores_to_linker),
+-                prefill_http_port=self.prefill_http_port,
+-                decode_allocation_policy=self.decode_allocation_policy,
+-            )
+-            payload = dataclasses.asdict(info)
+-            if info.dsv41_spec_layout is None:
+-                payload.pop("dsv41_spec_layout")
+-            if info.spec_kv_layout is None:
+-                payload.pop("spec_kv_layout")
+-            if info.kv_layout is None:
+-                payload.pop("kv_layout")
+-            # No state entries are stated as none, as a server that predates
+-            # them answers, so an older decode reads a dense prefill's answer.
+-            if not info.state_wire:
+-                payload.pop("state_wire")
+-            if not info.state_wires:
+-                payload.pop("state_wires")
+-            return web.json_response(payload, status=200)
++                payload = dataclasses.asdict(info)
++                if info.dsv41_spec_layout is None:
++                    payload.pop("dsv41_spec_layout")
++                if info.spec_kv_layout is None:
++                    payload.pop("spec_kv_layout")
++                if info.kv_layout is None:
++                    payload.pop("kv_layout")
++                # No state entries are stated as none, as a server that predates
++                # them answers, so an older decode reads a dense prefill's answer.
++                if not info.state_wire:
++                    payload.pop("state_wire")
++                if not info.state_wires:
++                    payload.pop("state_wires")
++                return web.json_response(payload, status=200)
++        else:
++            if (
++                int(prefill_dp_rank) == -1
++                and int(prefill_cp_rank) == -1
++                and int(target_tp_rank) == -1
++                and int(target_pp_rank) == -1
++            ):
++                if not self._is_ready():
++                    return web.Response(
++                        text=f"Prefill server not fully registered yet"
++                        f" ({self._registered_count} workers registered).",
++                        status=503,
++                    )
++                info = PrefillServerInfo(
++                    attn_tp_size=self.attn_tp_size,
++                    attn_cp_size=self.attn_cp_size,
++                    dp_size=self.dp_size,
++                    pp_size=self.pp_size,
++                    page_size=self.page_size,
++                    kv_cache_dtype=self.kv_cache_dtype,
++                    kv_layout=self.kv_layout,
++                    dsv41_spec_layout=self.dsv41_spec_layout,
++                    spec_kv_layout=self.spec_kv_layout,
++                    state_wire=self._state_wire(),
++                    state_wires=self._state_wires(),
++                    carries_draft_state=self.carries_draft_state,
++                    follow_bootstrap_room=(
++                        self.follow_bootstrap_room
++                        if self.follow_bootstrap_room is not None
++                        else True
++                    ),
++                    enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
++                    enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
++                    stores_to_linker=bool(self.stores_to_linker),
++                    prefill_http_port=self.prefill_http_port,
++                    decode_allocation_policy=self.decode_allocation_policy,
++                )
++                payload = dataclasses.asdict(info)
++                if info.dsv41_spec_layout is None:
++                    payload.pop("dsv41_spec_layout")
++                if info.spec_kv_layout is None:
++                    payload.pop("spec_kv_layout")
++                if info.kv_layout is None:
++                    payload.pop("kv_layout")
++                # No state entries are stated as none, as a server that predates
++                # them answers, so an older decode reads a dense prefill's answer.
++                if not info.state_wire:
++                    payload.pop("state_wire")
++                if not info.state_wires:
++                    payload.pop("state_wires")
++                if info.carries_draft_state is None:
++                    payload.pop("carries_draft_state")
++                return web.json_response(payload, status=200)
+ 
+         if not self._is_ready():
+             return web.Response(

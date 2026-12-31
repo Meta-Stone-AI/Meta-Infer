@@ -1,0 +1,497 @@
+--- a/ops.py
++++ b/ops.py
+@@ -532,6 +532,9 @@
+ WIDTH = 4096
+ GROUP = 32
+ STRIDE = 3328
++import os as _metainfer_os
++_WIRE6_ALL = _metainfer_os.environ.get("METAINFER_GLM_FLASH_ENABLE_CP4_WIRE6") == "1"
++_WIRE6_MIN_GLOBAL_ROWS = int(_metainfer_os.environ.get("METAINFER_GLM_FLASH_CP4_WIRE6_MIN_GLOBAL_ROWS", "3840"))
+ 
+ @triton.jit
+ def _wire6_encode(X, DATA, SCALE, TILE:tl.constexpr):
+@@ -591,6 +594,301 @@
+     gather(coordinator,gathered,packet)
+     _wire6_decode[(len(output),4)](gathered,gathered.view(torch.bfloat16),output,len(output),1,1024)
+     return output
++
++
++"""Optional NVFP4 collectives for context parallelism, disabled by default."""
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++import os as _nvfp4_os
++import json as _nvfp4_json
++
++_NVFP4_MODE = _nvfp4_os.environ.get('METAINFER_GLM_FLASH_NVFP4_COMM_MODE', 'off')
++_NVFP4_AG = _NVFP4_MODE in ('both', 'ag', 'dynamic', 'agwide')
++_NVFP4_RS = _NVFP4_MODE in ('both', 'rs', 'dynamic')
++_NVFP4_EXTRA = _NVFP4_MODE in ('dynamic', 'agwide')
++_NVFP4_HITS = {}
++_NVFP4_SAMPLES = {}
++
++@triton.jit
++def _nvpack(X, Packet, Scale, Global, W:tl.constexpr, T:tl.constexpr):
++    row=tl.program_id(0)
++    b=tl.program_id(1)
++    col=b*T+tl.arange(0,T)
++    x=tl.load(X+row*W+col).to(tl.float32)
++    v=tl.reshape(x,(T//16,16))
++    a=tl.max(tl.abs(v),axis=1)
++    peak=tl.max(a,axis=0)
++    # One independent NVFP4 tensor per 1024 values. Keep the four FP32
++    # dequantization multipliers in the last 16 bytes of this rank-local row.
++    factor=tl.where(peak>0.,peak*(1./2688.),1.)
++    sf=tl.minimum(a/(factor*6.),448.).to(tl.float8e4nv)
++    inv=tl.where(sf.to(tl.float32)>0, 1. / (factor*sf.to(tl.float32)),0.)
++    y=tl.reshape(v*inv[:,None],(T//2,2))
++    lo,hi=tl.split(y)
++    q=tl.inline_asm_elementwise(
++      "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; mov.b16 $0, {t, 0}; }",
++      constraints="=h,f,f",args=[lo,hi],dtype=tl.uint16,is_pure=True,pack=1)
++    offset=row*(W//2+W//16+4*(W//T))
++    tl.store(Global+(offset+W//2+W//16)//4+b,factor)
++    tl.store(Packet+offset+b*(T//2)+tl.arange(0,T//2),q.to(tl.uint8))
++    tl.store(Scale+offset+W//2+b*(T//16)+tl.arange(0,T//16),sf)
++
++@triton.jit
++def _nvread(P,S,G,Y,N,W:tl.constexpr,T:tl.constexpr,PEERS:tl.constexpr):
++    row=tl.program_id(0)
++    b=tl.program_id(1)
++    acc=tl.full((T,),0.,tl.float32)
++    for j in tl.static_range(PEERS):
++        offset=(row+j*N)*(W//2+W//16+4*(W//T))
++        factor=tl.load(G+(offset+W//2+W//16)//4+b)
++        q=tl.load(P+offset+b*(T//2)+tl.arange(0,T//2)).to(tl.uint16)
++        lo,hi=tl.inline_asm_elementwise(
++            "{ .reg .b8 a,b; .reg .b32 cd; mov.b16 {a,b}, $2; cvt.rn.f16x2.e2m1x2 cd,a; mov.b32 {$0,$1}, cd; }",
++            constraints="=h,=h,h",args=[q],dtype=(tl.uint16,tl.uint16),is_pure=True,pack=1)
++        f=tl.reshape(tl.join(lo,hi),(T,)).to(tl.float16,bitcast=True).to(tl.float32)
++        sf=tl.load(S+offset+W//2+b*(T//16)+tl.arange(0,T)//16).to(tl.float32)
++        acc+=f*(sf*factor)
++    tl.store(Y+row*W+b*T+tl.arange(0,T),acc.to(tl.bfloat16))
++
++def _nvfp4_pack(x):
++    m,w=x.shape
++    assert w==4096 and x.is_contiguous() and x.dtype==torch.bfloat16
++    y=x.new_empty((m,2320),dtype=torch.uint8)
++    _nvpack[(m,4)](x,y,y.view(torch.float8_e4m3fn),y.view(torch.float32),w,1024)
++    return y
++
++def _nvfp4_unpack(packet,y,peers):
++    m,w=y.shape
++    assert w==4096 and y.is_contiguous() and packet.shape==(m*peers,2320)
++    _nvread[(m,4)](packet,packet.view(torch.float8_e4m3fn),packet.view(torch.float32),y,m,w,1024,peers)
++
++def _nvfp4_observe(role, x):
++    # Only sample the first full block (untimed long-context check), never a graph.
++    key=(role,len(x))
++    n=_NVFP4_HITS.get(key,0)+1
++    _NVFP4_HITS[key]=n
++    if n==1 or n%1024==0:
++        print(f'[NVFP4] rank={dist.get_rank()} role={role} rows={len(x)}x4096 hits={n} dynamic', flush=True)
++    cap={'ag':80, 'rs':79, 'kv':11, 'index':11, 'embedding':2}[role]
++    seen=_NVFP4_SAMPLES.get(role,0)
++    if seen>=cap or not _nvfp4_os.environ.get('METAINFER_GLM_FLASH_ENABLE_NVFP4_CALIBRATION'):
++        return
++    _NVFP4_SAMPLES[role]=seen+1
++    # Read a sparse row sample and check the full tensor peak.
++    z=x[::max(1,len(x)//16)][:16].contiguous()
++    restored=torch.empty_like(z)
++    sample=_nvfp4_pack(z)
++    _nvfp4_unpack(sample,restored,1)
++    v=z.float()
++    maxima=v.view(-1,4,1024).abs().amax(2)
++    bounds=sample[:,2304:].view(torch.float32)*2688.
++    detail=torch.stack([x.abs().amax().float(),v.norm(),(v-restored.float()).norm(),
++                        (maxima>bounds*1.000001).float().mean()]).tolist()
++    with open(f'/var/log/meta-infer/nvfp4-{dist.get_rank()}.jsonl','a') as f:
++        print(_nvfp4_json.dumps([role,seen,len(x),None,*detail]),file=f)
++
++import ctypes as _nvct
++import os as _nvfp4_os
++from pathlib import Path
++import torch
++import torch.distributed as dist
++class NativeBulk:
++    # One independent cudaMalloc for this process. No exposure of allocator pool segments.
++    # Keep allocation and imported pointers alive until worker teardown.
++    def __init__(self,x,group):
++        ct=_nvct
++        self.group=group
++        self.rank=dist.get_rank(group)
++        assert dist.get_world_size(group)==4 and dist.get_world_size()==4
++        assert x.device.index==torch.cuda.current_device() and not torch.cuda.is_current_stream_capturing()
++        self.device=x.device
++        self.step=0
++        stride=37*1024**2
++        dr=ct.CDLL('libcuda.so.1')
++        def ok(code):
++            if code:raise RuntimeError(f'NVFP4 IPC allocation or mapping failed with CUDA code {code}')
++        class Handle(ct.Structure):
++            _fields_=[('data',ct.c_ubyte*64)]
++        ptr=ct.c_uint64()
++        ok(dr.cuMemAlloc_v2(ct.byref(ptr),ct.c_size_t(stride)))
++        ok(dr.cuMemsetD32_v2(ct.c_uint64(ptr.value),ct.c_uint(0),ct.c_size_t(stride//4)))
++        ok(dr.cuCtxSynchronize())
++        key=Handle()
++        ok(dr.cuIpcGetMemHandle(ct.byref(key),ptr))
++        token=torch.tensor(list(key.data),dtype=torch.uint8,device=x.device)
++        allkeys=torch.empty((256,),dtype=torch.uint8,device=x.device)
++        dist.all_gather_into_tensor(allkeys,token,group=group)
++        ranks=allkeys.view(4,64).cpu().tolist()
++        opened=[]
++        importer=getattr(dr,'cuIpcOpenMemHandle_v2',None) or dr.cuIpcOpenMemHandle
++        for r,h in enumerate(ranks):
++            if r==self.rank:opened.append(ptr.value)
++            else:
++                peer=ct.c_uint64()
++                ok(importer(ct.byref(peer),Handle.from_buffer_copy(bytes(h)),ct.c_uint(1)))
++                opened.append(peer.value)
++        assert len(set(opened))==4 and all(p%128==0 for p in opened)
++        self.ptrs=opened
++        self.lib=ct.CDLL(_nvfp4_os.getenv('METAINFER_GLM_FLASH_NVFP4_LIBRARY_PATH','/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives.so'))
++        self.fn=self.lib.metainfer_nvfp4_exchange
++        self.fn.argtypes=[ct.c_void_p]*7+[ct.c_int]*3+[ct.c_void_p]
++        self.fn.restype=ct.c_int
++        self.serial_stream=None
++        self.event=torch.cuda.Event()
++        self.event.record()
++    def run(self,x,y,rs,add=None):
++        m=len(y) if rs else len(x)
++        assert 0<m<=2048 and x.shape==(m*(4 if rs else 1),4096) and y.shape==(m*(1 if rs else 4),4096)
++        assert x.device==y.device==self.device and x.dtype==y.dtype==torch.bfloat16
++        assert x.is_contiguous() and y.is_contiguous()
++        xp,yp=x.data_ptr(),y.data_ptr()
++        assert xp%16==yp%16==0
++        def disjoint_or_shard(p):
++            return (yp>=p+x.numel()*2 or yp+y.numel()*2<=p or (yp-p)%(m*8192)==0)
++        assert disjoint_or_shard(xp)
++        if add is not None:
++            assert rs and add.shape==x.shape and add.dtype==x.dtype and add.device==x.device and add.is_contiguous()
++            assert add.data_ptr()%16==0 and disjoint_or_shard(add.data_ptr())
++        stream=torch.cuda.current_stream()
++        if self.serial_stream is not None and stream.cuda_stream!=self.serial_stream:
++            stream.wait_event(self.event)
++        self.serial_stream=stream.cuda_stream
++        code=self.fn(xp,add.data_ptr() if add is not None else None,yp,*self.ptrs,self.rank,m,int(rs),stream.cuda_stream)
++        if code:raise RuntimeError(f'NVFP4 CP4 launch failed with CUDA error {code}')
++        self.event.record(stream)
++        return y
++
++_nvfp4_cp_enabled=_nvfp4_os.getenv("METAINFER_GLM_FLASH_ENABLE_NVFP4_CP")=="1"
++_nvfp4_cp_cache={}
++def _nvfp4_bulk(x,group):
++    b=_nvfp4_cp_cache.get(group)
++    if b is None:
++        b=_nvfp4_cp_cache[group]=NativeBulk(x,group)
++    return b
++
++_nvfp4_include_kv=_nvfp4_os.getenv('METAINFER_GLM_FLASH_ENABLE_NVFP4_KV')=='1'
++_nvfp4_cpag=_nvfp4_os.getenv('METAINFER_GLM_FLASH_ENABLE_NVFP4_CP_ALL_GATHER')=='1'
++_nvfp4_cprs=_nvfp4_os.getenv('METAINFER_GLM_FLASH_ENABLE_NVFP4_CP_REDUCE_SCATTER')=='1'
++
++def _nvfp4_gather(gather, coordinator, out, x, role):
++    _nvfp4_observe(role,x)
++    if (_nvfp4_cp_enabled and ((role=='ag' and _nvfp4_cpag and 128<=len(x)<=2048) or
++            (role in ('index','kv') and _nvfp4_include_kv and 1<=len(x)<=256))
++            and not torch.cuda.is_current_stream_capturing()):
++        _nvfp4_report('cp'+role,len(x)*4)
++        _nvfp4_bulk(x,coordinator.device_group).run(x,out.view(-1,4096),False)
++        return out
++    packet=_nvfp4_pack(x)
++    recv=packet.new_empty((4*len(x),packet.size(1)))
++    gather(coordinator,recv,packet)
++    _nvfp4_unpack(recv,out.view(-1,4096),1)
++    return out
++
++import torch, triton
++import triton.language as tl
++
++@triton.jit
++def _nvfp4_add_pack(X, Shared, Packet, Scale, Global, W:tl.constexpr, T:tl.constexpr):
++    row=tl.program_id(0)
++    b=tl.program_id(1)
++    col=b*T+tl.arange(0,T)
++    x=(tl.load(X+row*W+col).to(tl.float32)+tl.load(Shared+row*W+col).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
++    v=tl.reshape(x,(T//16,16))
++    a=tl.max(tl.abs(v),axis=1)
++    peak=tl.max(a,axis=0)
++    # One independent NVFP4 tensor per 1024 values. Keep the four FP32
++    # dequantization multipliers in the last 16 bytes of this rank-local row.
++    factor=tl.where(peak>0.,peak*(1./2688.),1.)
++    sf=tl.minimum(a/(factor*6.),448.).to(tl.float8e4nv)
++    inv=tl.where(sf.to(tl.float32)>0, 1. / (factor*sf.to(tl.float32)),0.)
++    y=tl.reshape(v*inv[:,None],(T//2,2))
++    lo,hi=tl.split(y)
++    q=tl.inline_asm_elementwise(
++      "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; mov.b16 $0, {t, 0}; }",
++      constraints="=h,f,f",args=[lo,hi],dtype=tl.uint16,is_pure=True,pack=1)
++    offset=row*(W//2+W//16+4*(W//T))
++    tl.store(Global+(offset+W//2+W//16)//4+b,factor)
++    tl.store(Packet+offset+b*(T//2)+tl.arange(0,T//2),q.to(tl.uint8))
++    tl.store(Scale+offset+W//2+b*(T//16)+tl.arange(0,T//16),sf)
++
++def _nvfp4_pair(x,s):
++    n=len(x)
++    assert x.shape==s.shape==(n,4096) and x.device==s.device
++    assert x.dtype==s.dtype==torch.bfloat16 and s.is_contiguous() and x.is_contiguous()
++    y=x.new_empty((n,2320),dtype=torch.uint8)
++    _nvfp4_add_pack[(n,4)](x,s,y,y.view(torch.float8_e4m3fn),y.view(torch.float32),4096,1024)
++    return y
++
++from contextvars import ContextVar as _NVFP4Context
++_nvfp4_pair_state=_NVFP4Context('cp4_add',default=None)
++_nvfp4_add_enabled=_NVFP4_MODE=='dynamic' and _nvfp4_os.getenv('METAINFER_GLM_FLASH_ENABLE_NVFP4_SHARED_ADD')=='1'
++_nvfp4_gates=_NVFP4_MODE=='dynamic' and _nvfp4_os.getenv('METAINFER_GLM_FLASH_ENABLE_NVFP4_GATE')=='1'
++_nvfp4_calls={}
++# Reuse the original short BF16 AG. Defer an MLP add only when the
++# corresponding CP4 reduce-scatter will consume both tensors.
++_nvfp4_split = (_nvfp4_os.getenv("METAINFER_GLM_FLASH_ENABLE_NVFP4_SPLIT_ADD") == "1" and _nvfp4_gates and _nvfp4_cp_enabled
++             and _nvfp4_cprs and _NVFP4_RS and _NVFP4_AG and _nvfp4_add_enabled)
++# None until the RS hook is installed. Test the same input gate at both
++# ends of the FFN boundary, including deterministic mode and the live group.
++_nvfp4_rs_route = None
++
++
++def _nvfp4_defer_add(x):
++    if not _nvfp4_add_enabled or _nvfp4_rs_route is None or torch.cuda.is_current_stream_capturing():
++        return False
++    if x.shape[0] < (512 if _nvfp4_split else 1024):
++        return False
++    return _nvfp4_rs_route(get_parallel().attn_cp_group, x)
++
++
++def _nvfp4_report(role,rows):
++    n=_nvfp4_calls.get(role,0)+1
++    _nvfp4_calls[role]=n
++    if n==1 or n%8192==0:
++        print(f"[NVFP4] rank={dist.get_rank()} role={role} rows={rows} hits={n}",flush=True)
++
++def _nvfp4_reduce(out, x, group, role='rs'):
++    _nvfp4_observe(role,x)
++    state=_nvfp4_pair_state.get() if role=='rs' else None
++    if (_nvfp4_cp_enabled and _nvfp4_cprs and role=='rs'
++            and (1024<=len(x)<=8192 or (_nvfp4_split and 512<=len(x)<1024))
++            and not torch.cuda.is_current_stream_capturing()):
++        other=None
++        if state is not None:
++            routed,other=state
++            assert routed.data_ptr()==x.data_ptr() and routed.shape==x.shape
++            _nvfp4_report('add',len(x))
++        if len(x)<1024:
++            _nvfp4_report('split_rs_add' if state is not None else 'split_rs',len(x))
++        _nvfp4_report('cprs',len(x))
++        val=_nvfp4_bulk(x,group).run(x,out,True,other)
++        if state is not None:state.clear()
++        return val
++    if state is None:
++        packet=_nvfp4_pack(x)
++    else:
++        routed,shared=state
++        assert routed.data_ptr()==x.data_ptr() and routed.shape==x.shape
++        packet=_nvfp4_pair(x,shared)
++        state.clear()
++        _nvfp4_report('add',len(x))
++    if role=='rs' and len(x)<1024:_nvfp4_report('smallrs',len(x))
++    recv=torch.empty_like(packet)
++    dist.all_to_all_single(recv,packet,group=group)
++    _nvfp4_unpack(recv,out,4)
++    return out
++
++def _nvfp4_embedding(x, tp):
++    # The original function provides disjoint TP vocabulary shards.
++    local=x.new_empty((len(x)//4,4096))
++    _nvfp4_reduce(local,x,tp.device_group,'embedding')
++    packed=_nvfp4_pack(local)
++    recv=packed.new_empty((len(x),packed.size(1)))
++    dist.all_gather_into_tensor(recv,packed,group=tp.device_group)
++    _nvfp4_unpack(recv,x,1)
++    return x
+ 
+ 
+ def _install_cp_ag_fp8():
+@@ -693,6 +991,21 @@
+     orig = GroupCoordinator.all_gather_into_tensor
+ 
+     def patched(self, output, input_):
++        if (_nvfp4_gates and _NVFP4_AG and not fp4 and self.world_size==4
++                and self is get_parallel().attn_cp_group
++                and input_.dim()==2 and input_.shape[1]==4096 and 128<=input_.shape[0]<256
++                and output.shape==(4*input_.shape[0],4096)
++                and input_.dtype==output.dtype==torch.bfloat16 and output.is_contiguous()):
++            _nvfp4_report('smallag',len(output))
++            return _nvfp4_gather(orig,self,output,input_.contiguous(),'ag')
++        if (_NVFP4_EXTRA and self.world_size==4 and input_.dtype==torch.bfloat16
++                and input_.dim() in (2,3) and _nvfp4_include_kv and 16<=input_.shape[0]<=2048 and input_.numel()%4096==0
++                and input_.shape[-1] in (256,512) and input_.numel()==input_.shape[0]*input_.shape[-1]
++                and output.dtype==input_.dtype and output.numel()==input_.numel()*4
++                and input_.is_contiguous() and output.is_contiguous()
++                and self is get_parallel().attn_cp_group):
++            role='kv' if input_.shape[-1]==512 else 'index'
++            return _nvfp4_gather(orig,self,output,input_.view(-1,4096),role)
+         try:
+             engage = (
+                 input_.dim() == 2
+@@ -716,6 +1029,10 @@
+         rows, cols = input_.shape
+         out_rows = rows * self.world_size
+         local = input_ if input_.is_contiguous() else input_.contiguous()
++        if (_NVFP4_AG and not fp4 and self.world_size==4 and out_rows>=1024
++                and output.is_contiguous() and output.dtype==torch.bfloat16
++                and self is get_parallel().attn_cp_group):
++            return _nvfp4_gather(orig,self,output,local,'ag')
+ 
+         if fp4:
+             g4 = 32
+@@ -748,7 +1065,11 @@
+                 )
+             return output
+ 
+-        if self.world_size==4 and rows in (1668, 2048) and output.is_contiguous() and output.dtype==torch.bfloat16:
++        if self.world_size==4 and ((_WIRE6_ALL and out_rows >= _WIRE6_MIN_GLOBAL_ROWS) or rows in (1668, 2048)) and output.is_contiguous() and output.dtype==torch.bfloat16:
++            if _WIRE6_ALL:
++                stats['q'] += 1
++                if stats['q'] % 256 == 1:
++                    print(f'[CP-AG-wire6] engaged#{stats["q"]} rows={rows} out={tuple(output.shape)}', flush=True)
+             return wire6_gather(orig,self,output,local)
+         q, scale = per_token_group_quant_fp8(local, gs)
+         out_q = torch.empty(
+@@ -891,25 +1212,48 @@
+         except Exception:
+             return False
+ 
++    def eligible(group, x):
++        return (
++            group.world_size > 1
++            and x.dim() == 2
++            and x.shape[1] == hidden
++            and x.shape[0] >= min_rows
++            and x.shape[0] % group.world_size == 0
++            and x.dtype == torch.bfloat16
++            and x.is_contiguous()
++            and not _deterministic_on()
++        )
++
++    def nvfp4_input(group, x):
++        return (
++            _NVFP4_RS
++            and group.world_size == 4
++            and x.shape[0] >= (256 if _nvfp4_gates else 1024)
++            and group is get_parallel().attn_cp_group
++            and eligible(group, x)
++        )
++
+     def patched(self, output, input_):
+         engage = False
+-        if not _deterministic_on():
+-            try:
+-                engage = (
+-                    input_.dim() == 2
+-                    and input_.shape[-1] == hidden
+-                    and input_.dtype == torch.bfloat16
+-                    and input_.is_contiguous()
+-                    and output.dim() == 2
+-                    and output.is_contiguous()
+-                    and self.world_size > 1
+-                    and input_.shape[0] >= min_rows
+-                    and input_.shape[0] % self.world_size == 0
+-                    and output.shape[0] == input_.shape[0] // self.world_size
+-                    and output.shape[1] == hidden
+-                )
+-            except Exception:
+-                engage = False
++        try:
++            layout_ok = (
++                output.dim() == 2 and output.is_contiguous()
++                and output.shape[1] == hidden
++                and output.shape[0] * self.world_size == input_.shape[0]
++            )
++            use_nvfp4 = layout_ok and output.dtype == torch.bfloat16 and nvfp4_input(self, input_)
++            engage = layout_ok and (use_nvfp4 or eligible(self, input_))
++        except (AttributeError, IndexError, TypeError):
++            use_nvfp4 = False
++        if use_nvfp4:
++            return _nvfp4_reduce(output, input_, self.device_group)
++
++        # A late output-layout fallback must include the shared contribution
++        # before either the original collective or the FP8 pack reads input_.
++        pending = _nvfp4_pair_state.get()
++        if pending and pending[0] is input_:
++            input_ = input_ + pending[1]
++            pending.clear()
+         if not engage:
+             stats["skip"] += 1
+             return orig(self, output, input_)
+@@ -923,7 +1267,11 @@
+         r = rows // ws
+         # Read before write: `output` may alias `input` (the CP boundary passes a dim-0 slice of it),
+         # so the quantise has to be complete before the kernel stores into `output`.
+-        if self.world_size==4 and rows in (6672, 8192) and output.is_contiguous() and output.dtype==torch.bfloat16:
++        if self.world_size==4 and ((_WIRE6_ALL and rows >= _WIRE6_MIN_GLOBAL_ROWS) or rows in (6672, 8192)) and output.is_contiguous() and output.dtype==torch.bfloat16:
++            if _WIRE6_ALL:
++                stats['q'] += 1
++                if stats['q'] % 256 == 1:
++                    print(f'[CP-RS-wire6] engaged#{stats["q"]} rows={rows} out={tuple(output.shape)}', flush=True)
+             return wire6_reduce(output,input_,self.device_group)
+         q, scale = per_token_group_quant_fp8(input_, gs)
+         q_recv = torch.empty((rows, cols), dtype=torch.uint8, device=q.device)
+@@ -966,6 +1314,8 @@
+     # devices, so a taken-over call is the same sum with a different summation order; see
+     # overlays/cp/README.md ("the gate is shape-level, not call-site-level").
+     GroupCoordinator.reduce_scatter_tensor = patched
++    global _nvfp4_rs_route
++    _nvfp4_rs_route = nvfp4_input
+     print(
+         f"[{CP_RS_FP8_TAG}] hook installed (mode={mode}, min_rows={min_rows}, "
+         f"block={block})",
+@@ -1818,3 +2168,48 @@
+     _metainfer_owner_mod = _metainfer_owner_util.module_from_spec(_metainfer_owner_spec)
+     _metainfer_owner_spec.loader.exec_module(_metainfer_owner_mod)
+     _metainfer_owner_mod.install(globals())
++
++# Only used by this TP4 image. Each format gets independent epoch slots.
++_tp4_work = {}
++def _tp4_call(kind, x, group, y, ids=None):
++    b = _tp4_work.get((kind,group))
++    if b is None:
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError("TP4 needs eager IPC warmup")
++        b = NativeBulk(x,group)
++        b.lib = _nvct.CDLL('/opt/meta-infer/glm_flash/sm12x/'+kind+'.so')
++        b.fn = b.lib.metainfer_nvfp4_exchange
++        b.fn.argtypes = [_nvct.c_void_p]*7+[_nvct.c_int]*3+[_nvct.c_void_p]
++        b.fn.restype = _nvct.c_int
++        _tp4_work[kind,group] = b
++    stream = torch.cuda.current_stream()
++    # Graph warmup/capture/replay in the standard serialized TP forward order.
++    if kind == 'owner' and b.serial_stream is not None and stream.cuda_stream != b.serial_stream:
++        stream.wait_event(b.event)
++    rc = b.fn(x.data_ptr(),ids.data_ptr() if ids is not None else None,y.data_ptr(),
++              *b.ptrs,b.rank,len(x),0,stream.cuda_stream)
++    if rc:
++        raise RuntimeError(f'TP4 {kind} launch failed: {rc}')
++    if kind == 'owner':
++        b.event.record(stream)
++        b.serial_stream = stream.cuda_stream
++    _nvfp4_report(kind,len(x))
++    return y
++
++def _tp4_embedding(x, tp, ids):
++    group=tp.device_group
++    # Below 2K the histogram and host decision can cost more than the saved transfer.
++    if ids is not None and len(x)>=2048:
++        ids=ids.to(torch.int64).contiguous()
++        bucket=ids//38720
++        counts=torch.stack([(bucket==r).sum() for r in range(4)])
++        # Exactly one vocabulary shard owns each ID. Agree before branching.
++        take=((counts.sum()==len(x)) & (counts.max()*2<=len(x))).int()
++        dist.all_reduce(take,op=dist.ReduceOp.MIN,group=group)
++        if take.item():
++            return _tp4_call('owner',x,group,torch.empty_like(x),ids)
++    _nvfp4_report('embed_rsag',len(x))
++    bulk=_nvfp4_bulk(x,group)
++    local=x.new_empty((len(x)//4,4096))
++    bulk.run(x,local,True)
++    return bulk.run(local,torch.empty_like(x),False)

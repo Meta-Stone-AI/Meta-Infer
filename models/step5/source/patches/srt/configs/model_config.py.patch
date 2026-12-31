@@ -1,0 +1,247 @@
+--- a/srt/configs/model_config.py
++++ b/srt/configs/model_config.py
+@@ -12,6 +12,9 @@
+ # limitations under the License.
+ # ==============================================================================
+ 
++from collections.abc import Mapping
++from numbers import Integral
++from mi_runtime import MODEL as _mi_model
+ from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import copy
+ import json
+@@ -772,6 +775,10 @@
+         speculative_algorithm: Optional[str] = None,
+         is_draft_quantization_explicit: bool = False,
+         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
++        tokenizer_path: Optional[str] = None,
++        tokenizer_mode: str = "auto",
++        tokenizer_backend: str = "huggingface",
++        skip_tokenizer_init: bool = False,
+     ) -> None:
+         # Parse args
+         self.model_path = model_path
+@@ -1094,6 +1101,15 @@
+         # Derive context length and model shapes
+         self._derive_context_length(context_length)
+         self._derive_model_shapes()
++        if _mi_model == "step5":
++            self._resolve_step5_vocabulary(
++                tokenizer_path=tokenizer_path or model_path,
++                tokenizer_mode=tokenizer_mode,
++                tokenizer_backend=tokenizer_backend,
++                skip_tokenizer_init=skip_tokenizer_init,
++                trust_remote_code=trust_remote_code,
++                revision=revision,
++            )
+ 
+         # Update hybrid model
+         self._derive_hybrid_model()
+@@ -1156,6 +1172,20 @@
+                 )
+ 
+         cfg = resolving_view(server_args)
++        if _mi_model == "step5":
++            from sglang.srt.runtime_context import get_context, get_serving
++
++            context = get_context()
++            if kwargs.get("tokenizer_path") is None:
++                kwargs["tokenizer_path"] = (
++                    get_serving().tokenizer_path
++                    if context.is_config_namespace_published("serving")
++                    and context.server_args is server_args
++                    else cfg.tokenizer_path
++                )
++            kwargs.setdefault("tokenizer_mode", cfg.tokenizer_mode)
++            kwargs.setdefault("tokenizer_backend", cfg.tokenizer_backend)
++            kwargs.setdefault("skip_tokenizer_init", cfg.skip_tokenizer_init)
+         quantization = (
+             cfg.speculative_draft_model_quantization
+             if is_draft_model
+@@ -1222,10 +1252,68 @@
+         )
+         self.is_multimodal_breakable_cuda_graph_supported = enable_multimodal and (
+             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
++        )
++
++    def _resolve_step5_vocabulary(
++        self,
++        *,
++        tokenizer_path,
++        tokenizer_mode,
++        tokenizer_backend,
++        skip_tokenizer_init,
++        trust_remote_code,
++        revision,
++    ):
++        from sglang.srt.configs.step5 import Step5Config, resolve_step5_vocab_size
++        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
++
++        if not isinstance(self.hf_text_config, Step5Config):
++            return
++        tokenizer = None
++        if not skip_tokenizer_init:
++            tokenizer = get_tokenizer(
++                tokenizer_path,
++                tokenizer_mode=tokenizer_mode,
++                tokenizer_backend=tokenizer_backend,
++                trust_remote_code=trust_remote_code,
++                tokenizer_revision=revision,
++            )
++        self.vocab_size = resolve_step5_vocab_size(
++            config=self.hf_text_config,
++            tokenizer_vocab_size=(
++                tokenizer_token_id_upper_bound(tokenizer)
++                if tokenizer is not None
++                else None
++            ),
+         )
++        validate_step5_special_tokens(
++            config=self.hf_text_config,
++            generation_config=self.hf_generation_config,
++            tokenizer=tokenizer,
++            vocab_size=self.vocab_size,
++        )
+ 
+     def _config_draft_model(self):
+         is_draft_model = self.is_draft_model
++
++        if _mi_model == "step5" and is_draft_model:
++            from sglang.srt.configs.step5 import Step5Config
++
++            arch = self.hf_config.architectures[0]
++            if isinstance(self.hf_text_config, Step5Config) and arch in (
++                "Step5ForCausalLM", "Step5ForConditionalGeneration",
++                "Step3p7ForConditionalGeneration",
++            ):
++                if arch != "Step5ForCausalLM":
++                    image_id = self.hf_config.image_token_id
++                    self.hf_text_config.mtp_image_token_id = (
++                        image_id if type(image_id) is int
++                        and 0 <= image_id < self.hf_text_config.vocab_size else 0
++                    )
++                # Retain target depth and absolute draft indices.
++                self.hf_config = self.hf_text_config
++                self.hf_config.architectures = ["Step5MTP"]
++                return
+ 
+         from sglang.srt.configs.dots3 import Dots3Config
+ 
+@@ -3109,6 +3197,9 @@
+         "MiniMaxM3SparseForCausalLM",
+         "MiniMaxM3SparseForConditionalGeneration",
+     ]
++
++if _mi_model == "step5":
++    multimodal_model_archs.append("Step5ForConditionalGeneration")
+ 
+ if external_mm_model_arch := envs.SGLANG_EXTERNAL_MM_MODEL_ARCH.get():
+     multimodal_model_archs.append(external_mm_model_arch)
+@@ -3384,6 +3475,12 @@
+             for i, x in enumerate(layer_types)
+             if x == "full_attention" and i < num_hidden_layers
+         ]
++    elif _mi_model == "step5" and "Step5MTP" in model_architectures:
++        from sglang.srt.configs.step5 import get_step5_mtp_layer_ids
++
++        swa, full = get_step5_mtp_layer_ids(config=hf_text_config)
++        swa_attention_layer_ids = list(swa)
++        full_attention_layer_ids = list(full)
+     elif "Step3p5MTP" in model_architectures:
+         swa_attention_layer_ids = [0]
+         full_attention_layer_ids = []
+@@ -3469,3 +3566,94 @@
+         swa_attention_layer_ids = None
+         full_attention_layer_ids = None
+     return swa_attention_layer_ids, full_attention_layer_ids
++
++
++def _nonnegative_integer(value, *, source: str) -> int:
++    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
++        raise ValueError(f"Tokenizer {source} requires non-negative integer IDs/bounds")
++    return int(value)
++
++
++def tokenizer_token_id_upper_bound(tokenizer) -> int:
++    """Use IDs as well as counts; added/special tokens can exceed a sparse map.
++
++    Only unsupported optional tokenizer APIs are ignored. Exceptions raised
++    while reading an implemented vocabulary map propagate to startup.
++    No tokenizer object is modified or retained in a global cache.
++    """
++    bounds = []
++
++    def add_ids(values, source):
++        if values is not None:
++            bounds.extend(
++                _nonnegative_integer(value, source=source) + 1
++                for value in values
++                if value is not None
++            )
++
++    # The methods themselves are optional on third-party tokenizer objects.
++    try:
++        get_vocab = tokenizer.get_vocab
++    except AttributeError:
++        get_vocab = None
++    try:
++        get_added_vocab = tokenizer.get_added_vocab
++    except AttributeError:
++        get_added_vocab = None
++    for method in (get_vocab, get_added_vocab):
++        if method is None:
++            continue
++        try:
++            vocab = method()
++        except NotImplementedError:
++            continue
++        if vocab is not None:
++            if not isinstance(vocab, Mapping):
++                raise ValueError("Tokenizer vocabulary must be a token-to-ID mapping")
++            add_ids(vocab.values(), "vocabulary")
++
++    try:
++        special_ids = tokenizer.all_special_ids
++    except (AttributeError, NotImplementedError):
++        special_ids = None
++    add_ids(special_ids, "all_special_ids")
++    try:
++        count = len(tokenizer)
++    except (TypeError, NotImplementedError):
++        count = None
++    try:
++        base_count = tokenizer.vocab_size
++    except (AttributeError, NotImplementedError):
++        base_count = None
++    for value in (count, base_count):
++        if value is not None:
++            bounds.append(_nonnegative_integer(value, source="vocabulary size"))
++    try:
++        max_id = tokenizer.max_token_id
++    except (AttributeError, NotImplementedError):
++        max_id = None
++    if max_id is not None:
++        if isinstance(max_id, bool) or not isinstance(max_id, Integral) or max_id < -1:
++            raise ValueError("Tokenizer max_token_id requires an integer >= -1")
++        bounds.append(int(max_id) + 1)
++    if not bounds or max(bounds) <= 0:
++        raise ValueError("Tokenizer has no positive token-ID upper bound")
++    return max(bounds)
++
++
++def validate_step5_special_tokens(
++    *, config, generation_config, tokenizer, vocab_size: int
++) -> None:
++    for owner in (config, generation_config, tokenizer):
++        if owner is None:
++            continue
++        for values in (owner.bos_token_id, owner.eos_token_id, owner.pad_token_id):
++            if values is None:
++                continue
++            if not isinstance(values, (list, tuple)):
++                values = (values,)
++            for value in values:
++                if type(value) is not int or not 0 <= value < vocab_size:
++                    raise ValueError(
++                        "Step5 BOS/EOS/pad token is outside effective vocabulary"
++                    )

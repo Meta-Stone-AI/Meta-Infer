@@ -1,0 +1,151 @@
+--- a/sglang/srt/layers/dp_attention.py
++++ b/sglang/srt/layers/dp_attention.py
+@@ -15,6 +15,7 @@
+ )
+ from sglang.srt.distributed import (
+     GroupCoordinator,
++    d_hierarchy,
+     tensor_model_parallel_all_reduce,
+ )
+ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+@@ -721,6 +722,8 @@
+     is_partial: bool,
+ ):
+     use_world = world_dp_gather_enabled()
++    # The lm_head input gather (LogitsMetadata) stays bf16: it feeds sampling.
++    quant_ok = not use_world and not _is_logits_gather(forward_batch)
+ 
+     if get_parallel().attn_tp_size == 1:
+         if use_world:
+@@ -729,29 +732,100 @@
+                 local_tokens,
+                 group=torch.distributed.group.WORLD,
+             )
+-        else:
++        elif not (
++            quant_ok
++            and _metainfer_quant_dp_gather(global_tokens, local_tokens, None, is_partial)
++        ):
+             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
+         return
+ 
+-    if not is_partial:
+-        if get_parallel().attn_tp_rank != 0:
+-            local_tokens.fill_(0)
+     scattered_local_tokens = local_tokens.tensor_split(get_parallel().attn_tp_size)[
+         get_parallel().attn_tp_rank
+     ]
+-    get_parallel().attn_tp_group.reduce_scatter_tensor(
+-        scattered_local_tokens, local_tokens
+-    )
++    if not is_partial and not use_world and _quantized_collectives().enabled("dp_slice"):
++        # Replicated rows: every attention-TP rank already holds the full rows, so
++        # the reduce-scatter against zeroed peers below returns this slice (bit for
++        # bit when the replicas are, which an NCCL all-reduce guarantees).
++        scattered_local_tokens = scattered_local_tokens.contiguous()
++    else:
++        if not is_partial:
++            if get_parallel().attn_tp_rank != 0:
++                local_tokens.fill_(0)
++        get_parallel().attn_tp_group.reduce_scatter_tensor(
++            scattered_local_tokens, local_tokens
++        )
+     if use_world:
+         all_gather_single(
+             global_tokens,
+             scattered_local_tokens,
+             group=torch.distributed.group.WORLD,
+         )
+-    else:
++    elif not (
++        quant_ok
++        and d_hierarchy.try_all_gather(
++            get_parallel().tp_group, global_tokens, scattered_local_tokens
++        )
++    ) and not (
++        quant_ok
++        and _metainfer_quant_dp_gather(
++            global_tokens, scattered_local_tokens, local_tokens.shape[0], is_partial
++        )
++    ):
+         get_parallel().tp_group.all_gather_into_tensor(
+             global_tokens, scattered_local_tokens
+         )
++
++
++@functools.lru_cache(maxsize=1)
++def _quantized_collectives():
++    from sglang.srt.distributed.device_communicators import quantized_collectives
++
++    return quantized_collectives
++
++
++@functools.lru_cache(maxsize=1)
++def _logits_metadata_cls():
++    from sglang.srt.layers.logits_processor import LogitsMetadata
++
++    return LogitsMetadata
++
++
++def _is_logits_gather(forward_batch) -> bool:
++    return isinstance(forward_batch, _logits_metadata_cls())
++
++
++def _metainfer_quant_dp_gather(
++    global_tokens: torch.Tensor,
++    shard: torch.Tensor,
++    slot_rows: Optional[int],
++    is_partial: bool,
++) -> bool:
++    """MetaInfer: the TP-group leg of the DP gather on a packed fp8 wire
++    (METAINFER_QUANT_COMM_SITES=dp_ag). A partial gather's output also becomes this rank's
++    residual (dp_scatter), so it needs dp_ag_partial; with
++    METAINFER_QUANT_COMM_PRESERVE_RESIDUAL=1 (default) this rank's own DP slot is put back
++    to the exact bf16 rows after the quantised gather, so the residual stream never
++    takes the wire's rounding, only the FFN input of the other slots does.
++    ``slot_rows`` is the DP slot height when ``shard`` is an attention-TP slice of
++    it, None when the shard is the whole slot (attention TP 1)."""
++    qc = _quantized_collectives()
++    if not qc.enabled("dp_ag") or (is_partial and not qc.enabled("dp_ag_partial")):
++        return False
++    parallel = get_parallel()
++    if not qc.all_gather_rows(parallel.tp_group, global_tokens, shard, "dp_ag"):
++        return False
++    if is_partial and qc.residual_exact():
++        # The TP all-gather lays slots out in TP rank order, attention TP innermost.
++        if slot_rows is None:
++            global_tokens.narrow(0, parallel.tp_rank * shard.shape[0], shard.shape[0]).copy_(
++                shard
++            )
++        else:
++            slot = parallel.tp_rank // parallel.attn_tp_size
++            parallel.attn_tp_group.all_gather_into_tensor(
++                global_tokens.narrow(0, slot * slot_rows, slot_rows), shard
++            )
++    return True
+ 
+ 
+ # Variable-length DP-MoE gather (reference https://github.com/ROCm/ATOM/pull/930): instead of padding every
+@@ -1138,12 +1212,20 @@
+             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
+             return
+     if get_parallel().tp_size == get_parallel().attn_dp_size:
+-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
++        if not _quantized_collectives().reduce_scatter_rows(
++            get_parallel().tp_group, output, input, "dp_rs"
++        ):
++            get_parallel().tp_group.reduce_scatter_tensor(output, input)
+     else:
+         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
+             get_parallel().tp_rank
+         ]
+-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
++        if not d_hierarchy.try_reduce_scatter(
++            parallel.tp_group, scattered_local_tokens, input
++        ) and not _quantized_collectives().reduce_scatter_rows(
++            parallel.tp_group, scattered_local_tokens, input, "dp_rs"
++        ):
++            get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+         if parallel.attn_cp_size > 1:
+             # TP reduce-scatter splits each DP slot over CP x attention TP.
+             # Restore both axes: decode (and warmup) holds the full DP slot on

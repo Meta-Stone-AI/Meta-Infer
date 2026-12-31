@@ -1,0 +1,18 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+required-version = "==0.14.10"
+# Only the project-owned launcher, tests, tools and model adapters are formatted.
+# Imported model trees, upstream patches and kernels have byte-level manifests.
+include = [
+    "metainfer/**/*.py", "mi_runtime/**/*.py", "engine/**/*.py", "models/*.py",
+    "models/*/*.py", "tests/**/*.py", "tools/**/*.py", "examples/**/*.py",
+    "benchmarks/**/*.py", "release/**/*.py",
+]
+extend-exclude = ["models/*/optimizations", "models/*/patches", "models/step5/source", "models/glm53_flash/nvfp4/helpers"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+
+[tool.ruff.format]
+quote-style = "double"

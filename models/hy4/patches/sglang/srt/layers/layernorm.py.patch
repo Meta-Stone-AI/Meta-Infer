@@ -1,0 +1,154 @@
+--- a/srt/layers/layernorm.py
++++ b/srt/layers/layernorm.py
+@@ -12,6 +12,7 @@
+ # limitations under the License.
+ # ==============================================================================
+ """Fused operators for normalization layers."""
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ from functools import lru_cache
+@@ -62,53 +63,103 @@
+ _flashinfer_layernorm_available = False
+ _flashinfer_rmsnorm_quant_available = False
+ 
+-if _is_cuda or _is_xpu or _is_musa:
+-    if _is_flashinfer_available:
+-        try:
+-            import flashinfer.norm
++if _mi_hy4:
++    if _is_cuda or _is_xpu or _is_musa:
++        if _is_flashinfer_available:
++            try:
++                import flashinfer.norm
+ 
+-            from sglang.srt.utils.custom_op import register_custom_op
++                from sglang.srt.utils.custom_op import register_custom_op
+ 
+-            def _layernorm_fake_impl(
+-                input: torch.Tensor,
+-                gamma: torch.Tensor,
+-                beta: torch.Tensor,
+-                eps: float = 1e-6,
+-            ) -> torch.Tensor:
+-                return torch.empty_like(input)
++                def _layernorm_fake_impl(
++                    input: torch.Tensor,
++                    gamma: torch.Tensor,
++                    beta: torch.Tensor,
++                    eps: float = 1e-6,
++                ) -> torch.Tensor:
++                    return torch.empty_like(input)
+ 
+-            @register_custom_op(fake_impl=_layernorm_fake_impl)
+-            def layernorm(
+-                input: torch.Tensor,
+-                gamma: torch.Tensor,
+-                beta: torch.Tensor,
+-                eps: float = 1e-6,
+-            ) -> torch.Tensor:
+-                return flashinfer.norm.layernorm(input, gamma, beta, eps)
++                @register_custom_op(fake_impl=_layernorm_fake_impl)
++                def layernorm(
++                    input: torch.Tensor,
++                    gamma: torch.Tensor,
++                    beta: torch.Tensor,
++                    eps: float = 1e-6,
++                ) -> torch.Tensor:
++                    # FlashInfer's CUDA LayerNorm assumes contiguous row storage.
++                    return flashinfer.norm.layernorm(input.contiguous(), gamma, beta, eps)
+ 
+-            _flashinfer_layernorm_available = True
+-        except (ImportError, AttributeError):
+-            _flashinfer_layernorm_available = False
++                _flashinfer_layernorm_available = True
++            except (ImportError, AttributeError):
++                _flashinfer_layernorm_available = False
+ 
+-        try:
+-            from flashinfer.norm import (
+-                fused_add_rmsnorm_quant as _flashinfer_fused_add_rmsnorm_quant,
+-            )
+-            from flashinfer.norm import rmsnorm_quant as _flashinfer_rmsnorm_quant
++            try:
++                from flashinfer.norm import (
++                    fused_add_rmsnorm_quant as _flashinfer_fused_add_rmsnorm_quant,
++                )
++                from flashinfer.norm import rmsnorm_quant as _flashinfer_rmsnorm_quant
+ 
+-            _flashinfer_rmsnorm_quant_available = True
+-        except (ImportError, AttributeError):
+-            _flashinfer_rmsnorm_quant_available = False
+-    else:
+-        _flashinfer_layernorm_available = False
+-        _flashinfer_rmsnorm_quant_available = False
++                _flashinfer_rmsnorm_quant_available = True
++            except (ImportError, AttributeError):
++                _flashinfer_rmsnorm_quant_available = False
++        else:
++            _flashinfer_layernorm_available = False
++            _flashinfer_rmsnorm_quant_available = False
+ 
+-    from sgl_kernel import (
+-        fused_add_rmsnorm,
+-        gemma_fused_add_rmsnorm,
+-        gemma_rmsnorm,
+-        rmsnorm,
+-    )
++        from sgl_kernel import (
++            fused_add_rmsnorm,
++            gemma_fused_add_rmsnorm,
++            gemma_rmsnorm,
++            rmsnorm,
++        )
++else:
++    if _is_cuda or _is_xpu or _is_musa:
++        if _is_flashinfer_available:
++            try:
++                import flashinfer.norm
++
++                from sglang.srt.utils.custom_op import register_custom_op
++
++                def _layernorm_fake_impl(
++                    input: torch.Tensor,
++                    gamma: torch.Tensor,
++                    beta: torch.Tensor,
++                    eps: float = 1e-6,
++                ) -> torch.Tensor:
++                    return torch.empty_like(input)
++
++                @register_custom_op(fake_impl=_layernorm_fake_impl)
++                def layernorm(
++                    input: torch.Tensor,
++                    gamma: torch.Tensor,
++                    beta: torch.Tensor,
++                    eps: float = 1e-6,
++                ) -> torch.Tensor:
++                    return flashinfer.norm.layernorm(input, gamma, beta, eps)
++
++                _flashinfer_layernorm_available = True
++            except (ImportError, AttributeError):
++                _flashinfer_layernorm_available = False
++
++            try:
++                from flashinfer.norm import (
++                    fused_add_rmsnorm_quant as _flashinfer_fused_add_rmsnorm_quant,
++                )
++                from flashinfer.norm import rmsnorm_quant as _flashinfer_rmsnorm_quant
++
++                _flashinfer_rmsnorm_quant_available = True
++            except (ImportError, AttributeError):
++                _flashinfer_rmsnorm_quant_available = False
++        else:
++            _flashinfer_layernorm_available = False
++            _flashinfer_rmsnorm_quant_available = False
++
++        from sgl_kernel import (
++            fused_add_rmsnorm,
++            gemma_fused_add_rmsnorm,
++            gemma_rmsnorm,
++            rmsnorm,
++        )
+ _has_aiter_layer_norm = False
+ _has_vllm_rms_norm = False
+ _has_rocm_triton_gemma_rms_norm = False

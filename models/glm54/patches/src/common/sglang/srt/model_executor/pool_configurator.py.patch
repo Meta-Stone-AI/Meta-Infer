@@ -1,0 +1,16 @@
+--- a/sglang/srt/model_executor/pool_configurator.py
++++ b/sglang/srt/model_executor/pool_configurator.py
+@@ -1240,7 +1240,12 @@
+         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+         if (
+             self._draft_full_layers_num
+-            and self.kv_cache_dtype_str == "fp4_mx_block16"
++            and self.kv_cache_dtype_str
++            == (
++                "nvfp4"
++                if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++                else "fp4_mx_block16"
++            )
+             and model_config.attention_arch == AttentionArch.MLA
+             and is_deepseek_dsa(model_config.hf_config)
+             and get_spec().speculative_draft_kv_cache_dtype is not None

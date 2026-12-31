@@ -1,0 +1,97 @@
+--- a/srt/mem_cache/unified_cache/components/swa.py
++++ b/srt/mem_cache/unified_cache/components/swa.py
+@@ -107,6 +107,11 @@
+         self.full_window_pages = (
+             self.sliding_window_size + params.page_size - 1
+         ) // params.page_size
++        from mi_runtime import MODEL, ROLE
++        self._retain_branch_windows = (
++            MODEL == "step5" and ROLE == "prefill"
++            and envs.METAINFER_STEP5_ENABLE_PREFILL_SWA_BRANCH_RETENTION.get()
++        )
+         # HiCache state: set to host SWA pool when HiCache enabled
+         self._swa_kv_pool_host = None
+         # The running device-eviction walk's leaf-collapse mode.
+@@ -561,6 +566,12 @@
+         if branching_seqlen is not None:
+             assert params.key is not None
+             result.swa_branch_inserted = len(params.key) >= branching_seqlen
++
++        if self._retain_branch_windows:
++            if branching_seqlen is not None and len(params.key) == branching_seqlen:
++                self._remember_branch_window(node)
++            elif is_new_leaf and len(node.parent.children) > 1:
++                self._remember_branch_window(node.parent)
+ 
+         if not is_new_leaf:
+             return
+@@ -580,7 +591,26 @@
+             cap_leaf=True,
+             cache_actions=cache_actions,
+         )
++
++        # Earlier turns may branch inside a long previously computed prefix.
++        # Keep the tail's existing SWA pages at sparse checkpoints. Reuse and
++        # eviction still go through the regular window validation and locks.
++        if (
++            self._retain_branch_windows
++            and end >= 16384
++            and end // 16384 > result.prefix_len // 16384
++            and end - result.prefix_len >= self.sliding_window_size
++        ):
++            self._remember_branch_window(node)
+ 
++    def _remember_branch_window(self, node: UnifiedTreeNode) -> None:
++        """Prefer reusing the SWA pages immediately before a shared boundary."""
++        remaining = self.sliding_window_size
++        while node is not self.tree_core.root_node and remaining > 0:
++            node.component_data[self.component_type].metadata["branch_window"] = True
++            remaining -= len(node.key)
++            node = node.parent
++
+     def _maybe_split_leaf_for_swa_lock(
+         self,
+         leaf: UnifiedTreeNode,
+@@ -681,6 +711,8 @@
+             child.component_data[self.component_type].metadata.get("host_uuid")
+         )
+         child.component_data[self.component_type].metadata.pop("host_uuid", None)
++        if self._retain_branch_windows and child.component_data[self.component_type].metadata.get("branch_window"):
++            new_parent.component_data[self.component_type].metadata["branch_window"] = True
+ 
+     def evict_component(
+         self,
+@@ -784,7 +816,18 @@
+         ):
+             return None
+ 
+-        x = self._evict_device_cursor
++        oldest = self._evict_device_cursor
++        x = oldest
++        if self._retain_branch_windows and not enabled:
++            # First reclaim unused outputs and intermediate chunk windows. Fall
++            # back to the LRU tail when only shared windows remain evictable.
++            candidate = x
++            while candidate.component_data[ct].metadata.get("branch_window"):
++                candidate = lru.get_prev_no_lock(candidate)
++                if candidate is None:
++                    break
++            if candidate is not None:
++                x = candidate
+         assert x.component_data[ct].value is not None
+         if (
+             self._evict_device_collapse_leaves
+@@ -792,11 +835,11 @@
+             and (not enabled or self._can_evict_leaf_atomically(x))
+         ):
+             self._evict_device_cursor = (
+-                lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
++                lru.cursor_next() if enabled else (lru.get_prev_no_lock(x) if x is oldest else oldest)
+             )
+             return x.id
+         if not enabled:
+-            self._evict_device_cursor = lru.get_prev_no_lock(x)
++            self._evict_device_cursor = (lru.get_prev_no_lock(x) if x is oldest else oldest)
+         cd = x.component_data[ct]
+         if (
+             self.tree_core.enable_hicache

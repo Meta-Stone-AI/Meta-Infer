@@ -1,0 +1,2619 @@
+--- a/srt/disaggregation/prefill.py
++++ b/srt/disaggregation/prefill.py
+@@ -18,9 +18,13 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import hashlib
+ import logging
++if _mi_hy4:
++    if _mi_prefill:
++        import os
+ import time
+ from array import array
+ from collections import deque
+@@ -71,6 +75,11 @@
+     state_indices_per_entry,
+ )
+ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
++if not _mi_hy4:
++    from sglang.srt.utils.request_lifecycle_logger import (
++        REQUEST_LIFECYCLE_LOG_ENABLED,
++        log_request_lifecycle,
++    )
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.cp.base import is_cp_sharded_padded
+ from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
+@@ -113,6 +122,8 @@
+     get_spec,
+ )
+ from sglang.srt.utils import is_npu, rank_consensus_checker
++if _mi_hy4:
++    from sglang.srt.utils.request_lifecycle_logger import log_request_lifecycle
+ from sglang.srt.utils.device import async_d2h
+ 
+ if TYPE_CHECKING:
+@@ -527,43 +538,86 @@
+         assert req.metadata_buffer_index is not None
+         return True
+ 
+-    def finalize_bootstrap(self, req: Req) -> bool:
+-        """Initialize the sender after bootstrap completes.
+-        Returns False if no metadata buffer is available (non-terminal)."""
+-        assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
+-        if not self.ensure_metadata_buffer(req):
+-            return False
++    if _mi_hy4:
++        def finalize_bootstrap(self, req: Req) -> bool:
++            """Initialize the sender after bootstrap completes.
++        Returns False if no metadata buffer is available (non-terminal)."""
++            assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
++            if not self.ensure_metadata_buffer(req):
++                return False
+ 
+-        req.time_stats.set_bootstrap_done_time()
+-        decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
+-        req.start_send_idx = decode_prefix_len
+-        # Base of the staging chunk grid (suffix-relative send coordinates).
+-        req.disagg_decode_prefix_len = decode_prefix_len
+-        num_pages = self._num_pages_to_send(req, decode_prefix_len)
+-        req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
+-        req.pending_bootstrap = False
+-        return True
++            req.time_stats.set_bootstrap_done_time()
++            decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
++            req.start_send_idx = decode_prefix_len
++            # Base of the staging chunk grid (suffix-relative send coordinates).
++            req.disagg_decode_prefix_len = decode_prefix_len
++            num_pages = self._num_pages_to_send(req, decode_prefix_len)
++            req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
++            req.pending_bootstrap = False
++            log_request_lifecycle("prefill.bootstrap.finished", req)
++            return True
++    else:
++        def finalize_bootstrap(self, req: Req) -> bool:
++            """Initialize the sender after bootstrap completes.
++        Returns False if no metadata buffer is available (non-terminal)."""
++            assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
++            if not self.ensure_metadata_buffer(req):
++                return False
+ 
++            req.time_stats.set_bootstrap_done_time()
++            decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
++            req.start_send_idx = decode_prefix_len
++            # Base of the staging chunk grid (suffix-relative send coordinates).
++            req.disagg_decode_prefix_len = decode_prefix_len
++            num_pages = self._num_pages_to_send(req, decode_prefix_len)
++            req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
++            req.pending_bootstrap = False
++            if REQUEST_LIFECYCLE_LOG_ENABLED:
++                log_request_lifecycle(
++                    "prefill.bootstrap.finished",
++                    req,
++                    decode_prefix_tokens=decode_prefix_len,
++                    transfer_pages=num_pages,
++                )
++            return True
++
+     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
+         return kv_to_page_num(
+             len(req.origin_input_ids) - decode_prefix_len,
+             self.scheduler.token_to_kv_pool_allocator.page_size,
+         )
+ 
+-    def add(self, req: Req, num_kv_heads: int) -> None:
+-        """Queue a request for bootstrap, moving it out of the list it is in;
++    if _mi_hy4:
++        def add(self, req: Req, num_kv_heads: int) -> None:
++            """Queue a request for bootstrap, moving it out of the list it is in;
+         one refused at the door is finished and leaves for no list."""
+-        # Rejected at intake: `set_finish_with_abort` left the verdict in
+-        # `to_finish`, which `finished()` does not read, and swapped the prompt
+-        # for a one-token stub. Bootstrapping it costs a handshake, a metadata
+-        # buffer and a forward pass before anything unwinds it.
+-        if is_unadmitted_reject(req):
+-            self.scheduler.request_retirer.retire_unadmitted(req)
+-            return
+-        if self._check_if_req_exceed_kv_capacity(req):
+-            return
+-        self.create_sender(req, num_kv_heads)
+-        move([req], self.queue)
++            # Rejected at intake: `set_finish_with_abort` left the verdict in
++            # `to_finish`, which `finished()` does not read, and swapped the prompt
++            # for a one-token stub. Bootstrapping it costs a handshake, a metadata
++            # buffer and a forward pass before anything unwinds it.
++            if is_unadmitted_reject(req):
++                self.scheduler.request_retirer.retire_unadmitted(req)
++                return
++            if self._check_if_req_exceed_kv_capacity(req):
++                return
++            self.create_sender(req, num_kv_heads)
++            move([req], self.queue)
++    else:
++        def add(self, req: Req, num_kv_heads: int) -> bool:
++            """Queue a request for bootstrap, moving it out of the list it is in;
++        one refused at the door is finished and leaves for no list."""
++            # Rejected at intake: `set_finish_with_abort` left the verdict in
++            # `to_finish`, which `finished()` does not read, and swapped the prompt
++            # for a one-token stub. Bootstrapping it costs a handshake, a metadata
++            # buffer and a forward pass before anything unwinds it.
++            if is_unadmitted_reject(req):
++                self.scheduler.request_retirer.retire_unadmitted(req)
++                return False
++            if self._check_if_req_exceed_kv_capacity(req):
++                return False
++            self.create_sender(req, num_kv_heads)
++            move([req], self.queue)
++            return True
+ 
+     def _abort(self, recv_req: AbortReq) -> None:
+         for req in self.queue:
+@@ -1080,6 +1134,70 @@
+             raise RuntimeError("Prefill result copy must be submitted before polling")
+         return state == 2
+ 
++    if _mi_hy4:
++        if _mi_prefill:
++            def _hy4_pp_early_last_kv_enabled(self: Scheduler) -> bool:
++                allowed = (
++                    os.getenv("METAINFER_HY4_ENABLE_PP_EARLY_LAST_KV") == "1"
++                    and self.disagg_prefill_bootstrap_queue.transfer_backend == TransferBackend.MOONCAKE
++                    and self.spec_algorithm.is_none()
++                    and self.kv_checksum_computer is None
++                    and not self.enable_staging
++                    and get_disagg().disaggregation_decode_allocation_policy == "early"
++                )
++                if allowed:
++                    logger.info(
++                        "HY4 PP early last KV enabled pp_rank=%d", get_parallel().pp_rank
++                    )
++                return allowed
++
++            def _hy4_pp_capture_last_kv(self: Scheduler, batch: ScheduleBatch):
++                if not batch.forward_mode.is_extend() or not batch.contains_last_prefill_chunk:
++                    return ()
++                return [
++                    (req, req.extend_end)
++                    for req in batch.reqs
++                    if req is not batch.chunked_req
++                    and req.extend_end == len(req.origin_input_ids)
++                    and req.extend_end > req.start_send_idx
++                    and not req.pending_bootstrap
++                    and not req.return_logprob
++                    and not req.return_sampling_mask
++                    and req.grammar is None
++                    and req.discard_output_reason is None
++                    and not req.finished()
++                    and not is_health_check_req(req)
++                ]
++
++            def _hy4_pp_submit_last_kv(self: Scheduler, final_kv, forward_done) -> None:
++                # Begin at the same schedule step on all PP ranks so that the radix
++                # checkpoints publish in the same order. The launch-time boundary is
++                # recorded before scheduling can advance the request's extend cursor.
++                self.schedule_stream.wait_event(forward_done)
++                later_stage = not self.pp_group.is_first_rank
++                for req, boundary in final_kv:
++                    if (
++                        req.extend_end != boundary or req.output_ids or req.finished()
++                        or req.pending_bootstrap or req.discard_output_reason is not None
++                    ):
++                        continue
++                    self.checkpoint_disagg_prefill(req)
++                    if later_stage:
++                        sender = req.disagg_kv_sender
++                        assert sender._early_send_wait_event is None
++                        sender._early_send_wait_event = forward_done
++                        self._send_kv_chunk(
++                            req, last_chunk=True, end_idx=boundary, pp_later_stage=True
++                        )
++                        sender._early_send_wait_event = None
++                    self._hy4_pp_last_kv_checkpointed.add(req.rid)
++                    if not getattr(self, "_hy4_pp_last_kv_logged", False):
++                        logger.info(
++                            "HY4 PP early last KV active pp_rank=%d early_transfer=%s tokens=%d",
++                            get_parallel().pp_rank, later_stage, boundary,
++                        )
++                        self._hy4_pp_last_kv_logged = True
++
+     def process_batch_result_disagg_prefill(
+         self: Scheduler,
+         batch: ScheduleBatch,
+@@ -1153,61 +1271,347 @@
+             if extend_logprob_start_len < extend_input_len:
+                 logprob_pt += extend_input_len - extend_logprob_start_len
+ 
+-        for i, (req, next_token_id) in enumerate(
+-            zip(batch.reqs, next_token_ids, strict=True)
+-        ):
+-            if req is not batch.chunked_req:
+-                req.time_stats.set_prefill_finished_time()
++        if _mi_hy4:
++            if _mi_prefill:
++                for i, (req, next_token_id) in enumerate(
++                    zip(batch.reqs, next_token_ids, strict=True)
++                ):
++                    if req is not batch.chunked_req:
++                        early = getattr(self, "_hy4_pp_last_kv_checkpointed", None)
++                        checkpointed_early = early is not None and req.rid in early
++                        if checkpointed_early:
++                            early.remove(req.rid)
++                        req.time_stats.set_prefill_finished_time()
+ 
+-                # Its KV never landed: abort instead of sending it to decode.
+-                if req.discard_output_reason is not None:
+-                    req.request_finish(req.discard_output_reason)
+-                if is_aborted(req):
+-                    if self._retire_aborted_prefill_result(req):
+-                        req.time_stats.set_completion_time()
+-                        aborted_reqs.append(req)
+-                    advance_logprob_pt(i, req)
+-                    continue
++                        # Its KV never landed: abort instead of sending it to decode.
++                        if req.discard_output_reason is not None:
++                            req.request_finish(req.discard_output_reason)
++                        if is_aborted(req):
++                            if self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            continue
+ 
+-                # Test hook: exercise the release/requeue retry path.
+-                if req.pending_bootstrap and should_force_retry(req):
+-                    self.optimistic_release_and_requeue(req)
+-                    advance_logprob_pt(i, req)
+-                    continue
++                        # Test hook: exercise the release/requeue retry path.
++                        if req.pending_bootstrap and should_force_retry(req):
++                            self.optimistic_release_and_requeue(req)
++                            advance_logprob_pt(i, req)
++                            continue
+ 
+-                sampling_mask_finish_reason = None
+-                if req.return_sampling_mask:
+-                    assert logits_output is not None
+-                    statuses = logits_output.next_token_sampling_mask_status
+-                    status = None if statuses is None else statuses[i]
+-                    sampling_mask_finish_reason = (
+-                        self.batch_result_processor.get_sampling_mask_finish_reason(
+-                            status=status
+-                        )
+-                    )
+-                if sampling_mask_finish_reason is not None:
+-                    req.request_finish(sampling_mask_finish_reason)
+-                    req.time_stats.trace_ctx.abort(
+-                        abort_info={"reason": sampling_mask_finish_reason.message}
+-                    )
+-                    if self._retire_aborted_prefill_result(req):
+-                        req.time_stats.set_completion_time()
+-                        aborted_reqs.append(req)
+-                    advance_logprob_pt(i, req)
+-                    continue
+-
+-                req.output_ids.append(next_token_id)
+-                if req.grammar is not None:
+-                    try:
+-                        req.grammar.accept_token(next_token_id)
+-                    except ValueError as e:
+-                        error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
+-                        prepare_abort(
+-                            req,
+-                            error_message,
+-                            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                        sampling_mask_finish_reason = None
++                        if req.return_sampling_mask:
++                            assert logits_output is not None
++                            statuses = logits_output.next_token_sampling_mask_status
++                            status = None if statuses is None else statuses[i]
++                            sampling_mask_finish_reason = (
++                                self.batch_result_processor.get_sampling_mask_finish_reason(
++                                    status=status
++                                )
++                            )
++                        if sampling_mask_finish_reason is not None:
++                            req.request_finish(sampling_mask_finish_reason)
++                            req.time_stats.trace_ctx.abort(
++                                abort_info={"reason": sampling_mask_finish_reason.message}
++                            )
++                            if self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            continue
++
++                        req.output_ids.append(next_token_id)
++                        if req.grammar is not None:
++                            try:
++                                req.grammar.accept_token(next_token_id)
++                            except ValueError as e:
++                                error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
++                                prepare_abort(
++                                    req,
++                                    error_message,
++                                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                                )
++                            req.grammar.finished = req.finished()
++                            if is_aborted(req):
++                                if self._retire_aborted_prefill_result(req):
++                                    req.time_stats.set_completion_time()
++                                    aborted_reqs.append(req)
++                                advance_logprob_pt(i, req)
++                                continue
++
++                        self.batch_result_processor._maybe_collect_customized_info(
++                            i, req, logits_output
+                         )
+-                    req.grammar.finished = req.finished()
++                        if not checkpointed_early:
++                            self.checkpoint_disagg_prefill(req)
++                        move(
++                            [req],
++                            self.disagg_prefill_transfer_queue,
++                        )
++                        if self.spec_algorithm.is_eagle() and draft_input is not None:
++                            req.output_topk_p = draft_input.topk_p[i]
++                            req.output_topk_index = draft_input.topk_index[i]
++                            req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
++                            if draft_dsa_topk_indices_cpu is not None:
++                                req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
++                                    i
++                                ].clone()
++                            else:
++                                req.output_dsa_topk_indices = None
++                        else:
++                            req.hidden_states_tensor = None
++                            req.output_dsa_topk_indices = None
++                        if req.return_logprob:
++                            assert extend_logprob_start_len_per_req is not None
++                            assert extend_input_len_per_req is not None
++                            extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                            extend_input_len = extend_input_len_per_req[i]
++                            num_input_logprobs = extend_input_len - extend_logprob_start_len
++                            self.batch_result_processor.logprob_result_processor.add_logprob_return_values(
++                                i,
++                                req,
++                                logprob_pt,
++                                next_token_ids,
++                                num_input_logprobs,
++                                logits_output,
++                            )
++                            logprob_pt += num_input_logprobs
++                        if req.return_sampling_mask:
++                            self.batch_result_processor.add_sampling_mask_return_values(
++                                i, req, logits_output
++                            )
++                        if (
++                            get_disagg().disaggregation_decode_allocation_policy
++                            == "prefill_complete"
++                        ):
++                            req.disagg_kv_sender.mark_prefill_complete()
++                        if not req.pending_bootstrap and not (
++                            checkpointed_early and not self.pp_group.is_first_rank
++                        ):
++                            self.send_kv_chunk(req, last_chunk=True)
++                        req.time_stats.set_prefill_transfer_queue_entry_time()
++
++                    else:
++                        # being chunked reqs' prefill is not finished
++                        # Still chunking while it holds the chunked slot or has another
++                        # step in flight; otherwise it yielded, and this was its last step.
++                        still_chunking = self.chunked_req is req or req.inflight_steps > 1
++                        # Abort is terminal. Do not requeue an aborted optimistic
++                        # request merely because bootstrap is still pending.
++                        if is_aborted(req):
++                            if not still_chunking and self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            req.time_stats.set_last_chunked_prefill_finish_time()
++                            continue
++
++                        # Only a yield leaves the chunked slot before the final chunk; the
++                        # yield is not undone by a bootstrap that completes meanwhile.
++                        if not still_chunking:
++                            self.optimistic_release_and_requeue(req)
++                            advance_logprob_pt(i, req)
++                            req.time_stats.set_last_chunked_prefill_finish_time()
++                            continue
++
++                        if req.return_logprob:
++                            extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                            extend_input_len = extend_input_len_per_req[i]
++                            if extend_logprob_start_len < extend_input_len:
++                                num_input_logprobs = extend_input_len - extend_logprob_start_len
++                                self.batch_result_processor.logprob_result_processor.add_input_logprob_return_values(
++                                    i,
++                                    req,
++                                    logits_output,
++                                    logprob_pt,
++                                    num_input_logprobs,
++                                    last_prefill_chunk=False,
++                                )
++                                logprob_pt += num_input_logprobs
++
++                        # In non-overlap-mode, KV is sent in process_prefill_chunk
++                        # Only send when req's sender is initialized
++                        if self.enable_overlap and not req.pending_bootstrap:
++                            assert req.metadata_buffer_index >= 0, (
++                                f"Req {req.rid} does not have metadata buffer allocated"
++                            )
++                            self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
++                        req.time_stats.set_last_chunked_prefill_finish_time()
++            else:
++                for i, (req, next_token_id) in enumerate(
++                    zip(batch.reqs, next_token_ids, strict=True)
++                ):
++                    if req is not batch.chunked_req:
++                        req.time_stats.set_prefill_finished_time()
++
++                        # Its KV never landed: abort instead of sending it to decode.
++                        if req.discard_output_reason is not None:
++                            req.request_finish(req.discard_output_reason)
++                        if is_aborted(req):
++                            if self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            continue
++
++                        # Test hook: exercise the release/requeue retry path.
++                        if req.pending_bootstrap and should_force_retry(req):
++                            self.optimistic_release_and_requeue(req)
++                            advance_logprob_pt(i, req)
++                            continue
++
++                        sampling_mask_finish_reason = None
++                        if req.return_sampling_mask:
++                            assert logits_output is not None
++                            statuses = logits_output.next_token_sampling_mask_status
++                            status = None if statuses is None else statuses[i]
++                            sampling_mask_finish_reason = (
++                                self.batch_result_processor.get_sampling_mask_finish_reason(
++                                    status=status
++                                )
++                            )
++                        if sampling_mask_finish_reason is not None:
++                            req.request_finish(sampling_mask_finish_reason)
++                            req.time_stats.trace_ctx.abort(
++                                abort_info={"reason": sampling_mask_finish_reason.message}
++                            )
++                            if self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            continue
++
++                        req.output_ids.append(next_token_id)
++                        if req.grammar is not None:
++                            try:
++                                req.grammar.accept_token(next_token_id)
++                            except ValueError as e:
++                                error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
++                                prepare_abort(
++                                    req,
++                                    error_message,
++                                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                                )
++                            req.grammar.finished = req.finished()
++                            if is_aborted(req):
++                                if self._retire_aborted_prefill_result(req):
++                                    req.time_stats.set_completion_time()
++                                    aborted_reqs.append(req)
++                                advance_logprob_pt(i, req)
++                                continue
++
++                        self.batch_result_processor._maybe_collect_customized_info(
++                            i, req, logits_output
++                        )
++                        self.checkpoint_disagg_prefill(req)
++                        move(
++                            [req],
++                            self.disagg_prefill_transfer_queue,
++                        )
++                        if self.spec_algorithm.is_eagle() and draft_input is not None:
++                            req.output_topk_p = draft_input.topk_p[i]
++                            req.output_topk_index = draft_input.topk_index[i]
++                            req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
++                            if draft_dsa_topk_indices_cpu is not None:
++                                req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
++                                    i
++                                ].clone()
++                            else:
++                                req.output_dsa_topk_indices = None
++                        else:
++                            req.hidden_states_tensor = None
++                            req.output_dsa_topk_indices = None
++                        if req.return_logprob:
++                            assert extend_logprob_start_len_per_req is not None
++                            assert extend_input_len_per_req is not None
++                            extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                            extend_input_len = extend_input_len_per_req[i]
++                            num_input_logprobs = extend_input_len - extend_logprob_start_len
++                            self.batch_result_processor.logprob_result_processor.add_logprob_return_values(
++                                i,
++                                req,
++                                logprob_pt,
++                                next_token_ids,
++                                num_input_logprobs,
++                                logits_output,
++                            )
++                            logprob_pt += num_input_logprobs
++                        if req.return_sampling_mask:
++                            self.batch_result_processor.add_sampling_mask_return_values(
++                                i, req, logits_output
++                            )
++                        if (
++                            get_disagg().disaggregation_decode_allocation_policy
++                            == "prefill_complete"
++                        ):
++                            req.disagg_kv_sender.mark_prefill_complete()
++                        if not req.pending_bootstrap:
++                            self.send_kv_chunk(req, last_chunk=True)
++                        req.time_stats.set_prefill_transfer_queue_entry_time()
++
++                    else:
++                        # being chunked reqs' prefill is not finished
++                        # Still chunking while it holds the chunked slot or has another
++                        # step in flight; otherwise it yielded, and this was its last step.
++                        still_chunking = self.chunked_req is req or req.inflight_steps > 1
++                        # Abort is terminal. Do not requeue an aborted optimistic
++                        # request merely because bootstrap is still pending.
++                        if is_aborted(req):
++                            if not still_chunking and self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            req.time_stats.set_last_chunked_prefill_finish_time()
++                            continue
++
++                        # Only a yield leaves the chunked slot before the final chunk; the
++                        # yield is not undone by a bootstrap that completes meanwhile.
++                        if not still_chunking:
++                            self.optimistic_release_and_requeue(req)
++                            advance_logprob_pt(i, req)
++                            req.time_stats.set_last_chunked_prefill_finish_time()
++                            continue
++
++                        if req.return_logprob:
++                            extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                            extend_input_len = extend_input_len_per_req[i]
++                            if extend_logprob_start_len < extend_input_len:
++                                num_input_logprobs = extend_input_len - extend_logprob_start_len
++                                self.batch_result_processor.logprob_result_processor.add_input_logprob_return_values(
++                                    i,
++                                    req,
++                                    logits_output,
++                                    logprob_pt,
++                                    num_input_logprobs,
++                                    last_prefill_chunk=False,
++                                )
++                                logprob_pt += num_input_logprobs
++
++                        # In non-overlap-mode, KV is sent in process_prefill_chunk
++                        # Only send when req's sender is initialized
++                        if self.enable_overlap and not req.pending_bootstrap:
++                            assert req.metadata_buffer_index >= 0, (
++                                f"Req {req.rid} does not have metadata buffer allocated"
++                            )
++                            self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
++                        req.time_stats.set_last_chunked_prefill_finish_time()
++        else:
++            for i, (req, next_token_id) in enumerate(
++                zip(batch.reqs, next_token_ids, strict=True)
++            ):
++                if req is not batch.chunked_req:
++                    req.time_stats.set_prefill_finished_time()
++                    if REQUEST_LIFECYCLE_LOG_ENABLED:
++                        log_request_lifecycle(
++                            "prefill.compute.finished",
++                            req,
++                            prompt_tokens=len(req.origin_input_ids),
++                            cached_tokens=req.cached_tokens,
++                        )
++
++                    # Its KV never landed: abort instead of sending it to decode.
++                    if req.discard_output_reason is not None:
++                        req.request_finish(req.discard_output_reason)
+                     if is_aborted(req):
+                         if self._retire_aborted_prefill_result(req):
+                             req.time_stats.set_completion_time()
+@@ -1215,102 +1619,148 @@
+                         advance_logprob_pt(i, req)
+                         continue
+ 
+-                self.batch_result_processor._maybe_collect_customized_info(
+-                    i, req, logits_output
+-                )
+-                self.checkpoint_disagg_prefill(req)
+-                move(
+-                    [req],
+-                    self.disagg_prefill_transfer_queue,
+-                )
+-                if self.spec_algorithm.is_eagle() and draft_input is not None:
+-                    req.output_topk_p = draft_input.topk_p[i]
+-                    req.output_topk_index = draft_input.topk_index[i]
+-                    req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
+-                    if draft_dsa_topk_indices_cpu is not None:
+-                        req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
+-                            i
+-                        ].clone()
+-                    else:
+-                        req.output_dsa_topk_indices = None
+-                else:
+-                    req.hidden_states_tensor = None
+-                    req.output_dsa_topk_indices = None
+-                if req.return_logprob:
+-                    assert extend_logprob_start_len_per_req is not None
+-                    assert extend_input_len_per_req is not None
+-                    extend_logprob_start_len = extend_logprob_start_len_per_req[i]
+-                    extend_input_len = extend_input_len_per_req[i]
+-                    num_input_logprobs = extend_input_len - extend_logprob_start_len
+-                    self.batch_result_processor.logprob_result_processor.add_logprob_return_values(
+-                        i,
+-                        req,
+-                        logprob_pt,
+-                        next_token_ids,
+-                        num_input_logprobs,
+-                        logits_output,
+-                    )
+-                    logprob_pt += num_input_logprobs
+-                if req.return_sampling_mask:
+-                    self.batch_result_processor.add_sampling_mask_return_values(
+-                        i, req, logits_output
+-                    )
+-                if (
+-                    get_disagg().disaggregation_decode_allocation_policy
+-                    == "prefill_complete"
+-                ):
+-                    req.disagg_kv_sender.mark_prefill_complete()
+-                if not req.pending_bootstrap:
+-                    self.send_kv_chunk(req, last_chunk=True)
+-                req.time_stats.set_prefill_transfer_queue_entry_time()
++                    # Test hook: exercise the release/requeue retry path.
++                    if req.pending_bootstrap and should_force_retry(req):
++                        self.optimistic_release_and_requeue(req)
++                        advance_logprob_pt(i, req)
++                        continue
+ 
+-            else:
+-                # being chunked reqs' prefill is not finished
+-                # Still chunking while it holds the chunked slot or has another
+-                # step in flight; otherwise it yielded, and this was its last step.
+-                still_chunking = self.chunked_req is req or req.inflight_steps > 1
+-                # Abort is terminal. Do not requeue an aborted optimistic
+-                # request merely because bootstrap is still pending.
+-                if is_aborted(req):
+-                    if not still_chunking and self._retire_aborted_prefill_result(req):
+-                        req.time_stats.set_completion_time()
+-                        aborted_reqs.append(req)
+-                    advance_logprob_pt(i, req)
+-                    req.time_stats.set_last_chunked_prefill_finish_time()
+-                    continue
++                    sampling_mask_finish_reason = None
++                    if req.return_sampling_mask:
++                        assert logits_output is not None
++                        statuses = logits_output.next_token_sampling_mask_status
++                        status = None if statuses is None else statuses[i]
++                        sampling_mask_finish_reason = (
++                            self.batch_result_processor.get_sampling_mask_finish_reason(
++                                status=status
++                            )
++                        )
++                    if sampling_mask_finish_reason is not None:
++                        req.request_finish(sampling_mask_finish_reason)
++                        req.time_stats.trace_ctx.abort(
++                            abort_info={"reason": sampling_mask_finish_reason.message}
++                        )
++                        if self._retire_aborted_prefill_result(req):
++                            req.time_stats.set_completion_time()
++                            aborted_reqs.append(req)
++                        advance_logprob_pt(i, req)
++                        continue
+ 
+-                # Only a yield leaves the chunked slot before the final chunk; the
+-                # yield is not undone by a bootstrap that completes meanwhile.
+-                if not still_chunking:
+-                    self.optimistic_release_and_requeue(req)
+-                    advance_logprob_pt(i, req)
+-                    req.time_stats.set_last_chunked_prefill_finish_time()
+-                    continue
++                    req.output_ids.append(next_token_id)
++                    if req.grammar is not None:
++                        try:
++                            req.grammar.accept_token(next_token_id)
++                        except ValueError as e:
++                            error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
++                            prepare_abort(
++                                req,
++                                error_message,
++                                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                            )
++                        req.grammar.finished = req.finished()
++                        if is_aborted(req):
++                            if self._retire_aborted_prefill_result(req):
++                                req.time_stats.set_completion_time()
++                                aborted_reqs.append(req)
++                            advance_logprob_pt(i, req)
++                            continue
+ 
+-                if req.return_logprob:
+-                    extend_logprob_start_len = extend_logprob_start_len_per_req[i]
+-                    extend_input_len = extend_input_len_per_req[i]
+-                    if extend_logprob_start_len < extend_input_len:
++                    self.batch_result_processor._maybe_collect_customized_info(
++                        i, req, logits_output
++                    )
++                    self.checkpoint_disagg_prefill(req)
++                    move(
++                        [req],
++                        self.disagg_prefill_transfer_queue,
++                    )
++                    if self.spec_algorithm.is_eagle() and draft_input is not None:
++                        req.output_topk_p = draft_input.topk_p[i]
++                        req.output_topk_index = draft_input.topk_index[i]
++                        req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
++                        if draft_dsa_topk_indices_cpu is not None:
++                            req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
++                                i
++                            ].clone()
++                        else:
++                            req.output_dsa_topk_indices = None
++                    else:
++                        req.hidden_states_tensor = None
++                        req.output_dsa_topk_indices = None
++                    if req.return_logprob:
++                        assert extend_logprob_start_len_per_req is not None
++                        assert extend_input_len_per_req is not None
++                        extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                        extend_input_len = extend_input_len_per_req[i]
+                         num_input_logprobs = extend_input_len - extend_logprob_start_len
+-                        self.batch_result_processor.logprob_result_processor.add_input_logprob_return_values(
++                        self.batch_result_processor.logprob_result_processor.add_logprob_return_values(
+                             i,
+                             req,
+-                            logits_output,
+                             logprob_pt,
++                            next_token_ids,
+                             num_input_logprobs,
+-                            last_prefill_chunk=False,
++                            logits_output,
+                         )
+                         logprob_pt += num_input_logprobs
++                    if req.return_sampling_mask:
++                        self.batch_result_processor.add_sampling_mask_return_values(
++                            i, req, logits_output
++                        )
++                    if (
++                        get_disagg().disaggregation_decode_allocation_policy
++                        == "prefill_complete"
++                    ):
++                        req.disagg_kv_sender.mark_prefill_complete()
++                    if not req.pending_bootstrap:
++                        self.send_kv_chunk(req, last_chunk=True)
++                    req.time_stats.set_prefill_transfer_queue_entry_time()
+ 
+-                # In non-overlap-mode, KV is sent in process_prefill_chunk
+-                # Only send when req's sender is initialized
+-                if self.enable_overlap and not req.pending_bootstrap:
+-                    assert req.metadata_buffer_index >= 0, (
+-                        f"Req {req.rid} does not have metadata buffer allocated"
+-                    )
+-                    self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+-                req.time_stats.set_last_chunked_prefill_finish_time()
++                else:
++                    # being chunked reqs' prefill is not finished
++                    # Still chunking while it holds the chunked slot or has another
++                    # step in flight; otherwise it yielded, and this was its last step.
++                    still_chunking = self.chunked_req is req or req.inflight_steps > 1
++                    # Abort is terminal. Do not requeue an aborted optimistic
++                    # request merely because bootstrap is still pending.
++                    if is_aborted(req):
++                        if not still_chunking and self._retire_aborted_prefill_result(req):
++                            req.time_stats.set_completion_time()
++                            aborted_reqs.append(req)
++                        advance_logprob_pt(i, req)
++                        req.time_stats.set_last_chunked_prefill_finish_time()
++                        continue
+ 
++                    # Only a yield leaves the chunked slot before the final chunk; the
++                    # yield is not undone by a bootstrap that completes meanwhile.
++                    if not still_chunking:
++                        self.optimistic_release_and_requeue(req)
++                        advance_logprob_pt(i, req)
++                        req.time_stats.set_last_chunked_prefill_finish_time()
++                        continue
++
++                    if req.return_logprob:
++                        extend_logprob_start_len = extend_logprob_start_len_per_req[i]
++                        extend_input_len = extend_input_len_per_req[i]
++                        if extend_logprob_start_len < extend_input_len:
++                            num_input_logprobs = extend_input_len - extend_logprob_start_len
++                            self.batch_result_processor.logprob_result_processor.add_input_logprob_return_values(
++                                i,
++                                req,
++                                logits_output,
++                                logprob_pt,
++                                num_input_logprobs,
++                                last_prefill_chunk=False,
++                            )
++                            logprob_pt += num_input_logprobs
++
++                    # In non-overlap-mode, KV is sent in process_prefill_chunk
++                    # Only send when req's sender is initialized
++                    if self.enable_overlap and not req.pending_bootstrap:
++                        assert req.metadata_buffer_index >= 0, (
++                            f"Req {req.rid} does not have metadata buffer allocated"
++                        )
++                        self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
++                    req.time_stats.set_last_chunked_prefill_finish_time()
++
+         if auxiliary_output is not None:
+             self.batch_result_processor.consume_auxiliary_output(
+                 batch,
+@@ -1340,141 +1790,285 @@
+                 if hasattr(req.disagg_kv_sender, "abort"):
+                     req.disagg_kv_sender.abort()
+ 
+-    @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
+-    def process_disagg_prefill_transfer_queue(
+-        self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
+-    ) -> List[Req]:
+-        """
++    if _mi_hy4:
++        @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
++        def process_disagg_prefill_transfer_queue(
++            self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
++        ) -> List[Req]:
++            """
+         Poll the requests in the middle of transfer. If done, return the request.
+         rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
+         Only these rids are concluded, and a rid failed on any stage is concluded as
+         failed on every stage, whatever this stage's own sender reports.
+         """
+-        if len(self.disagg_prefill_transfer_queue) == 0:
+-            return []
++            if len(self.disagg_prefill_transfer_queue) == 0:
++                return []
+ 
+-        done_reqs = []
++            done_reqs = []
+ 
+-        # The polls are reduced across ranks in this order.
+-        transfer_queue = list(self.disagg_prefill_transfer_queue)
+-        polls = poll_and_all_reduce_attn_cp_tp_group(
+-            [req.disagg_kv_sender for req in transfer_queue],
+-            self.attn_cp_cpu_group,
+-            self.attn_tp_cpu_group,
+-        )
++            # The polls are reduced across ranks in this order.
++            transfer_queue = list(self.disagg_prefill_transfer_queue)
++            polls = poll_and_all_reduce_attn_cp_tp_group(
++                [req.disagg_kv_sender for req in transfer_queue],
++                self.attn_cp_cpu_group,
++                self.attn_tp_cpu_group,
++            )
+ 
+-        # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
+-        for req, poll in zip(transfer_queue, polls):
+-            if rids_to_check is not None:
+-                if req.rid not in rids_to_check:
+-                    continue
++            # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
++            for req, poll in zip(transfer_queue, polls):
++                if rids_to_check is not None:
++                    if req.rid not in rids_to_check:
++                        continue
+ 
+-                # In PP mode, the previous rank may have reached a terminal
+-                # state (Success/Failed) while this rank's local poll is still
+-                # in a transient state due to clock skew or propagation delay.
+-                # Treat non-terminal states as undone instead of crashing.
+-                if poll not in (
+-                    KVPoll.Success,
+-                    KVPoll.Failed,
+-                ):
+-                    logger.warning_once(
+-                        f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
+-                        f"from consensus; treating as undone",
++                    # In PP mode, the previous rank may have reached a terminal
++                    # state (Success/Failed) while this rank's local poll is still
++                    # in a transient state due to clock skew or propagation delay.
++                    # Treat non-terminal states as undone instead of crashing.
++                    if poll not in (
++                        KVPoll.Success,
++                        KVPoll.Failed,
++                    ):
++                        logger.warning_once(
++                            f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
++                            f"from consensus; treating as undone",
++                        )
++                        continue
++                    # Conclude with the stage-consensus outcome: another stage may have
++                    # failed this transfer (e.g. aborted after this stage finished).
++                    if rids_to_check[req.rid]:
++                        poll = KVPoll.Failed
++                    rank_consensus_checker.assert_same(
++                        "pp disagg prefill transfer concluded rid=%s failed=%s",
++                        req.rid,
++                        poll == KVPoll.Failed,
+                     )
+-                    continue
+-                # Conclude with the stage-consensus outcome: another stage may have
+-                # failed this transfer (e.g. aborted after this stage finished).
+-                if rids_to_check[req.rid]:
+-                    poll = KVPoll.Failed
+-                rank_consensus_checker.assert_same(
+-                    "pp disagg prefill transfer concluded rid=%s failed=%s",
+-                    req.rid,
+-                    poll == KVPoll.Failed,
+-                )
+ 
+-            if req.pending_bootstrap:
+-                # Parked: prefill finished before bootstrap completed.
+-                if self.handle_pending_bootstrap(req, poll):
+-                    self.send_kv_chunk(req, last_chunk=True)
+-                elif (
+-                    poll == KVPoll.Bootstrapping
+-                    and get_disagg().disaggregation_decode_allocation_policy
+-                    != "prefill_complete"
+-                    and self.req_to_token_pool.available_size() == 0
+-                    and (
+-                        self.waiting_queue
+-                        or (
+-                            self.disagg_prefill_bootstrap_queue.queue
+-                            and self.req_to_metadata_buffer_idx_allocator.available_size()
+-                            == 0
++                if req.pending_bootstrap:
++                    # Parked: prefill finished before bootstrap completed.
++                    if self.handle_pending_bootstrap(req, poll):
++                        self.send_kv_chunk(req, last_chunk=True)
++                    elif (
++                        poll == KVPoll.Bootstrapping
++                        and get_disagg().disaggregation_decode_allocation_policy
++                        != "prefill_complete"
++                        and self.req_to_token_pool.available_size() == 0
++                        and (
++                            self.waiting_queue
++                            or (
++                                self.disagg_prefill_bootstrap_queue.queue
++                                and self.req_to_metadata_buffer_idx_allocator.available_size()
++                                == 0
++                            )
+                         )
++                    ):
++                        # Decode may have admitted different requests. Yield one
++                        # slot so they can prefill, including peers still waiting
++                        # for a metadata buffer in the bootstrap queue.
++                        self.optimistic_release_and_requeue(req)
++                    continue
++
++                if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
++                    # todo: set Transferring correctly in backend
++                    pass
++                elif poll == KVPoll.Success:  # transfer done
++                    if req.return_routed_experts:
++                        self.batch_result_processor._maybe_collect_routed_experts(req)
++                    if not isinstance(req.finished_reason, FINISH_ABORT):
++                        req.finish_outside_step(FINISH_LENGTH(length=0))
++                    self.request_retirer.release(req, checkpoint=True)
++                    # FIXME: clean up req's data in transfer engine
++                    req.disagg_kv_sender.clear()
++                    done_reqs.append(req)
++                    req.time_stats.set_prefill_kv_transfer_finish_time()
++                    log_request_lifecycle("prefill.kv_transfer.finished", req)
++                elif poll == KVPoll.Failed:
++                    log_request_lifecycle("prefill.kv_transfer.error", req)
++                    self.handle_inflight_transfer_failure(req)
++                    done_reqs.append(req)
++                else:
++                    raise RuntimeError(
++                        f"Unexpected poll state {poll} for req {req.rid} in transfer queue"
+                     )
+-                ):
+-                    # Decode may have admitted different requests. Yield one
+-                    # slot so they can prefill, including peers still waiting
+-                    # for a metadata buffer in the bootstrap queue.
+-                    self.optimistic_release_and_requeue(req)
+-                continue
+ 
+-            if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
+-                # todo: set Transferring correctly in backend
+-                pass
+-            elif poll == KVPoll.Success:  # transfer done
+-                if req.return_routed_experts:
+-                    self.batch_result_processor._maybe_collect_routed_experts(req)
+-                if not isinstance(req.finished_reason, FINISH_ABORT):
+-                    req.finish_outside_step(FINISH_LENGTH(length=0))
+-                self.request_retirer.release(req, checkpoint=True)
+-                # FIXME: clean up req's data in transfer engine
+-                req.disagg_kv_sender.clear()
+-                done_reqs.append(req)
+-                req.time_stats.set_prefill_kv_transfer_finish_time()
+-            elif poll == KVPoll.Failed:
+-                self.handle_inflight_transfer_failure(req)
+-                done_reqs.append(req)
+-            else:
+-                raise RuntimeError(
+-                    f"Unexpected poll state {poll} for req {req.rid} in transfer queue"
++            for req in done_reqs:
++                req.time_stats.set_completion_time()
++
++            for req in done_reqs:
++                if isinstance(req.finished_reason, FINISH_ABORT):
++                    continue
++                if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
++                    continue
++                kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
++                if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
++                    continue
++                metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
++                    req.disagg_kv_sender.get_transfer_metric()
+                 )
++                if metrics:
++                    # Update last-value for REST API
++                    if "latency_ms" in metrics:
++                        self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
++                    if "speed_gb_s" in metrics:
++                        self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
+ 
+-        for req in done_reqs:
+-            req.time_stats.set_completion_time()
+-
+-        for req in done_reqs:
+-            if isinstance(req.finished_reason, FINISH_ABORT):
+-                continue
+-            if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
+-                continue
+-            kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
+-            if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
+-                continue
+-            metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
+-                req.disagg_kv_sender.get_transfer_metric()
++            # Stream requests which have finished transfer
++            self.output_streamer.stream_output(
++                done_reqs,
++                any(req.return_logprob for req in done_reqs),
++                None,
+             )
+-            if metrics:
+-                # Update last-value for REST API
+-                if "latency_ms" in metrics:
+-                    self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
+-                if "speed_gb_s" in metrics:
+-                    self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
++            for req in done_reqs:
++                req: Req
+ 
+-        # Stream requests which have finished transfer
+-        self.output_streamer.stream_output(
+-            done_reqs,
+-            any(req.return_logprob for req in done_reqs),
+-            None,
+-        )
+-        for req in done_reqs:
+-            req: Req
++                maybe_release_metadata_buffer(
++                    req, self.req_to_metadata_buffer_idx_allocator
++                )
++                self._release_mm_inputs(req)
+ 
+-            maybe_release_metadata_buffer(
+-                req, self.req_to_metadata_buffer_idx_allocator
++            return done_reqs
++    else:
++        @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
++        def process_disagg_prefill_transfer_queue(
++            self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
++        ) -> List[Req]:
++            """
++        Poll the requests in the middle of transfer. If done, return the request.
++        rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
++        Only these rids are concluded, and a rid failed on any stage is concluded as
++        failed on every stage, whatever this stage's own sender reports.
++        """
++            if len(self.disagg_prefill_transfer_queue) == 0:
++                return []
++
++            done_reqs = []
++
++            # The polls are reduced across ranks in this order.
++            transfer_queue = list(self.disagg_prefill_transfer_queue)
++            polls = poll_and_all_reduce_attn_cp_tp_group(
++                [req.disagg_kv_sender for req in transfer_queue],
++                self.attn_cp_cpu_group,
++                self.attn_tp_cpu_group,
+             )
+-            self._release_mm_inputs(req)
+ 
+-        return done_reqs
++            # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
++            for req, poll in zip(transfer_queue, polls):
++                if rids_to_check is not None:
++                    if req.rid not in rids_to_check:
++                        continue
+ 
+-    def handle_inflight_transfer_failure(
++                    # In PP mode, the previous rank may have reached a terminal
++                    # state (Success/Failed) while this rank's local poll is still
++                    # in a transient state due to clock skew or propagation delay.
++                    # Treat non-terminal states as undone instead of crashing.
++                    if poll not in (
++                        KVPoll.Success,
++                        KVPoll.Failed,
++                    ):
++                        logger.warning_once(
++                            f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
++                            f"from consensus; treating as undone",
++                        )
++                        continue
++                    # Conclude with the stage-consensus outcome: another stage may have
++                    # failed this transfer (e.g. aborted after this stage finished).
++                    if rids_to_check[req.rid]:
++                        poll = KVPoll.Failed
++                    rank_consensus_checker.assert_same(
++                        "pp disagg prefill transfer concluded rid=%s failed=%s",
++                        req.rid,
++                        poll == KVPoll.Failed,
++                    )
++
++                if req.pending_bootstrap:
++                    # Parked: prefill finished before bootstrap completed.
++                    if self.handle_pending_bootstrap(req, poll):
++                        self.send_kv_chunk(req, last_chunk=True)
++                    elif (
++                        poll == KVPoll.Bootstrapping
++                        and get_disagg().disaggregation_decode_allocation_policy
++                        != "prefill_complete"
++                        and self.req_to_token_pool.available_size() == 0
++                        and (
++                            self.waiting_queue
++                            or (
++                                self.disagg_prefill_bootstrap_queue.queue
++                                and self.req_to_metadata_buffer_idx_allocator.available_size()
++                                == 0
++                            )
++                        )
++                    ):
++                        # Decode may have admitted different requests. Yield one
++                        # slot so they can prefill, including peers still waiting
++                        # for a metadata buffer in the bootstrap queue.
++                        self.optimistic_release_and_requeue(req)
++                    continue
++
++                if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
++                    # todo: set Transferring correctly in backend
++                    pass
++                elif poll == KVPoll.Success:  # transfer done
++                    if req.return_routed_experts:
++                        self.batch_result_processor._maybe_collect_routed_experts(req)
++                    if not isinstance(req.finished_reason, FINISH_ABORT):
++                        req.finish_outside_step(FINISH_LENGTH(length=0))
++                    self.request_retirer.release(req, checkpoint=True)
++                    # FIXME: clean up req's data in transfer engine
++                    req.disagg_kv_sender.clear()
++                    done_reqs.append(req)
++                    req.time_stats.set_prefill_kv_transfer_finish_time()
++                elif poll == KVPoll.Failed:
++                    self.handle_inflight_transfer_failure(req)
++                    done_reqs.append(req)
++                else:
++                    raise RuntimeError(
++                        f"Unexpected poll state {poll} for req {req.rid} in transfer queue"
++                    )
++
++            for req in done_reqs:
++                req.time_stats.set_completion_time()
++
++            for req in done_reqs:
++                if isinstance(req.finished_reason, FINISH_ABORT):
++                    continue
++                if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
++                    continue
++                kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
++                if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
++                    continue
++                metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
++                    req.disagg_kv_sender.get_transfer_metric()
++                )
++                if metrics:
++                    # Update last-value for REST API
++                    if "latency_ms" in metrics:
++                        self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
++                    if "speed_gb_s" in metrics:
++                        self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
++                if REQUEST_LIFECYCLE_LOG_ENABLED:
++                    log_request_lifecycle(
++                        "prefill.kv_transfer.finished",
++                        req,
++                        latency_ms=(metrics or {}).get("latency_ms"),
++                        speed_gb_s=(metrics or {}).get("speed_gb_s"),
++                    )
++
++            # Stream requests which have finished transfer
++            self.output_streamer.stream_output(
++                done_reqs,
++                any(req.return_logprob for req in done_reqs),
++                None,
++            )
++            for req in done_reqs:
++                req: Req
++
++                maybe_release_metadata_buffer(
++                    req, self.req_to_metadata_buffer_idx_allocator
++                )
++                self._release_mm_inputs(req)
++
++            return done_reqs
++
++    def handle_inflight_transfer_failure(
+         self: Scheduler, req: Req
+     ) -> Optional[Exception]:
+         """Conclude an inflight request whose KV transfer failed."""
+@@ -1518,29 +2112,55 @@
+         self.request_retirer.release(req, checkpoint=False)
+         return True
+ 
+-    def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
+-        error_message = (
+-            f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
+-            f"{req.rid=} {req.bootstrap_room=}"
+-        )
+-        is_propagated = False
+-        try:
+-            req.disagg_kv_sender.failure_exception()
+-        except Exception as e:
+-            error_message += f" with exception {e}"
+-            is_propagated = getattr(e, "is_from_another_rank", False)
+-        # Mute error message for propagated exceptions to avoid duplicate logging
+-        if is_propagated:
+-            logger.debug(error_message)
+-        else:
+-            logger.warning(error_message)
+-        req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+-        prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+-        self.release_prefill_sender(req, abort_sender=False)
+-        self.request_retirer.release(req, checkpoint=False)
+-        self.output_streamer.stream_output([req], req.return_logprob)
+-        if self.metrics_reporter.enable_metrics:
+-            self.metrics_collector.increment_bootstrap_failed_reqs()
++    if _mi_hy4:
++        def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
++            log_request_lifecycle("prefill.bootstrap.error", req)
++            error_message = (
++                f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
++                f"{req.rid=} {req.bootstrap_room=}"
++            )
++            is_propagated = False
++            try:
++                req.disagg_kv_sender.failure_exception()
++            except Exception as e:
++                error_message += f" with exception {e}"
++                is_propagated = getattr(e, "is_from_another_rank", False)
++            # Mute error message for propagated exceptions to avoid duplicate logging
++            if is_propagated:
++                logger.debug(error_message)
++            else:
++                logger.warning(error_message)
++            req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
++            prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
++            self.release_prefill_sender(req, abort_sender=False)
++            self.request_retirer.release(req, checkpoint=False)
++            self.output_streamer.stream_output([req], req.return_logprob)
++            if self.metrics_reporter.enable_metrics:
++                self.metrics_collector.increment_bootstrap_failed_reqs()
++    else:
++        def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
++            error_message = (
++                f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
++                f"{req.rid=} {req.bootstrap_room=}"
++            )
++            is_propagated = False
++            try:
++                req.disagg_kv_sender.failure_exception()
++            except Exception as e:
++                error_message += f" with exception {e}"
++                is_propagated = getattr(e, "is_from_another_rank", False)
++            # Mute error message for propagated exceptions to avoid duplicate logging
++            if is_propagated:
++                logger.debug(error_message)
++            else:
++                logger.warning(error_message)
++            req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
++            prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
++            self.release_prefill_sender(req, abort_sender=False)
++            self.request_retirer.release(req, checkpoint=False)
++            self.output_streamer.stream_output([req], req.return_logprob)
++            if self.metrics_reporter.enable_metrics:
++                self.metrics_collector.increment_bootstrap_failed_reqs()
+ 
+     def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
+         """Return True when bootstrap is finalized and KV transfer can proceed."""
+@@ -1667,338 +2287,984 @@
+             req.disagg_kv_sender._early_send_wait_event = ev
+         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+ 
+-    def send_kv_chunk(
+-        self,
+-        req: Req,
+-        last_chunk: bool = False,
+-        end_idx: Optional[int] = None,
+-    ) -> None:
+-        computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
+-        if last_chunk and computer is not None:
+-            if is_health_check_req(req):
+-                digest = signature = 0
+-            else:
+-                if end_idx is None:
+-                    end_idx = min(req.extend_end, len(req.origin_input_ids))
+-                # Only the pages this prefill sends; decode digests the same
+-                # range of its row, past the prefix it promised at bootstrap.
+-                start_idx = req.disagg_decode_prefix_len
+-                page_indices_gpu = page_indices_for_request(
+-                    self, req, end_idx, start_idx=start_idx
+-                )
+-                state_indices = state_indices_for_request(
+-                    self, req, end_idx, start_idx=start_idx
+-                )
+-                digest = computer.compute(page_indices_gpu, state_indices)
+-                signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+-            self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
+-        self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
++    if _mi_hy4:
++        def send_kv_chunk(
++            self,
++            req: Req,
++            last_chunk: bool = False,
++            end_idx: Optional[int] = None,
++        ) -> None:
++            computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
++            if last_chunk and computer is not None:
++                if is_health_check_req(req):
++                    digest = signature = 0
++                else:
++                    if end_idx is None:
++                        end_idx = min(req.extend_end, len(req.origin_input_ids))
++                    # Only the pages this prefill sends; decode digests the same
++                    # range of its row, past the prefix it promised at bootstrap.
++                    start_idx = req.disagg_decode_prefix_len
++                    page_indices_gpu = page_indices_for_request(
++                        self, req, end_idx, start_idx=start_idx
++                    )
++                    state_indices = state_indices_for_request(
++                        self, req, end_idx, start_idx=start_idx
++                    )
++                    digest = computer.compute(page_indices_gpu, state_indices)
++                    signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
++                self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
++            self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
++    else:
++        def send_kv_chunk(
++            self,
++            req: Req,
++            last_chunk: bool = False,
++            end_idx: Optional[int] = None,
++        ) -> None:
++            if last_chunk and len(req.origin_input_ids) == 2049:
++                from sglang.srt.disaggregation.checksum import observe_dcp_handoff
++                observe_dcp_handoff(self, req, "P")
++            computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
++            if last_chunk and computer is not None:
++                if is_health_check_req(req):
++                    digest = signature = 0
++                else:
++                    if end_idx is None:
++                        end_idx = min(req.extend_end, len(req.origin_input_ids))
++                    # Only the pages this prefill sends; decode digests the same
++                    # range of its row, past the prefix it promised at bootstrap.
++                    start_idx = req.disagg_decode_prefix_len
++                    page_indices_gpu = page_indices_for_request(
++                        self, req, end_idx, start_idx=start_idx
++                    )
++                    state_indices = state_indices_for_request(
++                        self, req, end_idx, start_idx=start_idx
++                    )
++                    digest = computer.compute(page_indices_gpu, state_indices)
++                    signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
++                self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
++            self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+ 
+-    def _send_kv_chunk(
+-        self: Scheduler,
+-        req: Req,
+-        last_chunk: bool = False,
+-        end_idx: Optional[int] = None,
+-    ) -> None:
+-        """
++    if _mi_hy4:
++        if _mi_prefill:
++            def _send_kv_chunk(
++                self: Scheduler,
++                req: Req,
++                last_chunk: bool = False,
++                end_idx: Optional[int] = None,
++                *,
++                pp_later_stage: bool = False,
++            ) -> None:
++                """
+         Send a prefilled chunk to the decode server
+         """
+-        page_size = self.token_to_kv_pool_allocator.page_size
+-        start_idx = req.start_send_idx
+-        transfer_input_len = len(req.origin_input_ids)
+-        end_idx = (
+-            end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
+-        )
+-
+-        if not last_chunk:
+-            end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
+-            # if not the last chunk and the last page is partial, delay the last partial page to the next send
+-            end_idx = end_idx - end_idx % page_size
+-            if self.enable_staging:
+-                # Staging identifies chunks positionally against a uniform
+-                # prefetched grid, so non-last sends must end on a grid
+-                # boundary; the remainder rides with the next send.
+-                grid_tokens = staging_grid_tokens(
+-                    get_schedule().chunked_prefill_size, page_size
++                page_size = self.token_to_kv_pool_allocator.page_size
++                start_idx = req.start_send_idx
++                transfer_input_len = len(req.origin_input_ids)
++                end_idx = (
++                    end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
+                 )
+-                base = req.disagg_decode_prefix_len
+-                end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
+ 
+-        if end_idx < start_idx:
+-            logger.debug(
+-                "send_kv_chunk skip: rid=%s start_send_idx=%s end_idx=%s",
+-                req.rid,
+-                start_idx,
+-                end_idx,
+-            )
+-            return
++                if not last_chunk:
++                    end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
++                    # if not the last chunk and the last page is partial, delay the last partial page to the next send
++                    end_idx = end_idx - end_idx % page_size
++                    if self.enable_staging:
++                        # Staging identifies chunks positionally against a uniform
++                        # prefetched grid, so non-last sends must end on a grid
++                        # boundary; the remainder rides with the next send.
++                        grid_tokens = staging_grid_tokens(
++                            get_schedule().chunked_prefill_size, page_size
++                        )
++                        base = req.disagg_decode_prefix_len
++                        end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
+ 
+-        sender = req.disagg_kv_sender
+-        # The schedule stream may wait on the in-flight forward. A sender that takes
+-        # host-tensor indices waits on their copy's event itself. CP and shard
+-        # filtering read the indices on the scheduler before that wait, so those
+-        # paths need a completed host copy even with CP-TP group sharing.
+-        host_indices = (
+-            getattr(sender, "supports_host_tensor_indices", False)
+-            and sender.kv_mgr.kv_shard_size <= 1
+-            and not (
+-                sender.kv_mgr.enable_all_cp_ranks_for_transfer
+-                and not get_parallel().enable_dsa_cache_layer_split
+-            )
+-        )
++                if end_idx < start_idx:
++                    logger.debug(
++                        "send_kv_chunk skip: rid=%s start_send_idx=%s end_idx=%s",
++                        req.rid,
++                        start_idx,
++                        end_idx,
++                    )
++                    return
+ 
+-        def page_indices_of(kv_indices: torch.Tensor):
+-            """The pages a send takes, and the same pages for the page-move
+-            ledger (the device pages, while a host copy is in flight)."""
+-            if not host_indices:
+-                pages = kv_to_page_indices(kv_indices, page_size)
+-                return pages, pages
+-            pages = kv_indices[::page_size] // page_size
+-            return async_d2h(pages), pages
+-
+-        def state_page_indices(kv_indices: torch.Tensor):
+-            if not host_indices:
+-                return kv_to_page_indices(kv_indices, page_size)
+-            # Copied to the host for the send below, behind the device ids.
+-            return _DeviceRows(kv_indices[::page_size] // page_size)
+-
+-        state_indices: Optional[List] = None
+-        ledger_state_indices: Optional[List] = None
+-        state_types = ()
+-        if last_chunk:
+-            try:
+-                self.disagg_metadata_buffers.set_buf(req)
+-            except CustomizedInfoError as exc:
+-                # customized_info may be unserializable or exceed the transfer buffer.
+-                req.customized_info = None
+-                prepare_abort(
+-                    req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                sender = req.disagg_kv_sender
++                # The schedule stream may wait on the in-flight forward. A sender that takes
++                # host-tensor indices waits on their copy's event itself. CP and shard
++                # filtering read the indices on the scheduler before that wait, so those
++                # paths need a completed host copy even with CP-TP group sharing.
++                host_indices = (
++                    getattr(sender, "supports_host_tensor_indices", False)
++                    and sender.kv_mgr.kv_shard_size <= 1
++                    and not (
++                        sender.kv_mgr.enable_all_cp_ranks_for_transfer
++                        and not get_parallel().enable_dsa_cache_layer_split
++                    )
+                 )
+-                req.disagg_kv_sender.abort()
+-                return
+ 
+-            # Most state payloads read token-pool rows and should match the KV
+-            # range actually materialized on prefill. C128 state is request
+-            # scoped, so its transfer index must use the logical input length
+-            # that decode used to register the destination row.
+-            seq_len = min(req.extend_end, transfer_input_len)
+-            c128_seq_len = transfer_input_len
++                def page_indices_of(kv_indices: torch.Tensor):
++                    """The pages a send takes, and the same pages for the page-move
++            ledger (the device pages, while a host copy is in flight)."""
++                    if not host_indices:
++                        pages = kv_to_page_indices(kv_indices, page_size)
++                        return pages, pages
++                    pages = kv_indices[::page_size] // page_size
++                    return async_d2h(pages), pages
+ 
+-            def _mamba_payload():
+-                state_ids = self.token_to_kv_pool_allocator.state_ids(
+-                    self.req_to_token_pool.state_sub_pool
+-                )
+-                return [
+-                    state_ids.ids(
+-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
+-                            req.kv.req_pool_idx
++                def state_page_indices(kv_indices: torch.Tensor):
++                    if not host_indices:
++                        return kv_to_page_indices(kv_indices, page_size)
++                    # Copied to the host for the send below, behind the device ids.
++                    return _DeviceRows(kv_indices[::page_size] // page_size)
++
++                state_indices: Optional[List] = None
++                ledger_state_indices: Optional[List] = None
++                state_types = ()
++                if last_chunk:
++                    if not pp_later_stage:
++                        try:
++                            self.disagg_metadata_buffers.set_buf(req)
++                        except CustomizedInfoError as exc:
++                            # customized_info may be unserializable or exceed the transfer buffer.
++                            req.customized_info = None
++                            prepare_abort(
++                                req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                            )
++                            req.disagg_kv_sender.abort()
++                            return
++
++                    # Most state payloads read token-pool rows and should match the KV
++                    # range actually materialized on prefill. C128 state is request
++                    # scoped, so its transfer index must use the logical input length
++                    # that decode used to register the destination row.
++                    seq_len = min(req.extend_end, transfer_input_len)
++                    c128_seq_len = transfer_input_len
++
++                    def _mamba_payload():
++                        state_ids = self.token_to_kv_pool_allocator.state_ids(
++                            self.req_to_token_pool.state_sub_pool
++                        )
++                        return [
++                            state_ids.ids(
++                                self.req_to_token_pool.req_index_to_mamba_index_mapping[
++                                    req.kv.req_pool_idx
++                                ]
++                            )
++                            .cpu()
++                            .numpy()
+                         ]
+-                    )
+-                    .cpu()
+-                    .numpy()
+-                ]
+ 
+-            def _swa_payload(sub_pool=None):
+-                storage = kv_storage_of(
+-                    self.req_to_token_pool, self.token_to_kv_pool_allocator
+-                )
+-                if sub_pool is None:
+-                    sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
+-                # The whole tail the decode keeps, readers reaching further
+-                # back than the window included.
+-                resume = storage.resume_units(
+-                    sub_pool,
+-                    req,
+-                    token_start=req.disagg_decode_prefix_len,
+-                    token_boundary=seq_len,
+-                )
+-                units = resume.unit_ids
+-                return _DeviceRows(units) if host_indices else units.cpu().numpy()
++                    def _swa_payload(sub_pool=None):
++                        storage = kv_storage_of(
++                            self.req_to_token_pool, self.token_to_kv_pool_allocator
++                        )
++                        if sub_pool is None:
++                            sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
++                        # The whole tail the decode keeps, readers reaching further
++                        # back than the window included.
++                        resume = storage.resume_units(
++                            sub_pool,
++                            req,
++                            token_start=req.disagg_decode_prefix_len,
++                            token_boundary=seq_len,
++                        )
++                        units = resume.unit_ids
++                        return _DeviceRows(units) if host_indices else units.cpu().numpy()
+ 
+-            def _full_kv_pages_payload():
+-                kv_indices_full = self.req_to_token_pool.req_to_token[
+-                    req.kv.req_pool_idx, :seq_len
+-                ]
+-                return state_page_indices(kv_indices_full)
++                    def _full_kv_pages_payload():
++                        kv_indices_full = self.req_to_token_pool.req_to_token[
++                            req.kv.req_pool_idx, :seq_len
++                        ]
++                        return state_page_indices(kv_indices_full)
+ 
+-            def _minimax_payload():
+-                return minimax_index_transfer_pages(
+-                    self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
+-                    page_size=page_size,
+-                    prefix_len=req.disagg_decode_prefix_len,
+-                )
++                    def _minimax_payload():
++                        return minimax_index_transfer_pages(
++                            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
++                            page_size=page_size,
++                            prefix_len=req.disagg_decode_prefix_len,
++                        )
+ 
+-            def _dsa_pages_payload():
+-                # Decode already holds the indexer rows of the prefix it cached
+-                # (decode_prefix_len, page-aligned), and its rows for a prefix
+-                # still being restored point at no page yet: send only the
+-                # suffix, positionally matching decode's _dsa_pages_payload.
+-                return suffix_page_indices(
+-                    self.req_to_token_pool.req_to_token,
+-                    req.kv.req_pool_idx,
+-                    req.disagg_decode_prefix_len,
+-                    seq_len,
+-                    page_size,
+-                )
++                    def _dsa_pages_payload():
++                        # Decode already holds the indexer rows of the prefix it cached
++                        # (decode_prefix_len, page-aligned), and its rows for a prefix
++                        # still being restored point at no page yet: send only the
++                        # suffix, positionally matching decode's _dsa_pages_payload.
++                        return suffix_page_indices(
++                            self.req_to_token_pool.req_to_token,
++                            req.kv.req_pool_idx,
++                            req.disagg_decode_prefix_len,
++                            seq_len,
++                            page_size,
++                        )
+ 
+-            def _dsa_tail_payload():
+-                return get_dsa_tail_state_indices(
+-                    self.token_to_kv_pool_allocator.get_kvcache(),
+-                    req.kv.req_pool_idx,
+-                    seq_len,
+-                )
++                    def _dsa_tail_payload():
++                        return get_dsa_tail_state_indices(
++                            self.token_to_kv_pool_allocator.get_kvcache(),
++                            req.kv.req_pool_idx,
++                            seq_len,
++                        )
+ 
+-            def _qsa_pending_payload():
+-                # Raw index-K/RoPE state is one full compression-group ring per
+-                # request, addressed by the request-pool slot rather than KV pages.
+-                return get_qsa_pending_state_indices(req)
++                    def _qsa_pending_payload():
++                        # Raw index-K/RoPE state is one full compression-group ring per
++                        # request, addressed by the request-pool slot rather than KV pages.
++                        return get_qsa_pending_state_indices(req)
+ 
+-            def _swa_ring_payload():
+-                # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
+-                # for the last `window` positions, in ascending position order so
+-                # decode (its own req_pool_idx) matches positionally.
+-                _pool = self.token_to_kv_pool_allocator.get_kvcache()
+-                ring_stride = _pool.unified_swa_ring_size
+-                window_size = _pool.unified_swa_window
+-                window_start = max(0, seq_len - window_size)
+-                positions = np.arange(window_start, seq_len, dtype=np.int64)
+-                state_slot = int(req.kv.req_pool_idx)
+-                ring_rows = state_slot * ring_stride + (positions % ring_stride)
+-                return ring_rows.astype(np.int32)
++                    def _swa_ring_payload():
++                        # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
++                        # for the last `window` positions, in ascending position order so
++                        # decode (its own req_pool_idx) matches positionally.
++                        _pool = self.token_to_kv_pool_allocator.get_kvcache()
++                        ring_stride = _pool.unified_swa_ring_size
++                        window_size = _pool.unified_swa_window
++                        window_start = max(0, seq_len - window_size)
++                        positions = np.arange(window_start, seq_len, dtype=np.int64)
++                        state_slot = int(req.kv.req_pool_idx)
++                        ring_rows = state_slot * ring_stride + (positions % ring_stride)
++                        return ring_rows.astype(np.int32)
+ 
+-            def _request_state_payload():
+-                kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+-                return kvcache.request_state_transfer_indices(
+-                    int(req.kv.req_pool_idx), c128_seq_len
+-                )
++                    def _request_state_payload():
++                        kvcache = self.token_to_kv_pool_allocator.get_kvcache()
++                        return kvcache.request_state_transfer_indices(
++                            int(req.kv.req_pool_idx), c128_seq_len
++                        )
+ 
+-            def _draft_ring_payload():
+-                ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
+-                if ring is None:
+-                    return None
+-                return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
++                    def _draft_ring_payload():
++                        ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
++                        if ring is None:
++                            return None
++                        return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
+ 
+-            def _request_row_payload():
+-                return np.array([req.kv.req_pool_idx], dtype=np.int32)
++                    def _request_row_payload():
++                        return np.array([req.kv.req_pool_idx], dtype=np.int32)
+ 
+-            state_types = (
+-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
+-            )
+-            payloads = {
+-                StateType.MAMBA: _mamba_payload,
+-                StateType.QSA_PENDING: _qsa_pending_payload,
+-                StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+-                StateType.SWA: _swa_payload,
+-                StateType.DSA: _dsa_pages_payload,
+-                StateType.DSA_TAIL: _dsa_tail_payload,
+-                StateType.MINIMAX_INDEX_K: _minimax_payload,
+-                StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+-                StateType.SWA_RING: _swa_ring_payload,
+-                StateType.DRAFT_RING: _draft_ring_payload,
+-                StateType.DSV4_REQUEST_STATE: _request_state_payload,
+-                StateType.REQUEST_ROW: _request_row_payload,
+-                StateType.BLOCK_SCALE: _full_kv_pages_payload,
+-                StateType.BLOCK_SCALE_SWA: _swa_payload,
+-            }
+-            if _is_npu and isinstance(
+-                self.token_to_kv_pool_allocator.get_kvcache(),
+-                DeepSeekV4TokenToKVPool,
+-            ):
+-                from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
+-                    dsv4_state_payloads,
++                    state_types = (
++                        self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
++                    )
++                    payloads = {
++                        StateType.MAMBA: _mamba_payload,
++                        StateType.QSA_PENDING: _qsa_pending_payload,
++                        StateType.QSA_COMPRESSED: _full_kv_pages_payload,
++                        StateType.SWA: _swa_payload,
++                        StateType.DSA: _dsa_pages_payload,
++                        StateType.DSA_TAIL: _dsa_tail_payload,
++                        StateType.MINIMAX_INDEX_K: _minimax_payload,
++                        StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
++                        StateType.SWA_RING: _swa_ring_payload,
++                        StateType.DRAFT_RING: _draft_ring_payload,
++                        StateType.DSV4_REQUEST_STATE: _request_state_payload,
++                        StateType.REQUEST_ROW: _request_row_payload,
++                        StateType.BLOCK_SCALE: _full_kv_pages_payload,
++                        StateType.BLOCK_SCALE_SWA: _swa_payload,
++                    }
++                    if _is_npu and isinstance(
++                        self.token_to_kv_pool_allocator.get_kvcache(),
++                        DeepSeekV4TokenToKVPool,
++                    ):
++                        from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
++                            dsv4_state_payloads,
++                        )
++
++                        payloads.update(
++                            dsv4_state_payloads(
++                                self.req_to_token_pool,
++                                req.kv.req_pool_idx,
++                                seq_len,
++                                page_size,
++                                prefix_len=req.disagg_decode_prefix_len,
++                            )
++                        )
++                    state_indices = state_indices_per_entry(
++                        self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
++                        state_types,
++                        payloads,
++                        _swa_payload,
++                    )
++                    # State rides the last segment's send, whose indices_event is
++                    # recorded behind these copies on the same stream. The host
++                    # arrays fill only then, so the page-move ledger takes the device
++                    # ids instead.
++                    ledger_state_indices = [_rows_on_device(p) for p in state_indices]
++                    state_indices = [_rows_on_host(p) for p in state_indices]
++
++                transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
++                if self.enable_staging:
++                    # One sender.send per grid slot; the sender's cumulative page
++                    # counter marks only the final sub-send of the final chunk as
++                    # is_last, routing aux/state correctly.
++                    transfer_chunk_tokens = staging_grid_tokens(
++                        get_schedule().chunked_prefill_size, page_size
++                    )
++                if transfer_chunk_tokens is not None:
++                    # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
++                    segments = compute_grid_segments(
++                        start_idx,
++                        end_idx,
++                        req.disagg_decode_prefix_len,
++                        transfer_chunk_tokens,
++                    )
++                else:
++                    segments = [(start_idx, end_idx)]
++
++                for seg_start, seg_end in segments:
++                    is_final_segment = seg_end == end_idx
++                    raw_kv_indices = self.req_to_token_pool.req_to_token[
++                        req.kv.req_pool_idx, seg_start:seg_end
++                    ]
++                    # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
++                    # physical ones. Per segment, since each is its own gather.
++                    if is_cp_sharded_padded():
++                        raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
++                            raw_kv_indices
++                        )
++                    kv_indices = (
++                        self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
++                            raw_kv_indices
++                        )
++                    )
++                    page_indices, ledger_page_indices = page_indices_of(kv_indices)
++                    indices_event = None
++                    if host_indices:
++                        indices_event = self.device_module.Event()
++                        indices_event.record(self.device_module.current_stream())
++                    segment_is_last = last_chunk and is_final_segment
++                    if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
++                        continue
++                    send_state_indices = state_indices if segment_is_last else None
++                    # The engine reads these rows by physical id until it is done.
++                    record_network_transfer(
++                        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
++                        req,
++                        peer=_send_peer(sender),
++                        writes=False,
++                        page_indices=ledger_page_indices,
++                        page_size=page_size,
++                        state_types=state_types if segment_is_last else (),
++                        state_indices=ledger_state_indices if segment_is_last else None,
++                    )
++                    options = {}
++                    if indices_event is not None:
++                        options["indices_event"] = indices_event
++                    if pp_later_stage and segment_is_last:
++                        options["omit_aux"] = True
++                    sender.send(
++                        page_indices,
++                        send_state_indices,
++                        num_kv_tokens=seg_end - seg_start,
++                        **options,
++                    )
++                req.start_send_idx = end_idx
++        else:
++            def _send_kv_chunk(
++                self: Scheduler,
++                req: Req,
++                last_chunk: bool = False,
++                end_idx: Optional[int] = None,
++            ) -> None:
++                """
++        Send a prefilled chunk to the decode server
++        """
++                page_size = self.token_to_kv_pool_allocator.page_size
++                start_idx = req.start_send_idx
++                transfer_input_len = len(req.origin_input_ids)
++                end_idx = (
++                    end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
+                 )
+ 
+-                payloads.update(
+-                    dsv4_state_payloads(
+-                        self.req_to_token_pool,
+-                        req.kv.req_pool_idx,
+-                        seq_len,
+-                        page_size,
+-                        prefix_len=req.disagg_decode_prefix_len,
++                if not last_chunk:
++                    end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
++                    # if not the last chunk and the last page is partial, delay the last partial page to the next send
++                    end_idx = end_idx - end_idx % page_size
++                    if self.enable_staging:
++                        # Staging identifies chunks positionally against a uniform
++                        # prefetched grid, so non-last sends must end on a grid
++                        # boundary; the remainder rides with the next send.
++                        grid_tokens = staging_grid_tokens(
++                            get_schedule().chunked_prefill_size, page_size
++                        )
++                        base = req.disagg_decode_prefix_len
++                        end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
++
++                if end_idx < start_idx:
++                    logger.debug(
++                        "send_kv_chunk skip: rid=%s start_send_idx=%s end_idx=%s",
++                        req.rid,
++                        start_idx,
++                        end_idx,
+                     )
++                    return
++
++                sender = req.disagg_kv_sender
++                # The schedule stream may wait on the in-flight forward. A sender that takes
++                # host-tensor indices waits on their copy's event itself. CP and shard
++                # filtering read the indices on the scheduler before that wait, so those
++                # paths need a completed host copy even with CP-TP group sharing.
++                host_indices = (
++                    getattr(sender, "supports_host_tensor_indices", False)
++                    and sender.kv_mgr.kv_shard_size <= 1
++                    and not (
++                        sender.kv_mgr.enable_all_cp_ranks_for_transfer
++                        and not get_parallel().enable_dsa_cache_layer_split
++                    )
+                 )
+-            state_indices = state_indices_per_entry(
+-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
+-                state_types,
+-                payloads,
+-                _swa_payload,
+-            )
+-            # State rides the last segment's send, whose indices_event is
+-            # recorded behind these copies on the same stream. The host
+-            # arrays fill only then, so the page-move ledger takes the device
+-            # ids instead.
+-            ledger_state_indices = [_rows_on_device(p) for p in state_indices]
+-            state_indices = [_rows_on_host(p) for p in state_indices]
+ 
+-        transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
+-        if self.enable_staging:
+-            # One sender.send per grid slot; the sender's cumulative page
+-            # counter marks only the final sub-send of the final chunk as
+-            # is_last, routing aux/state correctly.
+-            transfer_chunk_tokens = staging_grid_tokens(
+-                get_schedule().chunked_prefill_size, page_size
+-            )
+-        if transfer_chunk_tokens is not None:
+-            # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
+-            segments = compute_grid_segments(
+-                start_idx,
+-                end_idx,
+-                req.disagg_decode_prefix_len,
+-                transfer_chunk_tokens,
+-            )
+-        else:
+-            segments = [(start_idx, end_idx)]
++                def page_indices_of(kv_indices: torch.Tensor):
++                    """The pages a send takes, and the same pages for the page-move
++            ledger (the device pages, while a host copy is in flight)."""
++                    if not host_indices:
++                        pages = kv_to_page_indices(kv_indices, page_size)
++                        return pages, pages
++                    pages = kv_indices[::page_size] // page_size
++                    return async_d2h(pages), pages
+ 
+-        for seg_start, seg_end in segments:
+-            is_final_segment = seg_end == end_idx
+-            raw_kv_indices = self.req_to_token_pool.req_to_token[
+-                req.kv.req_pool_idx, seg_start:seg_end
+-            ]
+-            # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
+-            # physical ones. Per segment, since each is its own gather.
+-            if is_cp_sharded_padded():
+-                raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
+-                    raw_kv_indices
+-                )
+-            kv_indices = (
+-                self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+-                    raw_kv_indices
+-                )
+-            )
+-            page_indices, ledger_page_indices = page_indices_of(kv_indices)
+-            indices_event = None
+-            if host_indices:
+-                indices_event = self.device_module.Event()
+-                indices_event.record(self.device_module.current_stream())
+-            segment_is_last = last_chunk and is_final_segment
+-            if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
+-                continue
+-            send_state_indices = state_indices if segment_is_last else None
+-            # The engine reads these rows by physical id until it is done.
+-            record_network_transfer(
+-                kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
+-                req,
+-                peer=_send_peer(sender),
+-                writes=False,
+-                page_indices=ledger_page_indices,
+-                page_size=page_size,
+-                state_types=state_types if segment_is_last else (),
+-                state_indices=ledger_state_indices if segment_is_last else None,
+-            )
+-            if indices_event is not None:
+-                sender.send(
+-                    page_indices,
+-                    send_state_indices,
+-                    num_kv_tokens=seg_end - seg_start,
+-                    indices_event=indices_event,
++                def state_page_indices(kv_indices: torch.Tensor):
++                    if not host_indices:
++                        return kv_to_page_indices(kv_indices, page_size)
++                    # Copied to the host for the send below, behind the device ids.
++                    return _DeviceRows(kv_indices[::page_size] // page_size)
++
++                state_indices: Optional[List] = None
++                ledger_state_indices: Optional[List] = None
++                state_types = ()
++                if last_chunk:
++                    try:
++                        self.disagg_metadata_buffers.set_buf(req)
++                    except CustomizedInfoError as exc:
++                        # customized_info may be unserializable or exceed the transfer buffer.
++                        req.customized_info = None
++                        prepare_abort(
++                            req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                        )
++                        req.disagg_kv_sender.abort()
++                        return
++
++                    # Most state payloads read token-pool rows and should match the KV
++                    # range actually materialized on prefill. C128 state is request
++                    # scoped, so its transfer index must use the logical input length
++                    # that decode used to register the destination row.
++                    seq_len = min(req.extend_end, transfer_input_len)
++                    c128_seq_len = transfer_input_len
++
++                    def _mamba_payload():
++                        state_ids = self.token_to_kv_pool_allocator.state_ids(
++                            self.req_to_token_pool.state_sub_pool
++                        )
++                        return [
++                            state_ids.ids(
++                                self.req_to_token_pool.req_index_to_mamba_index_mapping[
++                                    req.kv.req_pool_idx
++                                ]
++                            )
++                            .cpu()
++                            .numpy()
++                        ]
++
++                    def _swa_payload(sub_pool=None):
++                        storage = kv_storage_of(
++                            self.req_to_token_pool, self.token_to_kv_pool_allocator
++                        )
++                        if sub_pool is None:
++                            sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
++                        # The whole tail the decode keeps, readers reaching further
++                        # back than the window included.
++                        resume = storage.resume_units(
++                            sub_pool,
++                            req,
++                            token_start=req.disagg_decode_prefix_len,
++                            token_boundary=seq_len,
++                        )
++                        units = resume.unit_ids
++                        return _DeviceRows(units) if host_indices else units.cpu().numpy()
++
++                    def _full_kv_pages_payload():
++                        kv_indices_full = self.req_to_token_pool.req_to_token[
++                            req.kv.req_pool_idx, :seq_len
++                        ]
++                        return state_page_indices(kv_indices_full)
++
++                    def _minimax_payload():
++                        return minimax_index_transfer_pages(
++                            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
++                            page_size=page_size,
++                            prefix_len=req.disagg_decode_prefix_len,
++                        )
++
++                    def _dsa_pages_payload():
++                        # Decode already holds the indexer rows of the prefix it cached
++                        # (decode_prefix_len, page-aligned), and its rows for a prefix
++                        # still being restored point at no page yet: send only the
++                        # suffix, positionally matching decode's _dsa_pages_payload.
++                        return suffix_page_indices(
++                            self.req_to_token_pool.req_to_token,
++                            req.kv.req_pool_idx,
++                            req.disagg_decode_prefix_len,
++                            seq_len,
++                            page_size,
++                        )
++
++                    def _dsa_tail_payload():
++                        return get_dsa_tail_state_indices(
++                            self.token_to_kv_pool_allocator.get_kvcache(),
++                            req.kv.req_pool_idx,
++                            seq_len,
++                        )
++
++                    def _qsa_pending_payload():
++                        # Raw index-K/RoPE state is one full compression-group ring per
++                        # request, addressed by the request-pool slot rather than KV pages.
++                        return get_qsa_pending_state_indices(req)
++
++                    def _swa_ring_payload():
++                        # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
++                        # for the last `window` positions, in ascending position order so
++                        # decode (its own req_pool_idx) matches positionally.
++                        _pool = self.token_to_kv_pool_allocator.get_kvcache()
++                        ring_stride = _pool.unified_swa_ring_size
++                        window_size = _pool.unified_swa_window
++                        window_start = max(0, seq_len - window_size)
++                        positions = np.arange(window_start, seq_len, dtype=np.int64)
++                        state_slot = int(req.kv.req_pool_idx)
++                        ring_rows = state_slot * ring_stride + (positions % ring_stride)
++                        return ring_rows.astype(np.int32)
++
++                    def _request_state_payload():
++                        kvcache = self.token_to_kv_pool_allocator.get_kvcache()
++                        return kvcache.request_state_transfer_indices(
++                            int(req.kv.req_pool_idx), c128_seq_len
++                        )
++
++                    def _draft_ring_payload():
++                        ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
++                        if ring is None:
++                            return None
++                        return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
++
++                    def _request_row_payload():
++                        return np.array([req.kv.req_pool_idx], dtype=np.int32)
++
++                    state_types = (
++                        self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
++                    )
++                    payloads = {
++                        StateType.MAMBA: _mamba_payload,
++                        StateType.QSA_PENDING: _qsa_pending_payload,
++                        StateType.QSA_COMPRESSED: _full_kv_pages_payload,
++                        StateType.SWA: _swa_payload,
++                        StateType.DSA: _dsa_pages_payload,
++                        StateType.DSA_TAIL: _dsa_tail_payload,
++                        StateType.MINIMAX_INDEX_K: _minimax_payload,
++                        StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
++                        StateType.SWA_RING: _swa_ring_payload,
++                        StateType.DRAFT_RING: _draft_ring_payload,
++                        StateType.DSV4_REQUEST_STATE: _request_state_payload,
++                        StateType.REQUEST_ROW: _request_row_payload,
++                        StateType.BLOCK_SCALE: _full_kv_pages_payload,
++                        StateType.BLOCK_SCALE_SWA: _swa_payload,
++                    }
++                    if _is_npu and isinstance(
++                        self.token_to_kv_pool_allocator.get_kvcache(),
++                        DeepSeekV4TokenToKVPool,
++                    ):
++                        from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
++                            dsv4_state_payloads,
++                        )
++
++                        payloads.update(
++                            dsv4_state_payloads(
++                                self.req_to_token_pool,
++                                req.kv.req_pool_idx,
++                                seq_len,
++                                page_size,
++                                prefix_len=req.disagg_decode_prefix_len,
++                            )
++                        )
++                    state_indices = state_indices_per_entry(
++                        self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
++                        state_types,
++                        payloads,
++                        _swa_payload,
++                    )
++                    # State rides the last segment's send, whose indices_event is
++                    # recorded behind these copies on the same stream. The host
++                    # arrays fill only then, so the page-move ledger takes the device
++                    # ids instead.
++                    ledger_state_indices = [_rows_on_device(p) for p in state_indices]
++                    state_indices = [_rows_on_host(p) for p in state_indices]
++
++                transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
++                if self.enable_staging:
++                    # One sender.send per grid slot; the sender's cumulative page
++                    # counter marks only the final sub-send of the final chunk as
++                    # is_last, routing aux/state correctly.
++                    transfer_chunk_tokens = staging_grid_tokens(
++                        get_schedule().chunked_prefill_size, page_size
++                    )
++                if transfer_chunk_tokens is not None:
++                    # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
++                    segments = compute_grid_segments(
++                        start_idx,
++                        end_idx,
++                        req.disagg_decode_prefix_len,
++                        transfer_chunk_tokens,
++                    )
++                else:
++                    segments = [(start_idx, end_idx)]
++
++                for seg_start, seg_end in segments:
++                    is_final_segment = seg_end == end_idx
++                    raw_kv_indices = self.req_to_token_pool.req_to_token[
++                        req.kv.req_pool_idx, seg_start:seg_end
++                    ]
++                    # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
++                    # physical ones. Per segment, since each is its own gather.
++                    if is_cp_sharded_padded():
++                        raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
++                            raw_kv_indices
++                        )
++                    kv_indices = (
++                        self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
++                            raw_kv_indices
++                        )
++                    )
++                    page_indices, ledger_page_indices = page_indices_of(kv_indices)
++                    indices_event = None
++                    if host_indices:
++                        indices_event = self.device_module.Event()
++                        indices_event.record(self.device_module.current_stream())
++                    segment_is_last = last_chunk and is_final_segment
++                    if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
++                        continue
++                    send_state_indices = state_indices if segment_is_last else None
++                    # The engine reads these rows by physical id until it is done.
++                    record_network_transfer(
++                        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
++                        req,
++                        peer=_send_peer(sender),
++                        writes=False,
++                        page_indices=ledger_page_indices,
++                        page_size=page_size,
++                        state_types=state_types if segment_is_last else (),
++                        state_indices=ledger_state_indices if segment_is_last else None,
++                    )
++                    if indices_event is not None:
++                        sender.send(
++                            page_indices,
++                            send_state_indices,
++                            num_kv_tokens=seg_end - seg_start,
++                            indices_event=indices_event,
++                        )
++                    else:
++                        sender.send(
++                            page_indices,
++                            send_state_indices,
++                            num_kv_tokens=seg_end - seg_start,
++                        )
++                req.start_send_idx = end_idx
++    else:
++        def _send_kv_chunk(
++            self: Scheduler,
++            req: Req,
++            last_chunk: bool = False,
++            end_idx: Optional[int] = None,
++        ) -> None:
++            """
++        Send a prefilled chunk to the decode server
++        """
++            page_size = self.token_to_kv_pool_allocator.page_size
++            start_idx = req.start_send_idx
++            transfer_input_len = len(req.origin_input_ids)
++            end_idx = (
++                end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
++            )
++
++            if not last_chunk:
++                end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
++                # if not the last chunk and the last page is partial, delay the last partial page to the next send
++                end_idx = end_idx - end_idx % page_size
++                if self.enable_staging:
++                    # Staging identifies chunks positionally against a uniform
++                    # prefetched grid, so non-last sends must end on a grid
++                    # boundary; the remainder rides with the next send.
++                    grid_tokens = staging_grid_tokens(
++                        get_schedule().chunked_prefill_size, page_size
++                    )
++                    base = req.disagg_decode_prefix_len
++                    end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
++
++            if end_idx < start_idx:
++                logger.debug(
++                    "send_kv_chunk skip: rid=%s start_send_idx=%s end_idx=%s",
++                    req.rid,
++                    start_idx,
++                    end_idx,
+                 )
++                return
++
++            sender = req.disagg_kv_sender
++            # The schedule stream may wait on the in-flight forward. A sender that takes
++            # host-tensor indices waits on their copy's event itself. CP and shard
++            # filtering read the indices on the scheduler before that wait, so those
++            # paths need a completed host copy even with CP-TP group sharing.
++            host_indices = (
++                getattr(sender, "supports_host_tensor_indices", False)
++                and sender.kv_mgr.kv_shard_size <= 1
++                and not (
++                    sender.kv_mgr.enable_all_cp_ranks_for_transfer
++                    and not get_parallel().enable_dsa_cache_layer_split
++                )
++            )
++
++            def page_indices_of(kv_indices: torch.Tensor):
++                """The pages a send takes, and the same pages for the page-move
++            ledger (the device pages, while a host copy is in flight)."""
++                if not host_indices:
++                    pages = kv_to_page_indices(kv_indices, page_size)
++                    return pages, pages
++                pages = kv_indices[::page_size] // page_size
++                return async_d2h(pages), pages
++
++            def state_page_indices(kv_indices: torch.Tensor):
++                if not host_indices:
++                    return kv_to_page_indices(kv_indices, page_size)
++                # Copied to the host for the send below, behind the device ids.
++                return _DeviceRows(kv_indices[::page_size] // page_size)
++
++            state_indices: Optional[List] = None
++            ledger_state_indices: Optional[List] = None
++            state_types = ()
++            if last_chunk:
++                try:
++                    self.disagg_metadata_buffers.set_buf(req)
++                except CustomizedInfoError as exc:
++                    # customized_info may be unserializable or exceed the transfer buffer.
++                    req.customized_info = None
++                    prepare_abort(
++                        req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                    )
++                    req.disagg_kv_sender.abort()
++                    return
++
++                # Most state payloads read token-pool rows and should match the KV
++                # range actually materialized on prefill. C128 state is request
++                # scoped, so its transfer index must use the logical input length
++                # that decode used to register the destination row.
++                seq_len = min(req.extend_end, transfer_input_len)
++                c128_seq_len = transfer_input_len
++
++                def _mamba_payload():
++                    state_ids = self.token_to_kv_pool_allocator.state_ids(
++                        self.req_to_token_pool.state_sub_pool
++                    )
++                    return [
++                        state_ids.ids(
++                            self.req_to_token_pool.req_index_to_mamba_index_mapping[
++                                req.kv.req_pool_idx
++                            ]
++                        )
++                        .cpu()
++                        .numpy()
++                    ]
++
++                def _swa_payload(sub_pool=None):
++                    storage = kv_storage_of(
++                        self.req_to_token_pool, self.token_to_kv_pool_allocator
++                    )
++                    if sub_pool is None:
++                        sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
++                    # The whole tail the decode keeps, readers reaching further
++                    # back than the window included.
++                    resume = storage.resume_units(
++                        sub_pool,
++                        req,
++                        token_start=req.disagg_decode_prefix_len,
++                        token_boundary=seq_len,
++                    )
++                    units = resume.unit_ids
++                    return _DeviceRows(units) if host_indices else units.cpu().numpy()
++
++                def _full_kv_pages_payload():
++                    kv_indices_full = self.req_to_token_pool.req_to_token[
++                        req.kv.req_pool_idx, :seq_len
++                    ]
++                    return state_page_indices(kv_indices_full)
++
++                def _minimax_payload():
++                    return minimax_index_transfer_pages(
++                        self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
++                        page_size=page_size,
++                        prefix_len=req.disagg_decode_prefix_len,
++                    )
++
++                def _dsa_pages_payload():
++                    # Decode already holds the indexer rows of the prefix it cached
++                    # (decode_prefix_len, page-aligned), and its rows for a prefix
++                    # still being restored point at no page yet: send only the
++                    # suffix, positionally matching decode's _dsa_pages_payload.
++                    return suffix_page_indices(
++                        self.req_to_token_pool.req_to_token,
++                        req.kv.req_pool_idx,
++                        req.disagg_decode_prefix_len,
++                        seq_len,
++                        page_size,
++                    )
++
++                def _dsa_tail_payload():
++                    return get_dsa_tail_state_indices(
++                        self.token_to_kv_pool_allocator.get_kvcache(),
++                        req.kv.req_pool_idx,
++                        seq_len,
++                    )
++
++                def _qsa_pending_payload():
++                    # Raw index-K/RoPE state is one full compression-group ring per
++                    # request, addressed by the request-pool slot rather than KV pages.
++                    return get_qsa_pending_state_indices(req)
++
++                def _swa_ring_payload():
++                    # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
++                    # for the last `window` positions, in ascending position order so
++                    # decode (its own req_pool_idx) matches positionally.
++                    _pool = self.token_to_kv_pool_allocator.get_kvcache()
++                    ring_stride = _pool.unified_swa_ring_size
++                    window_size = _pool.unified_swa_window
++                    window_start = max(0, seq_len - window_size)
++                    positions = np.arange(window_start, seq_len, dtype=np.int64)
++                    state_slot = int(req.kv.req_pool_idx)
++                    ring_rows = state_slot * ring_stride + (positions % ring_stride)
++                    return ring_rows.astype(np.int32)
++
++                def _request_state_payload():
++                    kvcache = self.token_to_kv_pool_allocator.get_kvcache()
++                    return kvcache.request_state_transfer_indices(
++                        int(req.kv.req_pool_idx), c128_seq_len
++                    )
++
++                def _draft_ring_payload():
++                    ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
++                    if ring is None:
++                        return None
++                    return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
++
++                def _request_row_payload():
++                    return np.array([req.kv.req_pool_idx], dtype=np.int32)
++
++                state_types = (
++                    self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
++                )
++                payloads = {
++                    StateType.MAMBA: _mamba_payload,
++                    StateType.QSA_PENDING: _qsa_pending_payload,
++                    StateType.QSA_COMPRESSED: _full_kv_pages_payload,
++                    StateType.SWA: _swa_payload,
++                    StateType.DSA: _dsa_pages_payload,
++                    StateType.DSA_TAIL: _dsa_tail_payload,
++                    StateType.MINIMAX_INDEX_K: _minimax_payload,
++                    StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
++                    StateType.SWA_RING: _swa_ring_payload,
++                    StateType.DRAFT_RING: _draft_ring_payload,
++                    StateType.DSV4_REQUEST_STATE: _request_state_payload,
++                    StateType.REQUEST_ROW: _request_row_payload,
++                    StateType.BLOCK_SCALE: _full_kv_pages_payload,
++                    StateType.BLOCK_SCALE_SWA: _swa_payload,
++                }
++                if _is_npu and isinstance(
++                    self.token_to_kv_pool_allocator.get_kvcache(),
++                    DeepSeekV4TokenToKVPool,
++                ):
++                    from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
++                        dsv4_state_payloads,
++                    )
++
++                    payloads.update(
++                        dsv4_state_payloads(
++                            self.req_to_token_pool,
++                            req.kv.req_pool_idx,
++                            seq_len,
++                            page_size,
++                            prefix_len=req.disagg_decode_prefix_len,
++                        )
++                    )
++                state_indices = state_indices_per_entry(
++                    self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
++                    state_types,
++                    payloads,
++                    _swa_payload,
++                )
++                # State rides the last segment's send, whose indices_event is
++                # recorded behind these copies on the same stream. The host
++                # arrays fill only then, so the page-move ledger takes the device
++                # ids instead.
++                ledger_state_indices = [_rows_on_device(p) for p in state_indices]
++                state_indices = [_rows_on_host(p) for p in state_indices]
++
++            transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
++            if self.enable_staging:
++                # One sender.send per grid slot; the sender's cumulative page
++                # counter marks only the final sub-send of the final chunk as
++                # is_last, routing aux/state correctly.
++                transfer_chunk_tokens = staging_grid_tokens(
++                    get_schedule().chunked_prefill_size, page_size
++                )
++            if transfer_chunk_tokens is not None:
++                # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
++                segments = compute_grid_segments(
++                    start_idx,
++                    end_idx,
++                    req.disagg_decode_prefix_len,
++                    transfer_chunk_tokens,
++                )
+             else:
+-                sender.send(
+-                    page_indices,
+-                    send_state_indices,
+-                    num_kv_tokens=seg_end - seg_start,
++                segments = [(start_idx, end_idx)]
++
++            for seg_start, seg_end in segments:
++                is_final_segment = seg_end == end_idx
++                raw_kv_indices = self.req_to_token_pool.req_to_token[
++                    req.kv.req_pool_idx, seg_start:seg_end
++                ]
++                # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
++                # physical ones. Per segment, since each is its own gather.
++                if is_cp_sharded_padded():
++                    raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
++                        raw_kv_indices
++                    )
++                kv_indices = (
++                    self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
++                        raw_kv_indices
++                    )
+                 )
+-        req.start_send_idx = end_idx
++                page_indices, ledger_page_indices = page_indices_of(kv_indices)
++                indices_event = None
++                if host_indices:
++                    indices_event = self.device_module.Event()
++                    indices_event.record(self.device_module.current_stream())
++                segment_is_last = last_chunk and is_final_segment
++                if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
++                    continue
++                send_state_indices = state_indices if segment_is_last else None
++                # The engine reads these rows by physical id until it is done.
++                record_network_transfer(
++                    kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
++                    req,
++                    peer=_send_peer(sender),
++                    writes=False,
++                    page_indices=ledger_page_indices,
++                    page_size=page_size,
++                    state_types=state_types if segment_is_last else (),
++                    state_indices=ledger_state_indices if segment_is_last else None,
++                )
++                if indices_event is not None:
++                    sender.send(
++                        page_indices,
++                        send_state_indices,
++                        num_kv_tokens=seg_end - seg_start,
++                        indices_event=indices_event,
++                    )
++                else:
++                    sender.send(
++                        page_indices,
++                        send_state_indices,
++                        num_kv_tokens=seg_end - seg_start,
++                    )
++            req.start_send_idx = end_idx
+ 
+     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
+         """Release KV cache and requeue an optimistic prefill request."""

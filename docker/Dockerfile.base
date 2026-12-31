@@ -1,0 +1,54 @@
+# Linux amd64 public SGLang v1.0.0, resolved from latest on 2026-12-13.
+ARG SGLANG_BASE=lmsysorg/sglang@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
+FROM ${SGLANG_BASE} AS ihc
+RUN --mount=type=bind,source=hpc.tar.gz,target=/tmp/hpc.tar.gz \
+    --mount=type=bind,source=tools/build_ihc_sm120.py,target=/build/tools/build_ihc_sm120.py \
+    set -eu; echo '155fb10630cab35314135dbefb2cccf82b73da3f08e78cfb696cd48131d6e1d9  /tmp/hpc.tar.gz' | sha256sum -c -; \
+    mkdir /tmp/hpc; tar xzf /tmp/hpc.tar.gz --strip-components=1 -C /tmp/hpc; \
+    MAX_JOBS=3 TORCH_CUDA_ARCH_LIST=12.0 /opt/sglang/bin/python3 /build/tools/build_ihc_sm120.py \
+      --src /tmp/hpc --cutlass /tmp/hpc/3rd/cutlass/include --build /tmp/ihc
+
+FROM ${SGLANG_BASE} AS qar
+COPY tools/build_int8_all_reduce.py /build/tools/
+COPY kernels/communication/int8_all_reduce.cu kernels/communication/int8_all_reduce.py /build/kernels/communication/
+RUN MAX_JOBS=3 TORCH_CUDA_ARCH_LIST=12.0 METAINFER_INT8_ALL_REDUCE_BUILD_DIR=/tmp/qar \
+    /opt/sglang/bin/python3 /build/tools/build_int8_all_reduce.py
+
+FROM ${SGLANG_BASE} AS deepseek
+WORKDIR /app
+RUN --mount=type=bind,source=tools,target=/tools --mount=type=bind,source=models/deepseek/patches,target=/patches \
+    /usr/bin/python3 /tools/deepseek_install.py
+
+FROM ${SGLANG_BASE} AS pd
+WORKDIR /app
+COPY kernels/ metainfer_kernels/
+RUN --mount=type=bind,source=patches,target=/inputs/patches --mount=type=bind,source=models,target=/inputs/models --mount=type=bind,source=tools,target=/tools \
+    set -eu; test "$SGLANG_BUILD_COMMIT" = 168f85b3a1d85935da845cef2dd7fdd777329db1; \
+    /usr/bin/python3 /tools/install_single.py
+
+# Never install a model patch in the serving base. Only the selected worker
+# materializes its verified changes in the container's private writable layer.
+FROM ${SGLANG_BASE} AS single
+WORKDIR /app
+COPY --from=pd /app/ /app/
+COPY --from=ihc /tmp/ihc/hpc_ihc_sm120.so /opt/meta-infer/hy4-official/
+COPY --from=ihc /tmp/hpc/LICENSE.txt /opt/meta-infer/hy4-official/hpc-ops-LICENSE.txt
+COPY --from=qar /tmp/qar/_metainfer_int8_all_reduce*.so /opt/meta-infer/lib/int8_all_reduce/
+COPY LICENSE NOTICE patches/common/LICENSE-BSD-3-Clause ./
+COPY profiles/ profiles/
+COPY tools/warmup_hy4.py tools/warmup_deepseek.py tools/
+COPY metainfer/ metainfer/
+COPY --exclude=*/optimizations --exclude=*/patches --exclude=*/profiles --exclude=*/build_inputs.txt models/ models/
+COPY engine/ engine/
+COPY mi_runtime/ mi_runtime/
+RUN --mount=type=bind,source=models,target=/model-sources --mount=from=pd,target=/pd --mount=from=deepseek,target=/ds --mount=type=bind,source=tools,target=/tools \
+    PYTHONPATH=/app /usr/bin/python3 /tools/bundle_variant.py
+ENV METAINFER_USE_UNIFIED_RUNTIME=1 METAINFER_HY4_ROUTER=sgl-router PYTHONPATH=/app:/sgl-workspace/sglang/python
+COPY VERSION .release/receipt.json /app/
+ARG METAINFER_VERSION
+ARG METAINFER_REVISION
+LABEL org.opencontainers.image.title="Meta-Infer" \
+      org.opencontainers.image.version="${METAINFER_VERSION}" \
+      org.opencontainers.image.revision="${METAINFER_REVISION}"
+ENTRYPOINT ["/usr/bin/python3","-m","metainfer"]
+CMD ["--help"]

@@ -1,0 +1,117 @@
+--- a/sglang/kernels/ops/attention/flash_mla_sm120.py
++++ b/sglang/kernels/ops/attention/flash_mla_sm120.py
+@@ -224,6 +224,16 @@
+     extra_indices,
+     extra_topk_length,
+ ):
++    import os as _os
++    if _os.environ.get("METAINFER_GLM53_ENABLE_SPARSE_MLA_PREFILL", "0") == "1":
++        try:
++            from sglang.kernels.ops.attention.sparse_mla_prefill_sm120 import sparse_mla_paged_attention as _my
++            _r = _my(q, k_cache, indices, topk_length, attn_sink, head_dim_v,
++                     softmax_scale, extra_k_cache, extra_indices, extra_topk_length)
++            if _r is not None:
++                return _r
++        except Exception as _e:
++            print("[MY-PREFILL] fallback to flashinfer: %r" % (_e,), flush=True)
+     from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
+ 
+     q2 = q.squeeze(1) if q.ndim == 4 else q
+@@ -688,9 +698,11 @@
+     is_glm_sm12_fp8 = (
+         model_arch in _GLM_DSA_MODEL_ARCHS
+         and device_sm_major == 12
+-        and kv_cache_dtype == torch.float8_e4m3fn
++        and kv_cache_dtype in (torch.float8_e4m3fn, torch.uint8)
+         and not _is_hip
+     )
++    if kv_cache_dtype == torch.uint8 and selected != {"flashinfer_sparse_mla"}:
++        raise ValueError("packed GLM FP4 requires flashinfer_sparse_mla for both phases")
+     if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
+         raise ValueError(
+             "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
+@@ -727,13 +739,60 @@
+     qk_rope_head_dim: int,
+     sm_scale: float,
+     skip_softmax_threshold_scale_factor: float | None,
+-) -> torch.Tensor:
++    return_lse: bool = False,
++) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
++    import os as _os
++    if not return_lse and _os.environ.get("METAINFER_GLM53_ENABLE_SPARSE_MLA_PREFILL", "0") == "1":
++        try:
++            from sglang.kernels.ops.attention.sparse_mla_prefill_sm120 import sparse_mla_prefill as _my
++            _r = _my(q=q, kv_cache=kv_cache, indices=indices, seq_lens=seq_lens,
++                     page_size=page_size, kv_cache_dim=kv_cache_dim,
++                     qk_nope_head_dim=qk_nope_head_dim, kv_lora_rank=kv_lora_rank,
++                     qk_rope_head_dim=qk_rope_head_dim, sm_scale=sm_scale,
++                     skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor)
++            if _r is not None:
++                return _r
++        except Exception as _e:
++            print("[MY-PREFILL-B] fallback to flashinfer: %r" % (_e,), flush=True)
+     from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+ 
+     topk = indices.shape[1]
++    # Speculative decode flattens q to (bs * q_len_per_req, H, D) while
++    # seq_lens stays per-request (bs,). FlashInfer derives batch_size from
++    # query.shape[0], so a flat query with q_len>1 fails its shape check
++    # ("must be shaped (bs,), (flat,), or (bs, q_len)"). Reshape to
++    # (bs, q_len, H, D) so the kernel sees batch_size=bs - which also makes
++    # the (bs,) seq_lens hit the same None-normalization branch the plain
++    # decode path always takes.
++    bs = seq_lens.numel() if seq_lens.dim() >= 1 else 1
++    if bs > 0 and q.shape[0] == bs:
++        # Plain decode: one token per request.
++        query_arg = q.unsqueeze(1)
++        block_tables_arg = indices.unsqueeze(1)
++    elif bs > 0 and q.shape[0] > bs and q.shape[0] % bs == 0:
++        # Speculative decode: uniform q_len tokens per request.
++        q_len = q.shape[0] // bs
++        query_arg = q.view(bs, q_len, q.shape[1], q.shape[2])
++        block_tables_arg = indices.view(bs, q_len, topk)
++    else:
++        # EAGLE mixed draft batches (decode rows + draft-extend rows for a
++        # request that arrived mid-cycle): q rows are per-token with a
++        # non-uniform per-request split. FlashInfer's normalizer discards
++        # per-request seq_lens anyway (the (bs,) branch returns None - the
++        # kernel is block-table driven), so pass None explicitly and keep
++        # one row per token.
++        query_arg = q.unsqueeze(1)
++        block_tables_arg = indices.unsqueeze(1)
++        seq_lens = None
++    lse_kwargs = {}
++    if return_lse:
++        # DSA's existing MLA DCP merger consumes base-2 LSE.
++        lse_kwargs = dict(return_lse=True, return_lse_base="base2")
++        # SM120 consumes active top-k lengths through per-token seq_lens.
++        seq_lens = seq_lens.reshape(query_arg.shape[0], query_arg.shape[1])
+     result = trtllm_batch_decode_with_kv_cache_mla(
+-        query=q.unsqueeze(1),
++        query=query_arg,
+         kv_cache=kv_cache.view(torch.uint8)
+         .view(-1, page_size, kv_cache_dim)
+         .unsqueeze(1),
+@@ -741,7 +800,7 @@
+         qk_nope_head_dim=qk_nope_head_dim,
+         kv_lora_rank=kv_lora_rank,
+         qk_rope_head_dim=qk_rope_head_dim,
+-        block_tables=indices.unsqueeze(1),
++        block_tables=block_tables_arg,
+         seq_lens=seq_lens,
+         max_seq_len=topk,
+         sparse_mla_top_k=topk,
+@@ -749,5 +808,12 @@
+         bmm2_scale=1.0,
+         kv_scale_format="arbitrary_fp32",
+         skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
++        **lse_kwargs,
+     )
++    if return_lse:
++        out, lse = result
++        out = out.reshape(-1, q.shape[-2], kv_lora_rank)
++        return out, lse.reshape(out.shape[0], out.shape[1])
++    if query_arg.dim() == 4 and query_arg.shape[1] > 1:
++        return result.reshape(-1, result.shape[-2], result.shape[-1])
+     return result.squeeze(1)

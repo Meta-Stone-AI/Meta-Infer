@@ -1,0 +1,560 @@
+--- a/srt/layers/attention/deepseek_v4_backend.py
++++ b/srt/layers/attention/deepseek_v4_backend.py
+@@ -73,7 +73,12 @@
+     fused_low_ratio_compress_supported,
+     token_req_indices,
+ )
+-from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
++from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
++from sglang.srt.layers.attention.dsv4.indexer import (
++    C4IndexerBackendMixin,
++    mask_prefill_blocks_,
++    select_candidate_blocks,
++)
+ from sglang.srt.layers.attention.dsv4.metadata import (
+     _LARGE_INDEXER_QUERY_THRESHOLD,
+     PagedIndexerMetadata,
+@@ -225,6 +230,109 @@
+     )
+ 
+ 
++def two_level_decode_logits(
++    logits: torch.Tensor,
++    seq_lens: torch.Tensor,
++    *,
++    is_candidate_source: bool,
++    uses_candidates: bool,
++    topk_blocks: int,
++    block_size: int,
++    published: Optional[torch.Tensor],
++) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
++    """Apply candidate-block filtering and return logits plus an optional published mask.
++
++    Mask columns past each sequence length to -inf before selection: the paged
++    logits kernel leaves that tail uninitialized, and an all -inf block means
++    unreachable. This path is graph-captured and must not synchronize with the host.
++    Work scales with allocated page-table capacity, not live sequence length.
++    """
++    if not (is_candidate_source or uses_candidates):
++        return logits, None
++
++    from sglang.srt.model_executor.runner_utils.capture_mode import (
++        get_capture_attention_variant,
++    )
++
++    if get_capture_attention_variant() in (
++        "candidate_all",
++        "candidate_c2_all",
++        "candidate_unfiltered",
++    ):
++        # All requests fit the candidate budget; paged top-k masks their tails.
++        return logits, None
++
++    if (
++        get_platform().is_sm120
++        and logits.is_cuda
++        and logits.ndim == 2
++        and seq_lens.shape in ((logits.shape[0],), (logits.shape[0], 1))
++        and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
++        and seq_lens.dtype in (torch.int32, torch.int64)
++    ):
++        from sglang.kernels.ops.attention.dsv4.candidate_mask_fused import (
++            mask_candidate_logits,
++        )
++        if is_candidate_source:
++            filtered = mask_candidate_logits(logits, seq_lens)
++            lens_col = seq_lens if seq_lens.dim() > 1 else seq_lens.unsqueeze(-1)
++            return filtered, select_candidate_blocks(
++                filtered, lens_col, topk_blocks=topk_blocks, block_size=block_size
++            )
++        assert torch.is_tensor(published) and published.shape[0] == logits.shape[0], (
++            "candidate mask missing for decode"
++        )
++        return mask_candidate_logits(logits, seq_lens, published), None
++
++    lens_col = seq_lens if seq_lens.dim() > 1 else seq_lens.unsqueeze(-1)
++    reachable = torch.arange(logits.shape[-1], device=logits.device) < lens_col
++    logits = logits.float().masked_fill(~reachable, -torch.inf)
++
++    if is_candidate_source:
++        # The source scores over every reachable position itself and only publishes,
++        # which is what the reference does.
++        return logits, select_candidate_blocks(
++            logits, lens_col, topk_blocks=topk_blocks, block_size=block_size
++        )
++
++    assert torch.is_tensor(published) and published.shape[0] == logits.shape[0], (
++        "candidate mask missing for decode"
++    )
++    return logits.masked_fill(~published[:, : logits.shape[-1]], -torch.inf), None
++
++_TORCH_INDEXER_SCORE_BUDGET_BYTES = 1 << 30
++
++def _mask_topk_scores(
++    scores: torch.Tensor,
++    indices: torch.Tensor,
++    offsets: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Keep masked indexer scores out of attention even when top-k underfills."""
++    columns = indices.to(torch.int64)
++    if offsets is not None:
++        columns = columns - offsets[:, None]
++    selected_scores = scores.gather(1, columns.clamp(0, scores.shape[1] - 1))
++    valid = (
++        (columns >= 0) & (columns < scores.shape[1]) & (selected_scores > -torch.inf)
++    )
++    return indices.masked_fill(~valid, -1)
++
++def _dense_fp4_mqa_logits(
++    q_fp4: Tuple[torch.Tensor, torch.Tensor],
++    kv_fp4: Tuple[torch.Tensor, torch.Tensor],
++    weights: torch.Tensor,
++    ks: torch.Tensor,
++    ke: torch.Tensor,
++    max_seqlen_k: int,
++) -> torch.Tensor:
++    from deep_gemm import fp8_fp4_mqa_logits as fn
++
++    # q (int8 [T, H, 64], int32 [T, H]) x kv (int8 [L, 64], int32 [L]) -> fp32
++    # [T, max_seqlen_k]; row t's column j is k[ks_t + j], valid for j < ke_t - ks_t
++    # (the rest is garbage: the kernel rejects clean_logits).
++    return fn(q_fp4, kv_fp4, weights, ks, ke, False, max_seqlen_k)
++
++
+ def _get_target_verify_bs(forward_batch: ForwardBatch) -> int:
+     actual_forward_mode = getattr(
+         forward_batch, "actual_forward_mode", forward_batch.forward_mode
+@@ -239,6 +347,11 @@
+         return forward_batch.batch_size
+     if draft_token_num <= 0:
+         return 0
++    layout = forward_batch.ragged_verify_layout
++    if layout is None:
++        layout = getattr(spec_info, "ragged_verify_layout", None)
++    if layout is not None:
++        return layout.bs
+     draft_count = len(draft_token)
+     if draft_count % draft_token_num != 0:
+         return 0
+@@ -1420,6 +1533,8 @@
+         )
+         # The model switches onto this metadata in enter_late_layer_tail.
+         self.tail_forward_metadata: Optional[DSV4Metadata] = None
++        self.candidate_masks = None
++        self._dsv41_prefill_keys = None
+         # Set by write_tail_source_kv until exit_late_layer_tail.
+         self.tail_source_kv_layer_id: Optional[int] = None
+         # The live batch of the prefill-graph replay; a tail break needs its exact rows.
+@@ -1581,10 +1696,9 @@
+         if read_ragged_verify_mode() is not RaggedVerifyMode.COMPACT:
+             return None
+         if get_parallel().attn_cp_size > 1:
+-            raise NotImplementedError(
+-                "DSV4 ragged verify does not support context parallel (CP); "
+-                "set SGLANG_RAGGED_VERIFY_MODE off for CP runs."
+-            )
++            from sglang.srt import dsv41_ragged_verify
++
++            dsv41_ragged_verify.check_backend(self, forward_batch, layout, get_parallel(), bs)
+         if self.online_c128_mtp.enabled():
+             raise NotImplementedError(
+                 "DSV4 ragged verify does not support online c128 MTP; "
+@@ -2261,6 +2375,37 @@
+                 forward_batch.global_num_token_non_padded = bound
+                 forward_batch.num_token_non_padded = bound
+         tail_core = tail_metadata.core_attn_metadata
++        if (
++            self.is_dsv41
++            and get_platform().is_sm120
++            and get_parallel().attn_cp_size == 8
++            and self.tail_source_kv_layer_id is None
++        ):
++            # Layer 20 publishes before the switch. A short prompt on a CP8
++            # server may bypass CP and publish native v1 block IDs instead.
++            published = self.forward_metadata.candidate_metadata
++            counts = tail.local_lens_cpu if tail.cp_metadata is not None else tail.extend_seq_lens_cpu
++            if published is not None:
++                tail_metadata.candidate_metadata = published.tail(counts)
++                self.candidate_masks = None
++            elif isinstance(self.candidate_masks, list) and tail.cp_metadata is not None:
++                self.candidate_masks = [
++                    mask[mask.shape[0] - count :]
++                    for mask, count in zip(self.candidate_masks, counts, strict=True)
++                ]
++            else:
++                self.candidate_masks = None
++            full_core = self.forward_metadata.core_attn_metadata
++            for ratio in tail_core.low_ratios:
++                for buffers in (
++                    (full_core.sparse_page_indices(ratio), tail_core.sparse_page_indices(ratio)),
++                    (full_core.sparse_topk_lengths(ratio), tail_core.sparse_topk_lengths(ratio)),
++                    (full_core.sparse_raw_indices(ratio), tail_core.sparse_raw_indices(ratio)),
++                ):
++                    source, dest = buffers
++                    if source is not None and dest is not None:
++                        rows = tail.real_rows(source)
++                        dest[: rows.shape[0]].copy_(rows)
+         self.forward_metadata = tail_metadata
+         if self.token_to_kv_pool.request_window is not None:
+             self.token_to_kv_pool.request_window.activate(
+@@ -2280,6 +2425,8 @@
+             non_padded_gpu,
+             local_non_padded,
+         ) = saved
++        self._dsv41_prefill_keys = None
++        self.candidate_masks = None
+         set_local_dp_buffer_len(local_dp_buffer_len)
+         forward_batch.global_num_token_non_padded_cpu = non_padded
+         forward_batch.global_num_token_non_padded = non_padded_gpu
+@@ -2485,6 +2632,12 @@
+             ),
+             c4_compress_metadata=create(compress_ratio=4) if self.has_c4 else None,
+             c128_compress_metadata=c128_compress_metadata,
++            low_ratio_req_indices=(
++                req_pool_indices_repeated.to(torch.int64) if is_ragged and low else None
++            ),
++            low_ratio_pos_i64=(
++                core_attn_metadata.positions_casual.to(torch.int64) if is_ragged and low else None
++            ),
+         )
+ 
+     def make_forward_metadata_from_raw_decode(
+@@ -3716,6 +3869,35 @@
+             req_global = token_req_indices(forward_batch, num_tokens=total)
+             pos_global = forward_batch.positions[:total].to(torch.int64)
+         num_local = sum(q_lens_cpu)
++        if (
++            self.is_dsv41
++            and get_platform().is_sm120
++            and get_parallel().attn_cp_size == 8
++            and forward_batch.forward_mode.is_extend_without_speculative()
++            and not self._low_ratio_in_prefill_graph()
++        ):
++            from sglang.srt import dsv41_late_prefill, dsv41_projection
++
++            if run_compressor and layer.compressor is not None:
++                projected = dsv41_projection.project(layer, x, forward_batch, total, tail)
++                if projected is None:
++                    x_global = cp_materialize_global_token_order(
++                        x.contiguous(), forward_batch, torch.cuda.current_stream()
++                    )[:total]
++                    self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
++                else:
++                    self._low_ratio_compress_torch(
++                        layer, None, req_global, pos_global, projected=projected
++                    )
++            if run_indexer and layer.indexer is not None:
++                if tail is not None and dsv41_late_prefill.source(self, layer, x, q_lora, positions, forward_batch):
++                    return
++                self._low_ratio_index_topk_dense(
++                    layer, x[:num_local], q_lora[:num_local],
++                    positions[:num_local].to(torch.int64), forward_batch,
++                    async_h2d(q_lens_cpu, dtype=torch.int32, device=x.device), q_lens_cpu,
++                )
++            return
+         if run_compressor and layer.compressor is not None:
+             x_global = cp_materialize_global_token_order(
+                 x.contiguous(), forward_batch, torch.cuda.current_stream()
+@@ -4088,6 +4270,264 @@
+             layer_id=layer.layer_id, loc=slots, cache_k=latent
+         )
+ 
++    def _tail_publish_lens(self, layer, forward_batch, q_lens_cpu):
++        # The layer-20 main top-k/attention and cache writes still consume all queries.
++        # Only the secondary block mask passed to layers 24/28/32/36 is sliced.
++        if not layer.indexer.is_candidate_source or layer.layer_id != 20:
++            return None
++        import os
++        if os.environ.get("METAINFER_DSV41_TRIM_PUBLICATION") != "1":
++            return None
++        if not (self.enable_decoder_swa_bounded_replay
++                and forward_batch.forward_mode.is_extend_without_speculative()
++                and is_cp_active(forward_batch)
++                and self.tail_forward_metadata is not None
++                and self.forward_metadata.late_layer_tail is None
++                and layer.compress_ratio == 1
++                and get_parallel().attn_cp_size == 8):
++            return None
++        tail = self.tail_forward_metadata.late_layer_tail
++        if tail is None or tail.cp_metadata is None:
++            return None
++        rows = tail.local_lens_cpu
++        if len(rows) != len(q_lens_cpu) or any(t < 0 or t > n for t,n in zip(rows,q_lens_cpu)):
++            return None
++        if not getattr(self, "_trim_logged", False):
++            logger.info("METAINFER_DSV41_TRIM L20 CP8 publication enabled rows=%s required=%s", q_lens_cpu, rows)
++            self._trim_logged = True
++        return rows
++
++    def _trim_check(self, indexer, scores, lens, skip, mask, bounded):
++        # Only research launches can opt into extra checks while idle.
++        from sglang.srt import dsv41_schedule
++        from pathlib import Path
++        import json
++        marker = Path("/tmp/mi-single/dsv41-flash/standalone/diagnostics/trim-check")
++        if not dsv41_schedule.diagnostic(marker):
++            return
++        ref = select_candidate_blocks(
++            scores, lens, topk_blocks=indexer.candidate_topk_blocks,
++            block_size=indexer.candidate_block_size, compact=True,
++        )
++        ok = torch.equal(ref[skip:], mask)
++        rank = get_parallel().attn_cp_rank
++        with (marker.parent / f"trim-rank{rank}.jsonl").open("a") as f:
++            print(json.dumps(dict(rows=scores.shape[0], width=scores.shape[1],
++                 skipped=skip, retained=mask.shape[0], match=ok, bounded=bounded)), file=f)
++        if not ok:
++            raise RuntimeError("L20 retained candidate block selection differs")
++
++    def _low_ratio_index_topk_dense(
++        self, layer, x, q_lora, pos, forward_batch, q_lens, q_lens_cpu
++    ) -> None:
++        """Dense fp4 indexer over rows laid out request after request, `q_lens[b]` each."""
++        from sglang.kernels.ops.quantization.fp4_indexer_quant import (
++            quantize_fp4_indexer_tensor,
++        )
++
++        core = self.forward_metadata.core_metadata
++        ratio = layer.compress_ratio
++        indexer = layer.indexer
++        page_indices = core.sparse_page_indices(ratio)
++        raw_indices = core.sparse_raw_indices(ratio)
++        page_indices.fill_(-1)
++        if raw_indices is not None:
++            raw_indices.fill_(-1)
++
++        seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
++        assert seq_lens_cpu is not None
++        device = pos.device
++        # Visible compressed positions per request at its newest token; the
++        # per-token count (pos + 1) // ratio bounds each row below.
++        lc_per_req = [s // ratio for s in seq_lens_cpu]
++        req_pool_indices = forward_batch.req_pool_indices.to(torch.int64)
++        from sglang.srt import dsv41_prefill
++        starts, start = [], 0
++        for lc in lc_per_req:
++            starts.append(start)
++            start += lc
++        empty_mask = torch.zeros(0, 0, dtype=torch.bool, device=device)
++        num_tokens = pos.shape[0]
++        if not start or num_tokens == 0:
++            if indexer.is_candidate_source:
++                self.candidate_masks = [empty_mask for _ in lc_per_req]
++            return
++        k_slots, k_fp4, k_sf = dsv41_prefill.keys(self, layer, forward_batch, req_pool_indices, lc_per_req)
++        q_fp4, q_sf, weights = dsv41_prefill.query(layer,x,q_lora,pos,quantize_fp4_indexer_tensor)
++        compress_lens = ((pos + 1) // ratio).to(torch.int32)
++        ks = torch.repeat_interleave(
++            torch.tensor(starts, dtype=torch.int32, device=device),
++            q_lens.to(torch.int64),
++            output_size=num_tokens,
++        )
++        publish_lens = self._tail_publish_lens(layer, forward_batch, q_lens_cpu)
++        terminal = getattr(self,'_dsv41_terminal',None)
++        if terminal is not None:
++            assert layer.layer_id==20 and indexer.is_candidate_source and ratio==1
++            q_fp4,q_sf,weights,ks,compress_lens=terminal.queries(
++                q_fp4,q_sf,weights,ks,compress_lens,publish_lens,q_lens_cpu)
++            q_lens_cpu=publish_lens
++            num_tokens=terminal.used
++        if num_tokens * ceil_align(max(lc_per_req), 4) * 4 > (512 << 20):
++            topk = indexer.index_topk
++            selected = self._low_ratio_dense_bounded(
++                indexer, (q_fp4, q_sf), (k_fp4, k_sf), weights, ks,
++                compress_lens, lc_per_req, q_lens_cpu, empty_mask, publish_lens,
++            )
++        else:
++            logits = _dense_fp4_mqa_logits(
++                (q_fp4, q_sf),
++                (k_fp4, k_sf),
++                weights,
++                ks,
++                ks + compress_lens,
++                # the fused top-k reads score rows through 16-byte vectors
++                ceil_align(max(lc_per_req), 4),
++            )
++            if indexer.is_candidate_source or indexer.uses_candidates:
++                self._publish_or_consume_candidates(
++                    indexer, logits, compress_lens, lc_per_req, q_lens_cpu, empty_mask, publish_lens
++                )
++            topk = indexer.index_topk
++            selected = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
++            topk_transform_ragged_v2(
++                logits, compress_lens, out_offsets=ks, out_indices=selected, deterministic=True
++            )
++            if indexer.uses_candidates and not indexer.is_candidate_source:
++                selected = _mask_topk_scores(logits, selected, ks)
++        # ascending positions, padding last: the layout the consumers expect
++        unselected = torch.iinfo(torch.int32).max
++        selected = selected.masked_fill(selected < 0, unselected).sort(dim=-1).values
++        chosen = selected != unselected
++        if terminal is not None:
++            physical=torch.where(chosen,k_slots[selected.clamp_max(k_slots.shape[0]-1)],-1)
++            page_indices[:,:topk].index_copy_(0,terminal.take,physical.to(page_indices.dtype))
++            if raw_indices is not None:
++                raw=torch.where(chosen,selected-ks[:,None],-1)
++                raw_indices[:,:topk].index_copy_(0,terminal.take,raw.to(raw_indices.dtype))
++            return
++        page_indices[:num_tokens, :topk] = torch.where(
++            chosen, k_slots[selected.clamp_max(k_slots.shape[0] - 1)], -1
++        ).to(torch.int32)
++        if raw_indices is not None:
++            raw_indices[:num_tokens, :topk] = torch.where(
++                chosen, selected - ks[:, None], -1
++            )
++
++    def _low_ratio_dense_bounded(
++        self, indexer, q_fp4, k_fp4, weights, ks, compress_lens,
++        lc_per_req, q_lens_cpu, empty_mask, publish_lens=None,
++    ):
++        """Bound score temporaries by rows while retaining each row's full keys."""
++        selected = torch.empty(
++            (weights.shape[0], indexer.index_topk), dtype=torch.int32, device=weights.device
++        )
++        if indexer.is_candidate_source:
++            # The new source replaces the previous source's candidate set.
++            self.candidate_masks = []
++            size = indexer.candidate_block_size
++            self.candidate_masks = [
++                torch.empty((n, (lc + size - 1) // size), dtype=torch.bool, device=weights.device)
++                if n and lc else empty_mask
++                for n, lc in zip(q_lens_cpu if publish_lens is None else publish_lens, lc_per_req)
++            ]
++        offset = 0
++        for b, (n, lc) in enumerate(zip(q_lens_cpu, lc_per_req)):
++            if not n or not lc:
++                selected[offset:offset+n].fill_(-1)
++                offset += n
++                continue
++            width = ceil_align(lc, 4)
++            step = max(1, (512 << 20) // (width * 4))
++            columns = torch.arange(lc, device=weights.device)
++            for start in range(0, n, step):
++                end = min(n, start + step)
++                rows = slice(offset + start, offset + end)
++                logits = _dense_fp4_mqa_logits(
++                    (q_fp4[0][rows], q_fp4[1][rows]), k_fp4,
++                    weights[rows], ks[rows], ks[rows] + compress_lens[rows], width,
++                )
++                scores = logits[:, :lc]
++                if indexer.is_candidate_source:
++                    lens = compress_lens[rows, None]
++                    scores.masked_fill_(columns[None, :] >= lens, -torch.inf)
++                    first = 0 if publish_lens is None else n - publish_lens[b]
++                    if end > first:
++                        lo = max(first, start)
++                        skip = lo - start
++                        mask = select_candidate_blocks(
++                            scores[skip:], lens[skip:], topk_blocks=indexer.candidate_topk_blocks,
++                            block_size=indexer.candidate_block_size,
++                            compact=True,
++                        )
++                        self.candidate_masks[b][lo-first:end-first].copy_(mask)
++                        if publish_lens is not None:
++                            self._trim_check(indexer, scores, lens, skip, mask, True)
++                        del mask
++                elif indexer.uses_candidates:
++                    mask_prefill_blocks_(
++                        scores, self.candidate_masks[b][start:end], indexer.candidate_block_size
++                    )
++                topk_transform_ragged_v2(
++                    logits, compress_lens[rows], out_offsets=ks[rows],
++                    out_indices=selected[rows], deterministic=True,
++                )
++                if indexer.uses_candidates and not indexer.is_candidate_source:
++                    selected[rows].copy_(_mask_topk_scores(logits, selected[rows], ks[rows]))
++                del scores, logits
++            offset += n
++        return selected
++
++    def _publish_or_consume_candidates(
++        self, indexer, logits, compress_lens, lc_per_req, q_lens_cpu, empty_mask, publish_lens=None
++    ) -> None:
++        """Level one of the two-level top-k: publish block masks, or sink non-candidates."""
++        publish = [] if indexer.is_candidate_source else None
++        j = torch.arange(logits.shape[1], device=logits.device)
++        tok_start = 0
++        for b, (lc, t_len) in enumerate(zip(lc_per_req, q_lens_cpu)):
++            rows = slice(tok_start, tok_start + t_len)
++            tok_start += t_len
++            if lc == 0 or t_len == 0:
++                if publish is not None:
++                    publish.append(empty_mask)
++                continue
++            scores = logits[rows, :lc]
++            if publish is None:
++                mask_prefill_blocks_(scores, self.candidate_masks[b], indexer.candidate_block_size)
++                continue
++            lens = compress_lens[rows, None]
++            # the block selection tells unreachable positions apart by -inf
++            scores.masked_fill_(j[None, :lc] >= lens, -torch.inf)
++            if publish_lens is not None:
++                keep = publish_lens[b]
++                if not keep:
++                    publish.append(empty_mask)
++                    continue
++                skip = t_len - keep
++                mask = select_candidate_blocks(
++                    scores[skip:], lens[skip:], topk_blocks=indexer.candidate_topk_blocks,
++                    block_size=indexer.candidate_block_size, compact=True,
++                )
++                self._trim_check(indexer, scores, lens, skip, mask, False)
++                publish.append(mask)
++                continue
++            # the block selection pads and pools a copy of its rows; bound that copy
++            step = max(1, _TORCH_INDEXER_SCORE_BUDGET_BYTES // (lc * 4))
++            masks = [
++                select_candidate_blocks(
++                    scores[start : start + step],
++                    lens[start : start + step],
++                    topk_blocks=indexer.candidate_topk_blocks,
++                    block_size=indexer.candidate_block_size,
++                    compact=True,
++                )
++                for start in range(0, t_len, step)
++            ]
++            publish.append(masks[0] if len(masks) == 1 else torch.cat(masks))
++        if publish is not None:
++            self.candidate_masks = publish
++
+     def _low_ratio_index_topk(
+         self,
+         layer,
+@@ -4118,6 +4558,11 @@
+             inputs = self._make_low_ratio_decode_indexer_inputs(
+                 layer, x, q_lora, req, pos, mode
+             )
++            if mode.is_target_verify() and self.is_dsv41 and get_platform().is_sm120:
++                from sglang.srt import dsv41_sparse_index
++
++                if dsv41_sparse_index.try_verify(self, layer, inputs, get_parallel(), get_platform()):
++                    return
+             if is_source:
+                 published = self.decode_candidates.publish_decode(inputs)
+                 self._publish_candidate_metadata(published)
+@@ -4590,7 +5035,13 @@
+                     if attn_sink is not None and attn_sink.shape[0] > real_heads:
+                         attn_sink = attn_sink[:real_heads]
+ 
+-                o = flash_mla_with_kvcache_sm120(
++
++                terminal = getattr(self,'_dsv41_terminal',None) if layer_id==20 else None
++                run_mla=flash_mla_with_kvcache_sm120
++                if terminal is not None:
++                    from functools import partial
++                    run_mla=partial(terminal.attend,flash_mla_with_kvcache_sm120)
++                o = run_mla(
+                     q=q,
+                     k_cache=swa_k_cache,
+                     head_dim_v=self.head_dim_v,
+@@ -4602,6 +5053,10 @@
+                     extra_indices_in_kvcache=extra_indices,
+                     extra_topk_length=extra_topk_lengths,
+                 )[0]
++                if layer_id == 20:
++                    ref = getattr(self, "_dsv41_terminal_ref", None)
++                    if ref is not None:
++                        ref.attention = o.index_select(0, ref.take).clone()
+             else:
+                 if _is_xpu:
+                     from sgl_kernel import flash_mla_with_kvcache

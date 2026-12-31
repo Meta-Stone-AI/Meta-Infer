@@ -1,0 +1,555 @@
+--- a/srt/distributed/device_communicators/custom_all_reduce.py
++++ b/srt/distributed/device_communicators/custom_all_reduce.py
+@@ -2,8 +2,11 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/custom_all_reduce.py
+ 
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import ctypes
+ import logging
++if not _mi_hy4:
++    import os
+ from contextlib import contextmanager
+ from functools import partial
+ from typing import Any, List, Optional, Union
+@@ -37,6 +40,222 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++if not _mi_hy4:
++    os.environ.setdefault("SGLANG_CUSTOM_ALLREDUCE_ALGO", "2stage")  # C++ dispatch no-ops when full_nvlink=False; force kernel launch
++    # INT8_AR_QUANT_HOOK_R6: int8 quantized AR sizing (bytes of the bf16 payload)
++    _INT8_AR_MIN_BYTES = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_MIN_MIB", "16")) * 1024 * 1024
++    _INT8_AR_MAX_TOKENS = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_MAX_TOKENS", "8192"))
++    _INT8_AR_MAX_BYTES = _INT8_AR_MAX_TOKENS * 6144 * 2
++    # Explicit shapes instead of inferring them from the first call: a mismatch now
++    # disables the path (NCCL fallback) rather than using mis-sized buffers.
++    _INT8_AR_HIDDEN = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_HIDDEN_SIZE", "6144"))
++    # self-test is ON by default. It is the only check that catches a
++    # mismatched .so / world size before the first real collective runs.
++    _INT8_AR_SELFTEST = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_SELF_TEST", "1") == "1"
++    # the int8 2-stage kernel is the production default on the 8x RTX PRO 6000
++    # (sm120, PCIe-only, TP8) box. Set METAINFER_ENABLE_INT8_ALL_REDUCE=0 to fall back to NCCL.
++    _INT8_AR_ENABLED = os.environ.get("METAINFER_ENABLE_INT8_ALL_REDUCE", "1") == "1"
++    # The CUDA kernel is templated on the world size and TORCH_CHECKs it
++    # (int8_all_reduce.cu: `TORCH_CHECK(ngpus == 2 || ngpus == 4 || ngpus == 8, ...)`).
++    # Keep the check here too: the wrapper used to accept any world size and only blow up
++    # inside the first collective, where the call sites have no try/except and the
++    # RuntimeError takes the whole server down (SIGQUIT -> kill_process_tree).
++    # This list has to stay in step with the kernel's dispatch and with the wrapper's
++    # _SUPPORTED_WORLD: a world the kernel can run but this one declines is silently
++    # routed to NCCL on the custom-allreduce route instead of using the quant path.
++    _INT8_AR_SUPPORTED_WORLD = (2, 4, 8)
++    import time  # INT8_AR_QUANT_HOOK_R6
++
++
++    _INT8_AR_GLOBAL = None
++
++
++    def _int8_ar_nccl_fallback(inp, reason):
++        """Fall back to plain NCCL for one collective, loudly.
++
++    Every failure mode on the int8 quant path must land here. The call sites have no
++    try/except above them, so anything that escapes -- a RuntimeError from the .so, a
++    ValueError from `eligible()`, a size the kernel rejects -- reaches the scheduler
++    and takes the whole server down (SIGQUIT -> kill_process_tree).
++    """
++        logger.warning("INT8_AR_QUANT_PATH_INELIGIBLE %s n=%d -> NCCL" % (reason, inp.numel()))
++        from sglang.srt.distributed.parallel_state import get_tp_group
++
++        out = inp.clone()
++        torch.distributed.all_reduce(out, group=get_tp_group().device_group)
++        return out
++
++
++    def _int8_ar_cap():
++        try:
++            return bool(torch.cuda.is_current_stream_capturing())
++        except Exception:
++            return "?"
++
++
++    def _int8_ar_piecewise():
++        try:
++            from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
++                is_in_tc_piecewise_cuda_graph,
++            )
++
++            return bool(is_in_tc_piecewise_cuda_graph())
++        except Exception as e:  # noqa: BLE001
++            return "err:%r" % (e,)
++
++
++    def try_global_int8_all_reduce(inp):
++        """INT8_AR_QUANT_HOOK_R6G: int8 quantized AR usable without a CustomAllreduce instance.
++
++    Returns None when not applicable so callers can fall back to their normal path.
++    The symmetric-memory state is created lazily on all ranks at the same call,
++    which is the case for every TP all-reduce in this server.
++    """
++        global _INT8_AR_GLOBAL
++        if not _INT8_AR_ENABLED:
++            return None
++        if _INT8_AR_GLOBAL is False:
++            return None
++        try:
++            if inp.dtype != torch.bfloat16 or inp.dim() != 2:
++                return None
++            if not inp.is_contiguous():
++                return None
++            n = inp.numel()
++            bytes_ = n * inp.element_size()
++            _capturing = torch.cuda.is_current_stream_capturing()
++            # INT8_ALL_REDUCE_INIT_FIRST: any eager call (even a tiny one) is enough to create
++            # the collective state; captured calls can never initialize.
++            if _INT8_AR_GLOBAL is None and not _capturing:
++                try:
++                    from sglang.srt.distributed.parallel_state import get_tp_group
++                    from .int8_all_reduce import Int8AllReduce
++
++                    _t0 = time.time()
++                    if int(inp.shape[-1]) != _INT8_AR_HIDDEN:
++                        logger.error(
++                            "INT8_ALL_REDUCE_HIDDEN_MISMATCH got %d expected %d (METAINFER_INT8_ALL_REDUCE_HIDDEN_SIZE) "
++                            "-> quant AR disabled, using NCCL" % (int(inp.shape[-1]), _INT8_AR_HIDDEN)
++                        )
++                        _INT8_AR_GLOBAL = False
++                        return None
++                    _INT8_AR_GLOBAL = Int8AllReduce(
++                        get_tp_group().device_group,
++                        inp.device,
++                        max_tokens=_INT8_AR_MAX_TOKENS,
++                        hidden=_INT8_AR_HIDDEN,
++                    )
++                    logger.warning(
++                        "INT8_ALL_REDUCE_INIT(first-eager) ok hidden=%d max_tokens=%d in %.2fs"
++                        % (_INT8_AR_HIDDEN, _INT8_AR_MAX_TOKENS, time.time() - _t0)
++                    )
++                    if _INT8_AR_SELFTEST:
++                        _ok, _err = _INT8_AR_GLOBAL.self_test()
++                        if not _ok:
++                            logger.error(
++                                "INT8_ALL_REDUCE_SELFTEST_FAIL rel_err=%s -> quant AR disabled, using NCCL"
++                                % (_err,)
++                            )
++                            _INT8_AR_GLOBAL = False
++                            return None
++                except Exception:
++                    import traceback as _tb
++
++                    logger.error("INT8_ALL_REDUCE_INIT(first-eager) FAILED:\n%s" % _tb.format_exc())
++                    _INT8_AR_GLOBAL = False
++                    return None
++            # INT8_ALL_REDUCE_BIG: record the large-A/R sizes actually seen (first few per process)
++            if bytes_ >= _INT8_AR_MIN_BYTES and getattr(try_global_int8_all_reduce, "_big_n", 0) < 6:
++                try_global_int8_all_reduce._big_n = getattr(try_global_int8_all_reduce, "_big_n", 0) + 1
++                logger.warning(
++                    "INT8_ALL_REDUCE_BIG#%d bytes=%d shape=%s max=%d verdict=%s"
++                    % (
++                        try_global_int8_all_reduce._big_n,
++                        bytes_,
++                        tuple(inp.shape),
++                        _INT8_AR_MAX_BYTES,
++                        "ok" if bytes_ <= _INT8_AR_MAX_BYTES else "too-big",
++                    )
++                )
++            if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _INT8_AR_MIN_BYTES:
++                logger.warning(
++                    "INT8_ALL_REDUCE_T_GLOBAL n=%d bytes=%d cap=%s pw=%s verdict=%s"
++                    % (n, bytes_, _int8_ar_cap(), _int8_ar_piecewise(),
++                       "ok" if bytes_ <= _INT8_AR_MAX_BYTES else "too-big")
++                )
++            if bytes_ < _INT8_AR_MIN_BYTES or bytes_ > _INT8_AR_MAX_BYTES:
++                return None
++            if torch.cuda.is_current_stream_capturing():
++                # INT8_AR_CAP_GUARD: recording the barrier kernel into a CUDA graph would
++                # deadlock on replay; let the caller use its normal collective instead.
++                return None
++            if n % 256 != 0:  # INT8_AR_TAIL_KERNEL: only vector alignment required
++                if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1":
++                    logger.warning("INT8_ALL_REDUCE_T_GLOBAL_DIV n=%d" % n)
++                return None
++            if _INT8_AR_GLOBAL is None:
++                return None
++                from sglang.srt.distributed.parallel_state import get_tp_group
++                from .int8_all_reduce import Int8AllReduce
++
++                t0 = time.time()
++                try:
++                    _probe = Int8AllReduce(
++                    get_tp_group().device_group,
++                    inp.device,
++                        max_tokens=_INT8_AR_MAX_TOKENS,
++                        hidden=inp.shape[-1],
++                    )
++                except Exception:
++                    import traceback as _tb
++                    logger.error(
++                        "INT8_ALL_REDUCE_INIT(global) FAILED hidden=%d max_tokens=%d:\n%s"
++                        % (inp.shape[-1], _INT8_AR_MAX_TOKENS, _tb.format_exc())
++                    )
++                    raise
++                _INT8_AR_GLOBAL = _probe
++                logger.warning(
++                    "INT8_ALL_REDUCE_INIT(global) ok hidden=%d max_tokens=%d in %.2fs"
++                    % (inp.shape[-1], _INT8_AR_MAX_TOKENS, time.time() - t0)
++                )
++            st = _INT8_AR_GLOBAL
++            if not st.eligible(inp):
++                if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _INT8_AR_MIN_BYTES:
++                    logger.warning("INT8_ALL_REDUCE_T_GLOBAL_INELIG n=%d bytes=%d" % (n, bytes_))
++                return None
++            _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _INT8_AR_MIN_BYTES
++            if _tr:
++                logger.warning("INT8_ALL_REDUCE_T_GLAUNCH n=%d bytes=%d cap=%s pw=%s" % (n, bytes_, _int8_ar_cap(), _int8_ar_piecewise()))
++            try:
++                out = st.run(inp)
++            except Exception as e:  # noqa: BLE001
++                logger.error("INT8 all-reduce kernel rejected the payload (%r), falling back" % (e,))
++                return None
++            if _tr:
++                logger.warning("INT8_ALL_REDUCE_T_GDONE n=%d" % n)
++            st._n = getattr(st, "_n", 0) + 1
++            if st._n in (1, 100, 1000, 5000, 20000):
++                logger.warning(
++                    "INT8_ALL_REDUCE_USED n=%d bytes=%d capturing=%s"
++                    % (st._n, bytes_, _capturing)
++                )
++            if _capturing and not getattr(st, "_cap_logged", False):
++                st._cap_logged = True
++                logger.warning(
++                    "INT8_ALL_REDUCE_IN_CAPTURE n=%d bytes=%d shape=%s"
++                    % (n, bytes_, tuple(inp.shape))
++                )
++            if not getattr(st, "_logged", False):
++                st._logged = True
++                logger.warning(
++                    "INT8_ALL_REDUCE_FIRST_RUN(global) n=%d bytes=%d" % (n, bytes_)
++                )
++            return out
++        except Exception as e:  # noqa: BLE001
++            logger.error("INT8 all-reduce (global) unavailable: %r" % (e,))
++            _INT8_AR_GLOBAL = False
++            return None
++
+ class CustomAllreduce:
+     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8]
+     # The kernels throw on other dtypes (csrc/allreduce/custom_all_reduce.cu, .hip).
+@@ -143,6 +362,8 @@
+ 
+         self.disabled = False
+         self.original_disabled = False  # Ensure original_disabled == disabled
++        if not _mi_hy4:
++            logger.warning(f"INT8_AR_CAR_PATCH_ACTIVE ws={self.world_size} full_nvlink={self.full_nvlink}")
+         self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+ 
+     @staticmethod
+@@ -259,33 +480,72 @@
+             offsets = [d[1] for d in all_data]  # type: ignore
+             ops.register_graph_buffers(self._ptr, handles, offsets)
+ 
+-    def should_custom_ar(self, inp: torch.Tensor):
+-        if self.disabled:
+-            return False
+-        if inp.dtype not in self._SUPPORTED_DTYPES:
+-            return False
+-        inp_size = inp.numel() * inp.element_size()
+-        # custom allreduce requires input byte size to be multiples of 16
+-        if inp_size % 16 != 0:
+-            return False
+-        if not is_weak_contiguous(inp):
+-            return False
+-        # for 4 or more non NVLink-capable GPUs, custom allreduce provides
+-        # little performance improvement over NCCL.
+-        if not _is_hip:
+-            if self.world_size == 2 or self.full_nvlink:
+-                return inp_size <= self.max_size
+-            return False
++    if _mi_hy4:
++        def should_custom_ar(self, inp: torch.Tensor):
++            if self.disabled:
++                return False
++            if inp.dtype not in self._SUPPORTED_DTYPES:
++                return False
++            inp_size = inp.numel() * inp.element_size()
++            # custom allreduce requires input byte size to be multiples of 16
++            if inp_size % 16 != 0:
++                return False
++            if not is_weak_contiguous(inp):
++                return False
++            # for 4 or more non NVLink-capable GPUs, custom allreduce provides
++            # little performance improvement over NCCL.
++            if not _is_hip:
++                if self.world_size == 2 or self.full_nvlink:
++                    return inp_size <= self.max_size
++                return False
++
++            if _is_hip:
++                if self.use_amd_deterministic_impl:
++                    return True
++                if self.full_nvlink:
++                    return inp_size <= self.max_size
++                return False
+ 
+-        if _is_hip:
+-            if self.use_amd_deterministic_impl:
+-                return True
+-            if self.full_nvlink:
+-                return inp_size <= self.max_size
+             return False
++    else:
++        def should_custom_ar(self, inp: torch.Tensor):
++            if self.disabled:
++                return False
++            if inp.dtype not in self._SUPPORTED_DTYPES:
++                return False
++            inp_size = inp.numel() * inp.element_size()
++            # custom allreduce requires input byte size to be multiples of 16
++            if inp_size % 16 != 0:
++                return False
++            if not is_weak_contiguous(inp):
++                return False
++            # INT8_AR_QUANT_HOOK: large (prefill-sized) payloads are handled by the int8 quantized
++            # 2-stage kernel in the same class (see _int8_all_reduce_path). Static eligibility only.
++            if inp_size > self.max_size:
++                # INT8_AR_GUARD_R7: only tile-aligned payloads (multiple of 512 threads x 16
++                # elements) are safe; other sizes spin forever in the barrier.
++                return (
++                    _INT8_AR_ENABLED
++                    and self.world_size in _INT8_AR_SUPPORTED_WORLD
++                    and inp.element_size() * 256 <= inp_size <= 2 * 8192 * 6144
++                    and inp.numel() % 256 == 0  # INT8_AR_TAIL_KERNEL: any size is safe now
++                )
++            # for 4 or more non NVLink-capable GPUs, custom allreduce provides
++            # little performance improvement over NCCL.
++            if not _is_hip:
++                if True:
++                    return inp_size <= self.max_size
++                return False
+ 
+-        return False
++            if _is_hip:
++                if self.use_amd_deterministic_impl:
++                    return True
++                if self.full_nvlink:
++                    return inp_size <= self.max_size
++                return False
+ 
++            return False
++
+     def _all_reduce_impl(self, inp: torch.Tensor, registered: bool):
+         out = torch.empty_like(inp)
+         if not _is_hip:  # CUDA-like
+@@ -339,28 +599,193 @@
+                 flat_out[beg : beg + chunk],
+             )
+ 
+-    def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
+-        """The main allreduce API that provides support for cuda graph."""
+-        # When custom allreduce is disabled, this will be None.
+-        if self.disabled or not self.should_custom_ar(input):
+-            return None
+-        if self._IS_CAPTURING:
+-            if torch.cuda.is_current_stream_capturing():
+-                return self._all_reduce_impl(input, registered=not self.tms_cudagraph)
++    if _mi_hy4:
++        def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
++            """The main allreduce API that provides support for cuda graph."""
++            # When custom allreduce is disabled, this will be None.
++            if self.disabled or not self.should_custom_ar(input):
++                return None
++            if self._IS_CAPTURING:
++                if torch.cuda.is_current_stream_capturing():
++                    return self._all_reduce_impl(input, registered=not self.tms_cudagraph)
++                else:
++                    # Could be warmup OR piecewise cuda graph split op execution.
++                    # In piecewise cuda graph, split ops run eagerly outside the graph
++                    # but _IS_CAPTURING is still True. We need to do real all-reduce.
++                    if is_in_tc_piecewise_cuda_graph():
++                        # Split op execution - do real all-reduce
++                        return self._all_reduce_impl(input, registered=False)
++                    else:
++                        # True warmup - mimic the allocation pattern since custom
++                        # allreduce is out-of-place.
++                        return torch.zeros_like(input)
+             else:
+-                # Could be warmup OR piecewise cuda graph split op execution.
+-                # In piecewise cuda graph, split ops run eagerly outside the graph
+-                # but _IS_CAPTURING is still True. We need to do real all-reduce.
+-                if is_in_tc_piecewise_cuda_graph():
+-                    # Split op execution - do real all-reduce
+-                    return self._all_reduce_impl(input, registered=False)
++                return self._all_reduce_impl(input, registered=False)
++    else:
++        def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
++            """The main allreduce API that provides support for cuda graph."""
++            # When custom allreduce is disabled, this will be None.
++            if self.disabled or not self.should_custom_ar(input):
++                return None
++            # INT8_AR_QUANT_HOOK
++            _ib = input.numel() * input.element_size()
++            if _ib > self.max_size:
++                return self._int8_all_reduce_path(input)
++            if self._IS_CAPTURING:
++                if torch.cuda.is_current_stream_capturing():
++                    return self._all_reduce_impl(input, registered=not self.tms_cudagraph)
+                 else:
+-                    # True warmup - mimic the allocation pattern since custom
+-                    # allreduce is out-of-place.
+-                    return torch.zeros_like(input)
+-        else:
+-            return self._all_reduce_impl(input, registered=False)
++                    # Could be warmup OR piecewise cuda graph split op execution.
++                    # In piecewise cuda graph, split ops run eagerly outside the graph
++                    # but _IS_CAPTURING is still True. We need to do real all-reduce.
++                    if is_in_tc_piecewise_cuda_graph():
++                        # Split op execution - do real all-reduce
++                        return self._all_reduce_impl(input, registered=False)
++                    else:
++                        # True warmup - mimic the allocation pattern since custom
++                        # allreduce is out-of-place.
++                        return torch.zeros_like(input)
++            else:
++                return self._all_reduce_impl(input, registered=False)
+ 
++    if not _mi_hy4:
++        def try_int8_all_reduce(self, inp: torch.Tensor):
++            """INT8_AR_QUANT_HOOK_R6: int8 quantized 2-stage AR entry for large payloads.
++
++        Returns None when not applicable so the caller can run its normal path.
++        Safe to call from any rank-synchronous code path (never during capture).
++        """
++            # Deliberately not gated on self.disabled: the piecewise-graph runner
++            # flips that flag while split ops still run eagerly; the quant kernel is a
++            # self-contained launch that does not use CAR's buffers.
++            #
++            # But a communicator that returned early from __init__ (custom allreduce
++            # unavailable for this group) never set world_size, and the DSV4.1 line
++            # does hand such an object to this hook. Read it defensively: an
++            # uninitialised communicator is not a candidate for this fast path.
++            if not _INT8_AR_ENABLED:
++                return None
++            if getattr(self, "world_size", None) not in _INT8_AR_SUPPORTED_WORLD:
++                return None
++            # INT8_ALL_REDUCE_DIAG: report the first calls (sizes/reasons) once per process
++            _d = getattr(self, "_int8_ar_diag_n", 0)
++            self._int8_ar_diag_n = _d + 1
++            _report = _d < 6
++            try:
++                if inp.dtype != torch.bfloat16 or inp.dim() != 2:
++                    if _report:
++                        logger.warning("INT8_ALL_REDUCE_DIAG#%d dtype=%s dim=%d -> reject" % (_d, inp.dtype, inp.dim()))
++                    return None
++                _bytes = inp.numel() * inp.element_size()
++                if _report:
++                    logger.warning(
++                        "INT8_ALL_REDUCE_DIAG#%d bytes=%d shape=%s min=%d max=%d -> %s"
++                        % (_d, _bytes, tuple(inp.shape), _INT8_AR_MIN_BYTES, _INT8_AR_MAX_BYTES,
++                           "candidate" if _INT8_AR_MIN_BYTES <= _bytes <= _INT8_AR_MAX_BYTES else "size-reject")
++                    )
++                if not inp.is_contiguous():
++                    return None
++                n = inp.numel()
++                bytes_ = n * inp.element_size()
++                if bytes_ < _INT8_AR_MIN_BYTES or bytes_ > _INT8_AR_MAX_BYTES:
++                    return None
++                if n % 256 != 0:  # INT8_AR_TAIL_KERNEL: only vector alignment required
++                    return None
++                if torch.cuda.is_current_stream_capturing():
++                    return None
++                st = getattr(self, "_int8_ar", None)
++                if st is None:
++                    from sglang.srt.distributed.parallel_state import get_tp_group
++                    from .int8_all_reduce import Int8AllReduce
++
++                    t0 = time.time()
++                    self._int8_ar = Int8AllReduce(
++                        get_tp_group().device_group,
++                        inp.device,
++                        max_tokens=_INT8_AR_MAX_TOKENS,
++                        hidden=inp.shape[-1],
++                    )
++                    logger.warning(
++                        "INT8_ALL_REDUCE_INIT ok hidden=%d max_tokens=%d in %.2fs"
++                        % (inp.shape[-1], _INT8_AR_MAX_TOKENS, time.time() - t0)
++                    )
++                    st = self._int8_ar
++            except Exception as e:  # noqa: BLE001
++                logger.error("INT8 all-reduce unavailable, falling back to NCCL: %r" % (e,))
++                self._int8_ar = False
++                return None
++            if st is False:
++                return None
++            if not st.eligible(inp):
++                if not getattr(self, "_int8_ar_inelig_logged", False):
++                    self._int8_ar_inelig_logged = True
++                    logger.warning(
++                        "INT8_ALL_REDUCE_INELIGIBLE shape=%s dtype=%s contig=%s"
++                        % (tuple(inp.shape), inp.dtype, inp.is_contiguous())
++                    )
++                return None
++            _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1"
++            if _tr:
++                logger.warning(
++                    "INT8_ALL_REDUCE_T_CLASS_LAUNCH n=%d bytes=%d cap=%s pw=%s rank=%s"
++                    % (n, bytes_, _int8_ar_cap(), _int8_ar_piecewise(), getattr(st, "rank", -1))
++                )
++            t0 = time.time()
++            try:
++                out = st.run(inp)
++            except Exception as e:  # noqa: BLE001
++                logger.error("INT8 all-reduce kernel rejected the payload (%r), falling back" % (e,))
++                return None
++            if _tr:
++                logger.warning("INT8_ALL_REDUCE_T_CLASS_DONE n=%d" % n)
++            if not getattr(self, "_int8_ar_first_run", False):
++                self._int8_ar_first_run = True
++                logger.warning(
++                    "INT8_ALL_REDUCE_FIRST_RUN n=%d bytes=%d wall=%.1fms"
++                    % (n, bytes_, 1000 * (time.time() - t0))
++                )
++            return out
++
++        def _int8_all_reduce_path(self, inp: torch.Tensor) -> torch.Tensor:
++            """int8 quantized 2-stage AR for payloads larger than the CAR buffer (INT8_AR_QUANT_HOOK)."""
++            st = getattr(self, "_int8_ar", None)
++            if st is None:
++                try:
++                    from sglang.srt.distributed.parallel_state import get_tp_group
++                    from .int8_all_reduce import Int8AllReduce
++
++                    if torch.cuda.is_current_stream_capturing():
++                        raise RuntimeError("refusing to init during graph capture")
++                    self._int8_ar = Int8AllReduce(get_tp_group().device_group, inp.device)
++                    st = self._int8_ar
++                except Exception as e:  # noqa: BLE001
++                    logger.error(f"INT8 all-reduce unavailable, falling back to NCCL: {e!r}")
++                    self._int8_ar = False
++                    st = False
++            if st is False:
++                return _int8_ar_nccl_fallback(inp, "no-quant-ar")
++            try:
++                _ok = st.eligible(inp)
++            except Exception as e:  # noqa: BLE001  (eligible() raises on a shape mismatch)
++                self._int8_ar = False  # sticky: this shape contract will not fix itself
++                return _int8_ar_nccl_fallback(inp, "eligible-raised %r" % (e,))
++            if not _ok:  # INT8_AR_TAIL_KERNEL: fall back only if the kernel cannot take it
++                return _int8_ar_nccl_fallback(inp, "ineligible")
++            _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1"
++            if _tr:
++                logger.warning(
++                    "INT8_ALL_REDUCE_T_QPATH_LAUNCH n=%d bytes=%d cap=%s pw=%s rank=%s"
++                    % (inp.numel(), inp.numel() * inp.element_size(), _int8_ar_cap(), _int8_ar_piecewise(),
++                       getattr(st, "rank", -1))
++                )
++            try:
++                _o = st.run(inp)
++            except Exception as e:  # noqa: BLE001
++                self._int8_ar = False  # sticky: a broken kernel stays broken
++                return _int8_ar_nccl_fallback(inp, "run-raised %r" % (e,))
++            if _tr:
++                logger.warning("INT8_ALL_REDUCE_T_QPATH_DONE n=%d" % inp.numel())
++            return _o
+     def close(self):
+         if not self.disabled and self._ptr:
+             if ops is not None:

@@ -1,0 +1,22 @@
+--- a/kernels/ops/layernorm/mhc.py
++++ b/kernels/ops/layernorm/mhc.py
+@@ -759,13 +759,13 @@
+             T.reduce_sum(sq_part4, sq_l)
+ 
++            # Keep the row coordinate explicit so TileLang can prove that
++            # parallel iterations write disjoint partials, including the tail.
+             for i in T.Parallel(token_block):
+-                t = px * token_block + i
+-                if t < num_tokens:
+-                    sqrsum_partial[bz, t] = sq_l[i]
++                if px * token_block + i < num_tokens:
++                    sqrsum_partial[bz, px * token_block + i] = sq_l[i]
+ 
+             for i, j in T.Parallel(token_block, 32):
+-                t = px * token_block + i
+-                if t < num_tokens:
+-                    out_partial[bz, t, j] = out_frag[i, j]
++                if px * token_block + i < num_tokens:
++                    out_partial[bz, px * token_block + i, j] = out_frag[i, j]
+ 
+             if ENABLE_PDL:

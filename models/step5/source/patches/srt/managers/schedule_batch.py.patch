@@ -1,0 +1,10 @@
+--- a/srt/managers/schedule_batch.py
++++ b/srt/managers/schedule_batch.py
+@@ -872,6 +872,7 @@
+ 
+         # Per-request count of accepted draft tokens (excludes the bonus token).
+         self.spec_num_correct_drafts = 0
++        self.spec_extra_proposals = 0
+ 
+         self.spec_num_block_accept_tokens = 0
+ 

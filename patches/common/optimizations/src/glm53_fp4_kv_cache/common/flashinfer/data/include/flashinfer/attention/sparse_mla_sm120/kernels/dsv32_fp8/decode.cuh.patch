@@ -1,0 +1,65 @@
+--- a/data/include/flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/decode.cuh
++++ b/data/include/flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/decode.cuh
+@@ -11,6 +11,7 @@
+ #include "../../arch/matrix_memory.cuh"
+ #include "../../arch/mma_sm120.cuh"
+ #include "../../common/d2_load_b.cuh"
++#include "../../common/glm_fp4_staging.cuh"
+ #include "../../common/zero_row.cuh"
+ #include "../../compute/online_softmax.cuh"
+ #include "../../compute/q_stage.cuh"
+@@ -79,6 +80,7 @@
+   // INLINE: bulk covers nope + scales together (528 B), rope follows at
+   // gmem offset KV_ROPE_GMEM_OFFSET=528 with 128 B/entry.
+   constexpr int KV_ROPE_OFFSET = KV::KV_ROPE_GMEM_OFFSET;  // 528
++  const bool packed_fp4 = MT == ModelType::GLM_NSA && stride_kv_row == GLM_FP4_ROW_BYTES;
+   const int pbs = int(uint32_t(page_divisor));
+   const size_t page_gap_bytes = stride_kv_block - size_t(pbs) * stride_kv_row;
+   // Heads actually populated per CTA tile. NUM_HEADS == 0 selects the
+@@ -167,8 +169,6 @@
+   // Per entry: NoPE+scales together (528 B) → sm_kv_fp8; RoPE (128 B) → sm_kv_rope.
+   constexpr uint32_t V2_BULK_NOPESC_BYTES = (uint32_t)KV_SMEM_STRIDE;         // 528
+   constexpr uint32_t V2_BULK_ROPE_BYTES = (uint32_t)D_ROPE_C * sizeof(bf16);  // 128
+-  constexpr uint32_t V2_BULK_TX_BYTES =
+-      (uint32_t)DSV32_BI * (V2_BULK_NOPESC_BYTES + V2_BULK_ROPE_BYTES);
+ 
+   // IO gather: expect_tx + bulks. No scalar scale phase — scales travel
+   // inside the NoPE+scales bulk.
+@@ -178,8 +178,11 @@
+     uint8_t* kv_fp8_dst = sm.kv_fp8(buf);
+     bf16* kv_rope_dst = sm.kv_rope(buf);
+ 
++    const uint32_t payload_bytes = packed_fp4 ? GLM_FP4_ROPE_OFFSET : V2_BULK_NOPESC_BYTES;
++    const uint32_t rope_offset = packed_fp4 ? GLM_FP4_ROPE_OFFSET : KV_ROPE_OFFSET;
+     if (lane == 0) {
+-      pipeline::BulkReady::expect(sm.mbar_full(buf), V2_BULK_TX_BYTES);
++      pipeline::BulkReady::expect(sm.mbar_full(buf),
++                                  DSV32_BI * (payload_bytes + V2_BULK_ROPE_BYTES));
+     }
+ 
+ #pragma unroll
+@@ -198,11 +201,11 @@
+       const uint8_t* data_base = idx_raw >= 0 ? KV_cache + offset : sparse_mla_zero_row;
+       // Bulk 1: NoPE + INLINE scales (528 B) → sm_kv_fp8 slot.
+       cp_async_bulk_g2s(kv_fp8_dst + (size_t)entry_idx * KV_SMEM_STRIDE, data_base,
+-                        V2_BULK_NOPESC_BYTES, sm.mbar_full(buf));
++                        payload_bytes, sm.mbar_full(buf));
+       // Bulk 2: RoPE (128 B) → sm_kv_rope slot. NoPE models issue no rope bulk;
+       // the expect-tx accounting shrinks with V2_BULK_ROPE_BYTES automatically.
+       if constexpr (D_ROPE_C > 0) {
+-        cp_async_bulk_g2s(kv_rope_dst + (size_t)entry_idx * D_ROPE_C, data_base + KV_ROPE_OFFSET,
++        cp_async_bulk_g2s(kv_rope_dst + (size_t)entry_idx * D_ROPE_C, data_base + rope_offset,
+                           V2_BULK_ROPE_BYTES, sm.mbar_full(buf));
+       }
+     }
+@@ -252,6 +255,10 @@
+ 
+     uint8_t* sm_kv_fp8 = sm.kv_fp8(buf);
+     bf16* sm_kv_rope = sm.kv_rope(buf);
++    if (packed_fp4) {
++      expand_glm_fp4_rows<DSV32_BI, DSV32_MATH_THREADS, KV_SMEM_STRIDE>(sm_kv_fp8, threadIdx.x);
++      bar_sync_t<DSV32_MATH_BARRIER, DSV32_MATH_THREADS>();
++    }
+ 
+     // ── Stage 2 QK ────────────────────────────────────────────
+     // K-side scales are inline at byte offset D_NOPE..D_NOPE+SCALE_BYTES_PER_TOKEN

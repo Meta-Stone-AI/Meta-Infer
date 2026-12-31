@@ -1,0 +1,11 @@
+--- a/sglang/srt/disaggregation/mooncake/peer_info.py
++++ b/sglang/srt/disaggregation/mooncake/peer_info.py
+@@ -54,6 +54,8 @@
+     requires_dcp_relayout: bool = False
+     dcp_token_item_lens: Optional[List[int]] = None
+     dst_draft_rows_dcp_collapsed: bool = False
++    # None means legacy/tv1 cannot declare the target index-K layout.
++    dst_dsa_index_k_sharded: Optional[bool] = None
+     dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
+     staging_base_ptr: int = 0
+     staging_total_size: int = 0

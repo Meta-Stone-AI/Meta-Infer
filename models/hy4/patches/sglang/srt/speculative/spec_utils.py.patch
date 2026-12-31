@@ -1,0 +1,91 @@
+--- a/srt/speculative/spec_utils.py
++++ b/srt/speculative/spec_utils.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import contextlib
+ import logging
+@@ -1455,33 +1456,60 @@
+     )
+ 
+ 
+-def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
+-    """eagle/ngram share a stateless free function; dflash keeps stateful
++if _mi_hy4:
++    def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
++        """eagle/ngram share a stateless free function; dflash keeps stateful
+     prep on its draft input -- the dispatcher routes.
+     """
+-    if (
+-        get_exec().mamba.enable_mamba_extra_buffer_lazy
+-        and batch.token_to_kv_pool_allocator.state.tracks_decode_state
+-    ):
+-        # Scheduler phase (outside forward isolation).
+-        batch.mamba_lazy_spec_prepare(
+-            mamba_track_grid(batch.tree_cache.page_size),
+-            max_speculative_num_draft_tokens(),
+-        )
+-    if batch.spec_algorithm.is_dflash_family():
+-        batch.spec_info.prepare_for_decode(batch)
+-    elif batch.spec_algorithm.is_uno():
+-        from sglang.srt.speculative.uno_info import UnoDraftInput
+-
+-        if not isinstance(batch.spec_info, UnoDraftInput):
+-            raise RuntimeError("UNO decode preparation requires UnoDraftInput")
+-        batch.spec_info.prepare_for_decode(batch)
+-    else:
+-        from sglang.srt.speculative.eagle_utils import eagle_prepare_for_decode
++        if (
++            get_exec().mamba.enable_mamba_extra_buffer_lazy
++            and batch.token_to_kv_pool_allocator.state.tracks_decode_state
++        ):
++            # Scheduler phase (outside forward isolation).
++            batch.mamba_lazy_spec_prepare(
++                mamba_track_grid(batch.tree_cache.page_size),
++                max_speculative_num_draft_tokens(),
++            )
++        if batch.spec_algorithm.uses_block_verify():
++            batch.spec_info.prepare_for_decode(batch)
++        elif batch.spec_algorithm.is_uno():
++            from sglang.srt.speculative.uno_info import UnoDraftInput
+ 
+-        eagle_prepare_for_decode(batch)
++            if not isinstance(batch.spec_info, UnoDraftInput):
++                raise RuntimeError("UNO decode preparation requires UnoDraftInput")
++            batch.spec_info.prepare_for_decode(batch)
++        else:
++            from sglang.srt.speculative.eagle_utils import eagle_prepare_for_decode
+ 
++            eagle_prepare_for_decode(batch)
++else:
++    def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
++        """eagle/ngram share a stateless free function; dflash keeps stateful
++    prep on its draft input -- the dispatcher routes.
++    """
++        if (
++            get_exec().mamba.enable_mamba_extra_buffer_lazy
++            and batch.token_to_kv_pool_allocator.state.tracks_decode_state
++        ):
++            # Scheduler phase (outside forward isolation).
++            batch.mamba_lazy_spec_prepare(
++                mamba_track_grid(batch.tree_cache.page_size),
++                max_speculative_num_draft_tokens(),
++            )
++        if batch.spec_algorithm.is_dflash_family():
++            batch.spec_info.prepare_for_decode(batch)
++        elif batch.spec_algorithm.is_uno():
++            from sglang.srt.speculative.uno_info import UnoDraftInput
+ 
++            if not isinstance(batch.spec_info, UnoDraftInput):
++                raise RuntimeError("UNO decode preparation requires UnoDraftInput")
++            batch.spec_info.prepare_for_decode(batch)
++        else:
++            from sglang.srt.speculative.eagle_utils import eagle_prepare_for_decode
++
++            eagle_prepare_for_decode(batch)
++
++
+ def get_plan_stream(
+     device: str,
+ ) -> Tuple[Any, contextlib.AbstractContextManager]:

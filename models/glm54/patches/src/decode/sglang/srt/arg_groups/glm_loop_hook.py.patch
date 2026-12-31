@@ -1,0 +1,173 @@
+--- a/sglang/srt/arg_groups/glm_loop_hook.py
++++ b/sglang/srt/arg_groups/glm_loop_hook.py
+@@ -185,11 +185,17 @@
+     the cycles share one set of parameters, and a later cycle's attention
+     reads two cache banks of the same batch.
+     """
+-    from sglang.srt.configs.glm_loop import is_glm_loop_config
++    from sglang.srt.configs.glm_loop import (
++        is_glm_loop_config,
++        resolve_glm_loop_layout,
++        resolve_glm_loop_pipeline_cuts,
++    )
++    from sglang.srt.distributed.utils import get_pp_layer_partition
+ 
+     if not is_glm_loop_config(hf_config):
+         return
+     text_config = getattr(hf_config, "text_config", hf_config)
++    loop_layout = resolve_glm_loop_layout(hf_config)
+     cfg = resolving_view(server_args)
+     # An encoder-only server runs the vision tower alone; the loop region and
+     # its attention backends never execute there.
+@@ -214,17 +220,30 @@
+     if cfg.pp_stage_tp_sizes:
+         _validate_stage_cp_sizes(cfg, reject)
+         _validate_stage_ep_sizes(cfg, reject)
+-        if cfg.pp_size != 3:
++        if cfg.pp_size not in (3, 4):
+             reject(
+                 "--pipeline-parallel-size",
+                 cfg.pp_size,
+-                "use one stage each for prelude, loop and coda",
+-            )
++                "use PP3 for prelude/loop/coda, or PP4 with one extra cut outside the complete loop region",
++            )
++        partition = get_pp_layer_partition(cfg.pp_size)
++        try:
++            cuts = resolve_glm_loop_pipeline_cuts(loop_layout, cfg.pp_size, partition)
++        except ValueError as exc:
++            reject("SGLANG_PP_LAYER_PARTITION", partition, str(exc))
++        if cfg.pp_stage_cp_sizes:
++            loop_stage = cuts.index(loop_layout.first_coda_slot) - 1
++            if any(size != 1 for stage, size in enumerate(cfg.pp_stage_cp_sizes) if stage != loop_stage):
++                reject(
++                    "--pp-stage-cp-sizes",
++                    cfg.pp_stage_cp_sizes,
++                    f"only loop stage {loop_stage} shards queries; every prelude/coda stage must use CP1",
++                )
+         if not text_config.loop_prelude_layers or not text_config.loop_coda_layers:
+             reject(
+                 "--pp-stage-tp-sizes",
+                 cfg.pp_stage_tp_sizes,
+-                "each of the three pipeline stages requires at least one layer",
++                "each pipeline stage requires at least one layer",
+             )
+     elif cfg.pp_size != 1:
+         reject(
+@@ -241,11 +260,33 @@
+             "cycle-0 Top-K and damp state",
+         )
+     _validate_prefill_cp(cfg, reject)
+-    if cfg.dcp_size > 1:
++    if cfg.dcp_size > 1 and (
++        cfg.dcp_size not in (4, 8)
++        or cfg.disaggregation_mode == "prefill"
++        or cfg.attention_backend != "dsa"
++        or cfg.dsa_prefill_backend != "flashmla_sparse"
++        or cfg.dsa_decode_backend != "flashmla_sparse"
++        or cfg.kv_cache_dtype
++        not in (
++            "bf16",
++            "bfloat16",
++            "fp8_e4m3",
++            (
++                "nvfp4"
++                if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++                else "fp4_mx_block16"
++            ),
++        )
++        or not cfg.disable_hybrid_swa_memory
++        or cfg.enable_hisparse
++        or cfg.enable_unified_memory
++    ):
+         reject(
+             "--dcp-size",
+             cfg.dcp_size,
+-            "the dual-bank read requires both KV banks on the same attention rank",
++            "the implemented dual-bank DCP port requires DCP4 or DCP8, BF16 or packed FP8/MXFP4 KV, "
++            "flashmla_sparse for both DSA phases, full-pool window storage, "
++            "no HiSparse/unified memory, and DCP1 prefill ranks",
+         )
+     if cfg.cpu_offload_gb > 0:
+         reject(
+@@ -262,7 +303,31 @@
+             "loop region's boundaries",
+         )
+ 
+-    fp4 = cfg.kv_cache_dtype == "fp4_mx_block16"
++    fp4 = cfg.kv_cache_dtype == (
++        "nvfp4"
++        if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++        else "fp4_mx_block16"
++    )
++    if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1":
++        from sglang.kernels.ops.kvcache.dsa_fp4 import DSA_FP4_ROW_BYTES
++
++        if not (
++            fp4
++            and DSA_FP4_ROW_BYTES == 416
++            and get_platform().is_sm120
++            and cfg.speculative_draft_kv_cache_dtype in (None, "nvfp4")
++            and cfg.disaggregation_transfer_backend == "mooncake"
++            and cfg.disable_hybrid_swa_memory
++            and (
++                (cfg.disaggregation_mode == "prefill" and cfg.dcp_size == 1)
++                or (cfg.disaggregation_mode == "decode" and cfg.dcp_size == 4)
++            )
++        ):
++            reject(
++                "--kv-cache-dtype",
++                cfg.kv_cache_dtype,
++                "GLM54 NVFP4 requires uniform 416B target + draft, SM120, full pool, Mooncake P1/D4",
++            )
+     if fp4:
+         _validate_fp4_kv(cfg, text_config, reject)
+ 
+@@ -399,13 +464,34 @@
+     """The packed rows flashmla_sparse dequantizes are read on the
+     static pool of one server; the paths that move or re-address rows are not
+     wired to them."""
++    # This port keeps every CP rank's complete, static cache in logical
++    # token order. Mooncake negotiates packed bytes per token on both ends.
++    packed_pd = (
++        cfg.kv_cache_dtype
++        in (
++            "fp8_e4m3",
++            (
++                "nvfp4"
++                if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++                else "fp4_mx_block16"
++            ),
++        )
++        and cfg.dsa_decode_backend == cfg.dsa_prefill_backend == "flashmla_sparse"
++        and cfg.disable_hybrid_swa_memory
++        and cfg.disaggregation_transfer_backend == "mooncake"
++        and (
++            (cfg.disaggregation_mode == "prefill" and cfg.dcp_size == 1)
++            or (cfg.disaggregation_mode == "decode" and cfg.dcp_size in (4, 8))
++        )
++    )
++    allow_prefill_cp = allow_prefill_cp or (
++        packed_pd and cfg.disaggregation_mode == "prefill" and cfg.cp_strategy == "interleave"
++    )
+     for flag, value, requirement in (
+         (
+             "--enable-prefill-cp",
+-            cfg.enable_prefill_cp
+-            and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
+-            "a CP rank's ragged rows are not the batch's, which the "
+-            "dequantized banks index",
++            cfg.enable_prefill_cp and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
++            "a CP rank's ragged rows are not the batch's, which the dequantized banks index",
+         ),
+         (
+             "--enable-unified-memory",
+@@ -419,7 +505,7 @@
+         ),
+         (
+             "--disaggregation-mode",
+-            None if cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
++            None if packed_pd or cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
+             "KV transfer is not validated for these packed window rows",
+         ),
+     ):

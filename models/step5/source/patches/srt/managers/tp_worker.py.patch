@@ -1,0 +1,21 @@
+--- a/srt/managers/tp_worker.py
++++ b/srt/managers/tp_worker.py
+@@ -358,6 +358,8 @@
+         # Sync random seed across TP workers.
+         # Elastic joiners and last-stage-only draft workers cannot enter the WORLD
+         # broadcast, so they reuse the target's already-broadcast seed.
++        from mi_runtime import MODEL as _worker_model
++        _step5_pp = _worker_model == "step5"
+         if random_seed is not None:
+             self.random_seed = random_seed
+         elif get_exec().moe.is_ep_joiner:
+@@ -365,7 +367,8 @@
+         elif (
+             envs.SGLANG_ENABLE_PP_SPEC.get()
+             and is_draft_worker
+-            and get_parallel().pp_size > 1
++            and (get_parallel().pp_size > 1 or
++                 (self.server_args.pp_size > 1 and _step5_pp))
+         ):
+             # PP+spec: the draft worker exists only on the last PP stage, so a
+             # world-group broadcast here would deadlock (first-stage ranks never

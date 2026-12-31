@@ -1,0 +1,37 @@
+--- a/srt/layers/layer_boundary/residual/access.py
++++ b/srt/layers/layer_boundary/residual/access.py
+@@ -63,6 +63,34 @@
+     """Receive the layer-stack state without reducing a declared partial sum.
+     MHC carries its written streams in hidden_states; ordinary layers receive
+     a separate residual tensor."""
++    from mi_runtime import MODEL, ROLE
++    if MODEL == "step5" and ROLE == "prefill":
++        packed = tensors.tensors.get("step5_hidden_residual")
++        if packed is not None:
++            hidden_states, residual = packed.chunk(2, dim=0)
++            return hidden_states, residual
++        if residual_in_hidden:
++            residual = None
++        elif allow_missing_residual:
++            residual = tensors.tensors.get("residual")
++        else:
++            residual = tensors["residual"]
++        hidden_states = tensors["hidden_states"]
++        if "hidden_states_scale" in tensors.tensors:
++            from sglang.srt.layers.attention.step5.cp_transport import (
++                dequantize_fp8_tensor,
++            )
++
++            hidden_states = dequantize_fp8_tensor(
++                hidden_states, tensors["hidden_states_scale"]
++            )
++        if residual is not None and "residual_scale" in tensors.tensors:
++            from sglang.srt.layers.attention.step5.cp_transport import (
++                dequantize_fp8_tensor,
++            )
++
++            residual = dequantize_fp8_tensor(residual, tensors["residual_scale"])
++        return hidden_states, residual
+     if residual_in_hidden:
+         residual = None
+     elif allow_missing_residual:

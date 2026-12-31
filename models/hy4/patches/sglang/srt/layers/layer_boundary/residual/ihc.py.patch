@@ -1,0 +1,38 @@
+--- a/srt/layers/layer_boundary/residual/ihc.py
++++ b/srt/layers/layer_boundary/residual/ihc.py
+@@ -12,12 +12,15 @@
+ # limitations under the License.
+ # ==============================================================================
+ """Gated hyper-connection residual streams."""
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from dataclasses import dataclass
+ from typing import Callable, Optional
+ 
+ import torch
+ 
++if _mi_hy4:
++    from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
+ from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
+ from sglang.srt.runtime_context import get_parallel
+ 
+@@ -97,7 +100,19 @@
+             ffn_update=_FfnUpdate(self),
+         )
+ 
++    if _mi_hy4:
++        @staticmethod
++        def facts() -> LayerResidualOps:
++            """What residual_ops() declares (see facts_of), for a layer that is not
++        built: its reads and updates carry only class constants."""
++            return LayerResidualOps(
++                attn_readout=ReadFacts.of(_AttnReadout),
++                attn_update=UpdateFacts.of(_AttnUpdate),
++                ffn_readout=ReadFacts.of(_FfnReadout),
++                ffn_update=UpdateFacts.of(_FfnUpdate),
++            )
+ 
++
+ class _AttnReadout:
+     """The gated mix of the streams and the input norm, from streams that
+     already hold the previous layer's output: an iHC layer takes its input

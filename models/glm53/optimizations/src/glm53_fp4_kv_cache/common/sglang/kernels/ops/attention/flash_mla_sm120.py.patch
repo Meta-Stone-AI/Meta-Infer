@@ -1,0 +1,15 @@
+--- a/kernels/ops/attention/flash_mla_sm120.py
++++ b/kernels/ops/attention/flash_mla_sm120.py
+@@ -698,9 +698,11 @@
+     is_glm_sm12_fp8 = (
+         model_arch in _GLM_DSA_MODEL_ARCHS
+         and device_sm_major == 12
+-        and kv_cache_dtype == torch.float8_e4m3fn
++        and kv_cache_dtype in (torch.float8_e4m3fn, torch.uint8)
+         and not _is_hip
+     )
++    if kv_cache_dtype == torch.uint8 and selected != {"flashinfer_sparse_mla"}:
++        raise ValueError("packed GLM FP4 requires flashinfer_sparse_mla for both phases")
+     if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
+         raise ValueError(
+             "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "

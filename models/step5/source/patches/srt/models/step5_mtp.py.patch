@@ -1,0 +1,91 @@
+--- a/srt/models/step5_mtp.py
++++ b/srt/models/step5_mtp.py
+@@ -29,7 +29,7 @@
+     Step5ForCausalLM,
+ )
+ from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+-from sglang.srt.utils import add_prefix
++from sglang.srt.layers.utils.common import add_prefix
+ 
+ 
+ class Step5DraftModel(nn.Module):
+@@ -52,12 +52,21 @@
+         super().__init__()
+         parallel = get_parallel()
+         if (
+-            parallel.tp_size,
+-            parallel.attn_dp_size,
+-            parallel.attn_tp_size,
+-        ) not in ((4, 1, 4), (8, 1, 8), (8, 2, 4)) or parallel.pp_size != 1:
+-            raise ValueError("Step5 draft requires TP4, TP8, or DP2/TP4 with PP1")
+-        use_dp_attention_reduce = parallel.attn_dp_size > 1
++            (
++                parallel.tp_size,
++                parallel.attn_dp_size,
++                parallel.attn_tp_size,
++            )
++            not in ((4, 1, 4), (8, 1, 8), (8, 2, 4), (4, 1, 1))
++            or parallel.pp_size not in (1, 2)
++            or (parallel.attn_tp_size == 1 and parallel.attn_cp_size != 4)
++        ):
++            raise ValueError(
++                "Step5 draft requires TP4, TP8, DP2/TP4, or TP4/CP4 with PP1/PP2"
++            )
++        use_dp_attention_reduce = (
++            parallel.attn_dp_size > 1 or parallel.attn_cp_size > 1
++        )
+         if (
+             config.num_hidden_layers,
+             config.num_nextn_predict_layers,
+@@ -122,6 +131,7 @@
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
+         input_embeds: torch.Tensor | None = None,
++        step5_defer_capture_fp32: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         if forward_batch.spec_info is None:
+             raise ValueError("Step5 draft requires previous-depth hidden states")
+@@ -156,7 +166,12 @@
+         forward_batch.residual_stream = None
+         hidden_states = hidden_states + residual
+         normalized = self.norm(hidden_states)
+-        return normalized, hidden_states.float()
++        capture_before = (
++            (hidden_states if step5_defer_capture_fp32 else hidden_states.float())
++            if forward_batch.capture_hidden_mode.need_capture()
++            else None
++        )
++        return normalized, capture_before
+ 
+ 
+ class Step5MTP(nn.Module):
+@@ -178,6 +193,7 @@
+         ):
+             raise ValueError("Step5 draft requires a resolved effective vocabulary")
+         self.config = config
++        self.pp_group = get_parallel().pp_group
+         self.checkpoint_path = (
+             get_spec().speculative_draft_model_path or get_model().model_path
+         )
+@@ -309,6 +325,21 @@
+             raise ValueError(
+                 f"Step5 draft is missing {len(missing)} weights: {sorted(missing)}"
+             )
++        import os
++        if os.environ.get("METAINFER_STEP5_ENABLE_FP8_DENSE_LINEAR", "0") == "1":
++            from sglang.srt.layers.attention.step5.online_fp8_linear import (
++                convert_linear_to_online_fp8,
++                wrap_nn_linear_to_online_fp8,
++            )
++            layer = self.model.mtp_block
++            for mod in (
++                layer.self_attn.qkv_proj,
++                layer.self_attn.o_proj,
++                layer.mlp.gate_up_proj,
++                layer.mlp.down_proj,
++            ):
++                convert_linear_to_online_fp8(mod)
++            self.model.eh_proj, _ = wrap_nn_linear_to_online_fp8(self.model.eh_proj)
+         return seen
+ 
+     @torch.no_grad()

@@ -1,0 +1,11 @@
+--- a/schedule_policy.py
++++ b/schedule_policy.py
+@@ -2337,3 +2337,8 @@
+         self.running_batch.filter_batch(keep_indices=keep_indices)
+         self.preempt_list.extend(preemptible_reqs)
+         return True
++
++import sys as _metainfer_hot_whole_sys
++_metainfer_hot_whole_sys.path.insert(0,"/opt/meta-infer/glm_flash")
++from hot_whole_suffix import install as _metainfer_hot_whole_install
++_metainfer_hot_whole_install(globals())

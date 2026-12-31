@@ -1,0 +1,268 @@
+--- a/srt/disaggregation/common/dcp_pack.py
++++ b/srt/disaggregation/common/dcp_pack.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ from typing import List, Optional, Sequence, Tuple
+@@ -14,6 +15,62 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++if not _mi_hy4:
++    import os
++
++
++    _PACK_PINNED_METADATA = os.environ.get("METAINFER_GLM53_ENABLE_DCP_PACK_PINNED_METADATA", "0") == "1"
++
++
++    class _DCPPinnedPackWorkspace:
++        """One reusable metadata allocation for one native staging buffer/worker."""
++
++        def __init__(self, device, stream, rows, layers):
++            self.device = torch.device(device)
++            self.stream_id = stream.cuda_stream
++            self.row_capacity = ((rows + 63) // 64) * 64
++            self.layer_capacity = ((layers + 3) // 4) * 4
++            self.rows_host = torch.empty(self.row_capacity, dtype=torch.int64, device="cpu", pin_memory=True)
++            self.rows_array = self.rows_host.numpy()
++            self.rows_gpu = torch.empty(self.row_capacity, dtype=torch.int64, device=self.device)
++            self.metadata_host = torch.empty(4 * self.layer_capacity, dtype=torch.int64, device="cpu", pin_memory=True)
++            self.metadata_array = self.metadata_host.numpy()
++            self.metadata_gpu = torch.empty(4 * self.layer_capacity, dtype=torch.int64, device=self.device)
++
++        def copy_rows(self, indices):
++            n = int(indices.size)
++            np.copyto(self.rows_array[:n], indices, casting="unsafe")
++            rows = self.rows_gpu[:n]
++            rows.copy_(self.rows_host[:n], non_blocking=True)
++            return rows
++
++        def copy_metadata(self, metadata, device):
++            if device != self.device or len(metadata) > self.metadata_host.numel():
++                raise ValueError("DCP metadata workspace device/capacity mismatch")
++            n = len(metadata)
++            self.metadata_array[:n] = metadata
++            table = self.metadata_gpu[:n]
++            table.copy_(self.metadata_host[:n], non_blocking=True)
++            return table
++
++
++    def _get_dcp_pinned_pack_workspace(buffer, stream, rows, layers):
++        workspace = getattr(buffer, "_dcp_pinned_pack_workspace", None)
++        if (
++            workspace is None
++            or workspace.device != buffer.device
++            or workspace.stream_id != stream.cuda_stream
++            or workspace.row_capacity < rows
++            or workspace.layer_capacity < layers
++        ):
++            # The native worker finishes its prior pack+RDMA use before reusing this
++            # staging buffer; no other worker shares this workspace.
++            workspace = _DCPPinnedPackWorkspace(buffer.device, stream, rows, layers)
++            buffer._dcp_pinned_pack_workspace = workspace
++        return workspace
++
++
++    _PACK_TRANSFER_STREAM = os.environ.get("METAINFER_GLM53_ENABLE_DCP_PACK_TRANSFER_STREAM") == "1"
+ def dcp_pack_buffer_bytes(
+     kv_item_lens: Sequence[int], page_size: int, max_tokens: int, dcp_size: int = 1
+ ) -> int:
+@@ -36,61 +93,146 @@
+     return dcp_size * rank_tokens * sum(token_item_lens)
+ 
+ 
+-def try_pack_dcp_src(
+-    *,
+-    pack_buffer: StagingBuffer,
+-    kv_data_ptrs: Sequence[int],
+-    src_token_indices: npt.NDArray[np.integer],
+-    token_item_lens: Sequence[int],
+-    src_token_item_lens: Optional[Sequence[int]] = None,
+-    pack_offset_bytes: int = 0,
+-    pack_capacity_bytes: Optional[int] = None,
+-) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
+-    if pack_offset_bytes < 0:
+-        raise ValueError(
+-            f"pack_offset_bytes must be non-negative, got {pack_offset_bytes}"
+-        )
+-    n = int(src_token_indices.size)
+-    if n == 0:
+-        empty = np.empty((0,), dtype=np.int64)
+-        return [], empty
+-    required = n * sum(int(item_len) for item_len in token_item_lens)
+-    required_end = pack_offset_bytes + required
+-    if (
+-        pack_capacity_bytes is not None and required > pack_capacity_bytes
+-    ) or not pack_buffer.fits(required_end):
+-        logger.warning(
+-            "PD DCP pack buffer too small for byte range [%s, %s) "
+-            "(have %s, region capacity %s); "
+-            "falling back to per-token RDMA",
+-            pack_offset_bytes,
+-            required_end,
+-            pack_buffer.get_size(),
+-            pack_capacity_bytes,
+-        )
+-        return None
++if _mi_hy4:
++    def try_pack_dcp_src(
++        *,
++        pack_buffer: StagingBuffer,
++        kv_data_ptrs: Sequence[int],
++        src_token_indices: npt.NDArray[np.integer],
++        token_item_lens: Sequence[int],
++        src_token_item_lens: Optional[Sequence[int]] = None,
++        pack_offset_bytes: int = 0,
++        pack_capacity_bytes: Optional[int] = None,
++    ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
++        if pack_offset_bytes < 0:
++            raise ValueError(
++                f"pack_offset_bytes must be non-negative, got {pack_offset_bytes}"
++            )
++        n = int(src_token_indices.size)
++        if n == 0:
++            empty = np.empty((0,), dtype=np.int64)
++            return [], empty
++        required = n * sum(int(item_len) for item_len in token_item_lens)
++        required_end = pack_offset_bytes + required
++        if (
++            pack_capacity_bytes is not None and required > pack_capacity_bytes
++        ) or not pack_buffer.fits(required_end):
++            logger.warning(
++                "PD DCP pack buffer too small for byte range [%s, %s) "
++                "(have %s, region capacity %s); "
++                "falling back to per-token RDMA",
++                pack_offset_bytes,
++                required_end,
++                pack_buffer.get_size(),
++                pack_capacity_bytes,
++            )
++            return None
+ 
+-    pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
+-    row_indices = torch.as_tensor(
+-        src_token_indices, device=pack.device, dtype=torch.int64
+-    )
+-    gather_stream = pack_buffer.get_gather_stream()
+-    gather_stream.wait_stream(pack_buffer.producer_stream())
+-    with device_stream_context(gather_stream):
+-        copy_mla_rows_into_pack(
+-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
++        pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
++        row_indices = torch.as_tensor(
++            src_token_indices, device=pack.device, dtype=torch.int64
+         )
+-    gather_stream.synchronize()
++        gather_stream = pack_buffer.get_gather_stream()
++        gather_stream.wait_stream(pack_buffer.producer_stream())
++        with device_stream_context(gather_stream):
++            copy_mla_rows_into_pack(
++                kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
++            )
++        gather_stream.synchronize()
+ 
+-    packed_ptrs: List[int] = []
+-    offset = 0
+-    base = pack_buffer.get_ptr() + pack_offset_bytes
+-    for item_len in token_item_lens:
+-        packed_ptrs.append(base + offset)
+-        offset += n * int(item_len)
+-    return packed_ptrs, np.arange(n, dtype=np.int64)
++        packed_ptrs: List[int] = []
++        offset = 0
++        base = pack_buffer.get_ptr() + pack_offset_bytes
++        for item_len in token_item_lens:
++            packed_ptrs.append(base + offset)
++            offset += n * int(item_len)
++        return packed_ptrs, np.arange(n, dtype=np.int64)
++else:
++    def try_pack_dcp_src(
++        *,
++        pack_buffer: StagingBuffer,
++        kv_data_ptrs: Sequence[int],
++        src_token_indices: npt.NDArray[np.integer],
++        token_item_lens: Sequence[int],
++        src_token_item_lens: Optional[Sequence[int]] = None,
++        pack_offset_bytes: int = 0,
++        pack_capacity_bytes: Optional[int] = None,
++        source_ready_after_native_fence: bool = False,
++    ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
++        if pack_offset_bytes < 0:
++            raise ValueError(
++                f"pack_offset_bytes must be non-negative, got {pack_offset_bytes}"
++            )
++        n = int(src_token_indices.size)
++        if n == 0:
++            empty = np.empty((0,), dtype=np.int64)
++            return [], empty
++        required = n * sum(int(item_len) for item_len in token_item_lens)
++        required_end = pack_offset_bytes + required
++        if (
++            pack_capacity_bytes is not None and required > pack_capacity_bytes
++        ) or not pack_buffer.fits(required_end):
++            logger.warning(
++                "PD DCP pack buffer too small for byte range [%s, %s) "
++                "(have %s, region capacity %s); "
++                "falling back to per-token RDMA",
++                pack_offset_bytes,
++                required_end,
++                pack_buffer.get_size(),
++                pack_capacity_bytes,
++            )
++            return None
+ 
++        pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
++        if _PACK_TRANSFER_STREAM and source_ready_after_native_fence:
++            # The dedicated Mooncake transfer worker has already waited for source
++            # KV readiness. Keep metadata copies and row gathering on its stream.
++            gather_stream = pack_buffer.get_gather_stream()
++            with device_stream_context(gather_stream):
++                if (
++                    _PACK_PINNED_METADATA
++                    and src_token_indices.ndim == 1
++                    and src_token_indices.flags.c_contiguous
++                    and n <= 8192
++                    and len(kv_data_ptrs) <= 128
++                ):
++                    workspace = _get_dcp_pinned_pack_workspace(
++                        pack_buffer, gather_stream, n, len(kv_data_ptrs)
++                    )
++                    row_indices = workspace.copy_rows(src_token_indices)
++                    copy_mla_rows_into_pack(
++                        kv_data_ptrs, row_indices, pack, token_item_lens,
++                        src_token_item_lens, metadata_factory=workspace.copy_metadata
++                    )
++                else:
++                    row_indices = torch.as_tensor(
++                        src_token_indices, device=pack.device, dtype=torch.int64
++                    )
++                    copy_mla_rows_into_pack(
++                        kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
++                    )
++            gather_stream.synchronize()
++        else:
++            row_indices = torch.as_tensor(
++                src_token_indices, device=pack.device, dtype=torch.int64
++            )
++            gather_stream = pack_buffer.get_gather_stream()
++            gather_stream.wait_stream(pack_buffer.producer_stream())
++            with device_stream_context(gather_stream):
++                copy_mla_rows_into_pack(
++                    kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
++                )
++            gather_stream.synchronize()
+ 
++        packed_ptrs: List[int] = []
++        offset = 0
++        base = pack_buffer.get_ptr() + pack_offset_bytes
++        for item_len in token_item_lens:
++            packed_ptrs.append(base + offset)
++            offset += n * int(item_len)
++        return packed_ptrs, np.arange(n, dtype=np.int64)
++
++
+ def dsa_index_k_item_lens(kv_args) -> List[int]:
+     if kv_args.dsa_index_k_token_bytes is None:
+         return []

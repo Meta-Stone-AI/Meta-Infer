@@ -1,0 +1,22 @@
+--- a/srt/disaggregation/decode.py
++++ b/srt/disaggregation/decode.py
+@@ -76,6 +76,7 @@
+     prepare_abort,
+     setup_state_kv_args,
+ )
++from sglang.srt.utils.request_lifecycle_admission import newly_admitted_requests
+ from sglang.srt.utils.request_lifecycle_logger import (
+     REQUEST_LIFECYCLE_LOG_ENABLED,
+     log_request_lifecycle,
+@@ -3449,9 +3450,10 @@
+         if len(can_run_list) == 0:
+             return None
+ 
++        newly_admitted_reqs = newly_admitted_requests(can_run_list)
+         set_time_batch(can_run_list, "set_forward_entry_time")
+         if REQUEST_LIFECYCLE_LOG_ENABLED:
+-            for req in can_run_list:
++            for req in newly_admitted_reqs:
+                 log_request_lifecycle(
+                     "scheduler.admitted",
+                     req,

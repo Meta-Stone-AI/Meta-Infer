@@ -1,0 +1,203 @@
+--- a/srt/layers/dcp/comm.py
++++ b/srt/layers/dcp/comm.py
+@@ -19,9 +19,12 @@
+   - cp_lse_ag_out_rs_mha: torch / natural-log logsumexp / all-reduce + head slice
+   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import itertools
+ import logging
++if not _mi_hy4:
++    import os
+ from typing import Optional
+ 
+ import torch
+@@ -88,14 +91,15 @@
+     return out
+ 
+ 
+-def cp_lse_ag_out_rs_mla(
+-    cp_attn_out: torch.Tensor,
+-    cp_attn_lse: torch.Tensor,
+-    cp_group: GroupCoordinator,
+-    ctx: Optional[CPTritonContext] = None,
+-    is_lse_base_on_e: bool = False,
+-):
+-    """Merge DCP partial attention outputs with the LSE's actual log base.
++if _mi_hy4:
++    def cp_lse_ag_out_rs_mla(
++        cp_attn_out: torch.Tensor,
++        cp_attn_lse: torch.Tensor,
++        cp_group: GroupCoordinator,
++        ctx: Optional[CPTritonContext] = None,
++        is_lse_base_on_e: bool = False,
++    ):
++        """Merge DCP partial attention outputs with the LSE's actual log base.
+ 
+     cp_attn_out: [ B, H, D ]
+     cp_attn_lse: [ B, H ]
+@@ -104,31 +108,85 @@
+     The correction kernel must use the matching exp/log pair or it computes
+     incorrect cross-rank softmax weights.
+     """
+-    if cp_group.world_size == 1:
+-        return cp_attn_out
++        if cp_group.world_size == 1:
++            return cp_attn_out
+ 
+-    if ctx is None:
+-        ctx = CPTritonContext()
++        if ctx is None:
++            ctx = CPTritonContext()
+ 
+-    with use_symmetric_memory(cp_group):
+-        # cp_attn_out is [B,H,D], we want to transpose it to [H,B,D] for the kernel, and then transpose back after correction.
+-        new_output = cp_attn_out.new_empty(
+-            cp_attn_out.transpose(0, 1).shape, dtype=torch.float32
++        with use_symmetric_memory(cp_group):
++            # cp_attn_out is [B,H,D], we want to transpose it to [H,B,D] for the kernel, and then transpose back after correction.
++            new_output = cp_attn_out.new_empty(
++                cp_attn_out.transpose(0, 1).shape, dtype=torch.float32
++            )
++            cp_attn_lse = cp_attn_lse.to(torch.float32)
++        lses = _ag_lse(cp_attn_lse, cp_group)
++        out, _ = correct_attn_out(
++            cp_attn_out,
++            lses,
++            cp_group.rank_in_group,
++            ctx,
++            new_output,
++            is_lse_base_on_e=is_lse_base_on_e,
+         )
+-        cp_attn_lse = cp_attn_lse.to(torch.float32)
+-    lses = _ag_lse(cp_attn_lse, cp_group)
+-    out, _ = correct_attn_out(
+-        cp_attn_out,
+-        lses,
+-        cp_group.rank_in_group,
+-        ctx,
+-        new_output,
+-        is_lse_base_on_e=is_lse_base_on_e,
+-    )
+-    out = cp_group.reduce_scatter_along_dim(out, dim=0)
+-    return out.to(cp_attn_out.dtype)
++        out = cp_group.reduce_scatter_along_dim(out, dim=0)
++        return out.to(cp_attn_out.dtype)
++else:
++    def cp_lse_ag_out_rs_mla(
++        cp_attn_out: torch.Tensor,
++        cp_attn_lse: torch.Tensor,
++        cp_group: GroupCoordinator,
++        ctx: Optional[CPTritonContext] = None,
++        is_lse_base_on_e: bool = False,
++    ):
++        """Merge DCP partial attention outputs with the LSE's actual log base.
++
++    cp_attn_out: [ B, H, D ]
++    cp_attn_lse: [ B, H ]
++
++    FlashInfer MLA returns base-2 LSE, while FlashMLA returns natural-log LSE.
++    The correction kernel must use the matching exp/log pair or it computes
++    incorrect cross-rank softmax weights.
++    """
++        if cp_group.world_size == 1:
++            return cp_attn_out
++
++        chunk_rows = int(os.environ.get("METAINFER_GLM53_DCP_MERGE_CHUNK_ROWS", "0"))
++        if chunk_rows > 0 and cp_attn_out.shape[0] > chunk_rows:
++            batch, heads, width = cp_attn_out.shape
++            # Native MLA merge returns [local_heads, batch, width]. Each recursive
++            # call retains the original FP32 correction and native reduce-scatter.
++            merged = cp_attn_out.new_empty((heads // cp_group.world_size, batch, width))
++            for start in range(0, batch, chunk_rows):
++                end = min(start + chunk_rows, batch)
++                merged[:, start:end, :] = cp_lse_ag_out_rs_mla(
++                    cp_attn_out[start:end], cp_attn_lse[start:end], cp_group,
++                    ctx=None, is_lse_base_on_e=is_lse_base_on_e,
++                )
++            return merged
+ 
++        if ctx is None:
++            ctx = CPTritonContext()
+ 
++        with use_symmetric_memory(cp_group):
++            # cp_attn_out is [B,H,D], we want to transpose it to [H,B,D] for the kernel, and then transpose back after correction.
++            new_output = cp_attn_out.new_empty(
++                cp_attn_out.transpose(0, 1).shape, dtype=torch.float32
++            )
++            cp_attn_lse = cp_attn_lse.to(torch.float32)
++        lses = _ag_lse(cp_attn_lse, cp_group)
++        out, _ = correct_attn_out(
++            cp_attn_out,
++            lses,
++            cp_group.rank_in_group,
++            ctx,
++            new_output,
++            is_lse_base_on_e=is_lse_base_on_e,
++        )
++        out = cp_group.reduce_scatter_along_dim(out, dim=0)
++        return out.to(cp_attn_out.dtype)
++
++
+ def cp_lse_ag_out_rs_mla_npu(
+     cp_attn_out: torch.Tensor,
+     cp_attn_lse: torch.Tensor,
+@@ -273,6 +331,45 @@
+     kv_a = torch.cat(kv_a_parts, dim=0)
+     k_pe = torch.cat(k_pe_parts, dim=0)
+     return kv_a, k_pe
++
++
++
++_HY4_IPC_ROWS = (4, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 120, 128)
++_HY4_IPC_MIN_ROWS = 64
++
++
++def init_hy4_dcp_q_ipc(group):
++    if group.world_size != 4 or getattr(group, "_hy4_q_ipc", None) is not None:
++        return
++    from flashinfer.comm.pcie_ipc_collectives.all_gather import PcieIpcAllGatherWorkspace
++
++    workspace = PcieIpcAllGatherWorkspace(
++        group.cpu_group, max_numel=max(_HY4_IPC_ROWS) * 8 * 576,
++        tune_batches=tuple(rows * 8 for rows in _HY4_IPC_ROWS),
++    )
++    group._hy4_q_ipc = workspace
++    group._hy4_q_ipc_stream = None
++    group._hy4_q_ipc_shapes = set()
++
++
++def _gather_hy4_dcp_q_ipc(group, combined):
++    workspace = getattr(group, "_hy4_q_ipc", None)
++    heads, tokens, width = combined.shape
++    if (
++        workspace is None or combined.dtype != torch.bfloat16
++        or not combined.is_cuda or heads != 8 or width != 576 or tokens not in _HY4_IPC_ROWS
++        or tokens < _HY4_IPC_MIN_ROWS
++    ):
++        return group.all_gather(combined, dim=0)
++    stream = torch.cuda.current_stream(combined.device)
++    if stream != group._hy4_q_ipc_stream:
++        # R4.2 orders warmup, capture, replay and eager fallback on the Decode worker.
++        workspace.rebind_stream()
++        group._hy4_q_ipc_stream = stream
++    if tokens not in group._hy4_q_ipc_shapes:
++        logger.info("HY4 DCP BF16 IPC Q tokens=%d enabled", tokens)
++        group._hy4_q_ipc_shapes.add(tokens)
++    return workspace.all_gather(combined.view(-1, width)).view(-1, tokens, width)
+ 
+ 
+ def all_gather_q_for_mla_decode(
+@@ -288,7 +385,10 @@
+             combined = torch.cat(
+                 [q_pe.transpose(0, 1), q_nope_out.transpose(0, 1)], dim=-1
+             )
+-        gathered = group.all_gather(combined, dim=0)
++        if _mi_hy4:
++            gathered = _gather_hy4_dcp_q_ipc(group, combined)
++        else:
++            gathered = group.all_gather(combined, dim=0)
+     else:
+         B, H, d_nope = q_nope_out.shape
+         with use_symmetric_memory(group):

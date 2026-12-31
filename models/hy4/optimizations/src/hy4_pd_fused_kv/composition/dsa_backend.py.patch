@@ -1,0 +1,29 @@
+--- a/dsa_backend.py
++++ b/dsa_backend.py
+@@ -1054,7 +1054,7 @@
+             == "HYV4VLForConditionalGeneration"
+             and self.device_capability == (12, 0)
+             and self.kv_cache_dtype == torch.float8_e4m3fn
+-            and self.kv_cache_dim == 656
++            and self.kv_cache_dim in (432, 656)
+             and self.physical_page_size == 64
+             and self.attn_dcp_size == 1
+         )
+@@ -2791,6 +2791,8 @@
+                 )
+ 
+         # Use MHA kernel if in MHA_ONE_SHOT mode
++        if self.use_mha and self.kv_cache_dim == 432:
++            raise ValueError("HY4 NVFP4 requires paged sparse MLA")
+         if self.use_mha:
+             assert k is not None and v is not None
+             assert q_rope is None, "MHA_ONE_SHOT path should not pass q_rope"
+@@ -4348,7 +4350,7 @@
+         lse = q.new_empty((num_rows, q.shape[1]), dtype=torch.float32)
+         _sparse_mla_sm120_paged_attention(
+             q,
+-            kv_cache.view(torch.uint8).view(-1, 64, 1, 656),
++            kv_cache.view(torch.uint8).view(-1, 64, 1, self.kv_cache_dim),
+             indices,
+             out,
+             lse,

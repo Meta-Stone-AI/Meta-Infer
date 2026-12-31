@@ -1,0 +1,20 @@
+--- a/srt/entrypoints/openai/serving_completions.py
++++ b/srt/entrypoints/openai/serving_completions.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ import time
+@@ -192,7 +193,10 @@
+                 request.response_format.model_dump(by_alias=True)
+             )
+ 
+-        return sampling_params
++        if _mi_hy4:
++            return self._resolve_speculative_sampling_defaults(request, sampling_params)
++        else:
++            return sampling_params
+ 
+     async def _handle_streaming_request(
+         self,

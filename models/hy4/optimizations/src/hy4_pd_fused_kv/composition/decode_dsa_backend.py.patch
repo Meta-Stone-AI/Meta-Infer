@@ -1,0 +1,28 @@
+--- a/dsa_backend.py
++++ b/dsa_backend.py
+@@ -2794,6 +2794,8 @@
+                 )
+ 
+         # Use MHA kernel if in MHA_ONE_SHOT mode
++        if self.use_mha and self.kv_cache_dim == 432:
++            raise ValueError("HY4 NVFP4 requires paged sparse MLA")
+         if self.use_mha:
+             assert k is not None and v is not None
+             assert q_rope is None, "MHA_ONE_SHOT path should not pass q_rope"
+@@ -4463,6 +4465,16 @@
+             dcp_size=self.attn_dcp_size,
+             dcp_rank=self.attn_dcp_rank,
+         )
++        if (self.device_capability == (12, 0) and self.attn_dcp_size == 4
++                and kv_cache.shape[-1] == 432 and heads == 32 and v_head_dim == 512
++                and local_page_table.shape[-1] == 2048):
++            from sglang.kernels.ops.attention.dsa.hy4_native_nvfp4 import partial
++
++            out, lse = partial(q_nope, q_rope, kv_cache, local_page_table, owned_counts, sm_scale)
++            if attn_sink is not None:
++                fold_attention_sink(out, lse, attn_sink,
++                                    head_offset=self.attn_dcp_rank * attn_sink.numel())
++            return out, lse
+         if (
+             self._hy4_dcp_mla32_tile
+             and self.device_capability == (12, 0) and self.attn_dcp_size == 4

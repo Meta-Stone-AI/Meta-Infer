@@ -1,0 +1,13 @@
+--- a/srt/entrypoints/http_server.py
++++ b/srt/entrypoints/http_server.py
+@@ -1060,7 +1060,10 @@
+ @app.api_route("/flush_cache", methods=["GET", "POST"])
+ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
+     """Flush the radix cache."""
++    from sglang.srt import dsv41_token_cache
++    dsv41_token_cache.flush()
+     ret = await _global_state.tokenizer_manager.flush_cache(timeout_s=timeout)
++    dsv41_token_cache.flush()
+     if ret.success:
+         content = (
+             "Cache flushed.\nPlease check backend logs for more details. "

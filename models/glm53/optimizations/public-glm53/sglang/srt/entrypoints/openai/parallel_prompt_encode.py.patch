@@ -1,0 +1,94 @@
+--- a/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
++++ b/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+@@ -32,6 +32,11 @@
+ like the system prompt, the tool list and earlier turns, is encoded once.
+ 
+ Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
++METAINFER_PARALLEL_PROMPT_ENCODE_MAX_CHUNKS optionally tunes the existing safe
++split granularity (1..256, default 64). RAYON_NUM_THREADS controls the backend
++pool independently and must be set before tokenizer initialization.
++METAINFER_PARALLEL_PROMPT_ENCODE_IDS_ONLY=1 uses tokenizers.encode_batch_fast when
++available: only its ids are consumed here, never the omitted offsets.
+ """
+ 
+ import json
+@@ -93,6 +98,41 @@
+ _parallel_ok = None
+ 
+ 
++def _max_prompt_chunks():
++    flag = "METAINFER_PARALLEL_PROMPT_ENCODE_MAX_CHUNKS"
++    raw = os.environ.get(flag, str(_MAX_CHUNKS))
++    try:
++        value = int(raw)
++    except ValueError:
++        raise ValueError(f"{flag} must be an integer in [1, 256], got {raw!r}") from None
++    if not 1 <= value <= 256:
++        raise ValueError(f"{flag} must be an integer in [1, 256], got {raw!r}")
++    return value
++
++
++_ids_only_logged = False
++
++
++def _encode_prompt_chunks(backend, chunks):
++    # deepseek-recipe's PromptTokenizer uses the same offsets-free API.
++    # This helper is reached only after the existing safe-plan/padding gates.
++    flag = "METAINFER_PARALLEL_PROMPT_ENCODE_IDS_ONLY"
++    raw = os.environ.get(flag, "0").lower()
++    if raw not in ("0", "1", "false", "true"):
++        raise ValueError(f"{flag} must be 0/1/false/true, got {raw!r}")
++    fast = getattr(backend, "encode_batch_fast", None)
++    if raw in ("1", "true") and callable(fast):
++        global _ids_only_logged
++        if not _ids_only_logged:
++            logger.info(
++                "parallel_prompt_encode ids_only engaged: max_chunks=%s rayon_threads=%s",
++                _max_prompt_chunks(), os.environ.get("RAYON_NUM_THREADS", "auto"),
++            )
++            _ids_only_logged = True
++        return fast(chunks, add_special_tokens=False)
++    return backend.encode_batch(chunks, add_special_tokens=False)
++
++
+ def _pre_tokenizer_safe(cfg):
+     if cfg is None:
+         return True
+@@ -284,14 +324,16 @@
+         or backend.encode_special_tokens
+     ):
+         return tokenizer.encode(text, **encode_kwargs)
+-    chunks = split_prompt(text, pattern, npattern, intra)
++    chunks = split_prompt(
++        text, pattern, npattern, intra, max_chunks=_max_prompt_chunks()
++    )
+     if len(chunks) < 2:
+         return tokenizer.encode(text, **encode_kwargs)
+ 
+     check = _parallel_ok is None
+     if check:
+         w0, c0 = time.perf_counter(), time.process_time()
+-    encodings = backend.encode_batch(chunks, add_special_tokens=False)
++    encodings = _encode_prompt_chunks(backend, chunks)
+     if check:
+         wall, cpu = time.perf_counter() - w0, time.process_time() - c0
+         # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
+@@ -387,13 +429,16 @@
+         chunks, counts = [], []
+         for text in texts:
+             pieces = (
+-                split_prompt(text, self.pattern, self.npattern, self.intra)
++                split_prompt(
++                    text, self.pattern, self.npattern, self.intra,
++                    max_chunks=_max_prompt_chunks(),
++                )
+                 if len(text) >= min_chars
+                 else [text]
+             )
+             chunks.extend(pieces)
+             counts.append(len(pieces))
+-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
++        encodings = _encode_prompt_chunks(self.backend, chunks)
+         encoded, start = {}, 0
+         for text, count in zip(texts, counts):
+             encoded[text] = tuple(

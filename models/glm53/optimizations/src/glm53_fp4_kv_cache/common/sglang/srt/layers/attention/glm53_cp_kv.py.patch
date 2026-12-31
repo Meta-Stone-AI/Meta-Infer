@@ -1,0 +1,33 @@
+--- a/srt/layers/attention/glm53_cp_kv.py
++++ b/srt/layers/attention/glm53_cp_kv.py
+@@ -80,7 +80,8 @@
+         dp=p.attn_dp_size, dcp=p.attn_dcp_size, ep=p.moe_ep_size,
+         backend=getattr(backend, "dsa_prefill_impl", None),
+         pool_supported=(type(pool) is DSATokenToKVPool
+-                        and pool.dsa_kv_cache_store_fp8 and pool.kv_cache_dim == 656
++                        and ((pool.dsa_kv_cache_store_fp8 and pool.kv_cache_dim == 656)
++                             or pool.dsa_kv_cache_store_glm_fp4)
+                         and not pool.write_loc_is_dcp_resolved
+                         and not getattr(backend, "use_mha", True)),
+         target=not attention.is_nextn,
+@@ -101,12 +102,17 @@
+         return False
+     if getattr(batch, _SLOT, None) is not None:
+         raise RuntimeError("KV handoff remains before the next collective")
+-    local_nope, local_rope = quantize_k_cache_separate(k_nope, k_rope)
+-    local = torch.cat((local_nope, local_rope), dim=-1)
++    if pool.dsa_kv_cache_store_glm_fp4:
++        from sglang.kernels.ops.kvcache.glm_fp4_cache import pack_rows
++
++        local = pack_rows(k_nope, k_rope)
++    else:
++        local_nope, local_rope = quantize_k_cache_separate(k_nope, k_rope)
++        local = torch.cat((local_nope, local_rope), dim=-1)
+     packed = strategy.gather_kv_cache(local, batch, torch.cuda.current_stream())
+     stash(batch, attention.attn_mqa.layer_id, k_nope, packed)
+     global _LOGGED
+     if not _LOGGED:
+-        logger.info("GLM53_CP_KV_FP8 engaged: existing quantizer, 656-byte rows (FP8 NoPE + BF16 RoPE)")
++        logger.info("GLM53_CP_KV engaged: %d-byte rows", local.shape[-1])
+         _LOGGED = True
+     return True

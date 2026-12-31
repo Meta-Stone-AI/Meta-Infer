@@ -1,0 +1,80 @@
+--- a/srt/arg_groups/fields/schedule.py
++++ b/srt/arg_groups/fields/schedule.py
+@@ -1,6 +1,7 @@
+ """Config fields of the ``schedule`` namespace."""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from typing import (
+     List,
+@@ -89,27 +90,52 @@
+         Optional[int],
+         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
+     ] = None
+-    schedule_policy: A[
+-        str,
+-        Arg(
+-            help="The scheduling policy of the requests.",
+-            choices=[
+-                "lpm",
+-                "random",
+-                "fcfs",
+-                "dfs-weight",
+-                "lof",
+-                "priority",
+-                "routing-key",
+-                "hrrn",
+-                "shortest-prefill-first",
+-            ],
+-        ),
+-    ] = "fcfs"
++    if _mi_hy4:
++        schedule_policy: A[
++            str,
++            Arg(
++                help="The scheduling policy of the requests.",
++                choices=[
++                    "lpm",
++                    "random",
++                    "fcfs",
++                    "dfs-weight",
++                    "lof",
++                    "priority",
++                    "routing-key",
++                    "hrrn",
++                    "shortest-prefill-first",
++                    "uniboost",
++                ],
++            ),
++        ] = "fcfs"
++    else:
++        schedule_policy: A[
++            str,
++            Arg(
++                help="The scheduling policy of the requests.",
++                choices=[
++                    "lpm",
++                    "random",
++                    "fcfs",
++                    "dfs-weight",
++                    "lof",
++                    "priority",
++                    "routing-key",
++                    "hrrn",
++                    "shortest-prefill-first",
++                ],
++            ),
++        ] = "fcfs"
+     shortest_prefill_aging_factor: A[
+         float,
+         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
+     ] = 0.0
++    if _mi_hy4:
++        uniboost_gamma: A[
++            float,
++            "Boost decay rate gamma (1/s) for --schedule-policy uniboost. Larger values behave more like fcfs, smaller values more like shortest-job-first.",
++        ] = 10.0
+     enable_priority_scheduling: A[
+         bool,
+         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

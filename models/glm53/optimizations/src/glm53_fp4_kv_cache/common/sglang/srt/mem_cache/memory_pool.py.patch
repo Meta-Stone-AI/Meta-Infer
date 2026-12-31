@@ -1,0 +1,62 @@
+--- a/srt/mem_cache/memory_pool.py
++++ b/srt/mem_cache/memory_pool.py
+@@ -4770,11 +4770,14 @@
+             and dtype == torch.float8_e4m3fn
+             and override_kv_cache_dim is not None
+         )
++        self.dsa_kv_cache_store_glm_fp4 = (
++            use_dsa and dtype == torch.uint8 and override_kv_cache_dim is not None
++        )
+         # When override_kv_cache_dim is provided with dsa model, we assume the
+         # override kv cache dim is correct and use it directly.
+         self.kv_cache_dim = (
+             override_kv_cache_dim
+-            if self.dsa_kv_cache_store_fp8
++            if self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_glm_fp4
+             else (kv_lora_rank + qk_rope_head_dim)
+         )
+ 
+@@ -4935,7 +4938,7 @@
+         layer_id = (
+             layer_id_override if layer_id_override is not None else layer.layer_id
+         )
+-        assert not self.dsa_kv_cache_store_fp8
++        assert not (self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_glm_fp4)
+         # No DCP-aware variant is possible: the two backends reaching this door
+         # disagree on the loc space (flashinfer-MLA widened, Triton collapsed).
+         assert (
+@@ -4972,6 +4975,25 @@
+             self.write_loc_is_dcp_resolved
+             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
+         ), "the DSA write paths have no resolved-loc variant"
++        if self.dsa_kv_cache_store_glm_fp4:
++            from sglang.kernels.ops.kvcache.glm_fp4_cache import ROPE_OFFSET, ROW_BYTES, store_rows
++
++            if prequantized:
++                if (
++                    cache_k_nope.dtype != torch.uint8 or cache_k_rope.dtype != torch.uint8
++                    or cache_k_nope.shape != (loc.numel(), 1, ROPE_OFFSET)
++                    or cache_k_rope.shape != (loc.numel(), 1, ROW_BYTES - ROPE_OFFSET)
++                ):
++                    raise ValueError("packed GLM FP4 CP row has the wrong layout")
++                self._scatter_mla_rows(dst_buffer, loc, cache_k_nope, cache_k_rope)
++            else:
++                dcp_size = self._write_loc_dcp_span
++                store_rows(
++                    dst_buffer, loc, cache_k_nope, cache_k_rope,
++                    dcp_size=dcp_size,
++                    dcp_rank=get_parallel().attn_dcp_rank if dcp_size > 1 else 0,
++                )
++            return
+         if prequantized:
+             # Strictly the existing GLM FP8 NoPE + raw BF16 RoPE representation.
+             if not (
+@@ -5060,6 +5082,8 @@
+         loc: torch.Tensor,
+         dst_dtype: Optional[torch.dtype] = None,
+     ):
++        if self.dsa_kv_cache_store_glm_fp4:
++            raise RuntimeError("packed GLM FP4 rows must be read through sparse MLA")
+         # get k nope and k rope from the kv buffer, and optionally cast them to dst_dtype.
+         layer_id = layer.layer_id
+         kv_buffer = self.get_key_buffer(layer_id)

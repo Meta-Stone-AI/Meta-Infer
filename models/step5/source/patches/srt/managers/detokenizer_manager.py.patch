@@ -1,0 +1,41 @@
+--- a/srt/managers/detokenizer_manager.py
++++ b/srt/managers/detokenizer_manager.py
+@@ -29,6 +29,7 @@
+     decode_beam_search_output,
+     is_beam_search_batch,
+ )
++from sglang.srt import step5_shutdown
+ from sglang.srt.environ import envs
+ from sglang.srt.hf_transformers import get_tokenizer
+ from sglang.srt.kv_canary.perturb.detokenizer import (
+@@ -437,6 +438,7 @@
+             request_stats=recv_obj.request_stats,
+             spec_verify_ct=recv_obj.spec_verify_ct,
+             spec_num_correct_drafts=recv_obj.spec_num_correct_drafts,
++            spec_extra_proposals=recv_obj.spec_extra_proposals,
+             spec_num_block_accept_tokens=recv_obj.spec_num_block_accept_tokens,
+             spec_num_cap_tokens=recv_obj.spec_num_cap_tokens,
+             spec_correct_drafts_histogram=recv_obj.spec_correct_drafts_histogram,
+@@ -495,15 +497,22 @@
+     publish(server_args, role="detokenizer")
+     parent_process = psutil.Process().parent()
+ 
++    drain = step5_shutdown.directory(port_args)
+     manager = None
+     try:
+         manager = detokenizer_manager_class(server_args, port_args)
++        step5_shutdown.install_detokenizer_stop(drain)
+         if get_serving().tokenizer_worker_num == 1:
+             manager.event_loop()
+         else:
+             manager.multi_http_worker_event_loop()
++    except step5_shutdown.DetokenizerStop:
++        manager.maybe_clear_socket_mapping()
++        step5_shutdown.confirm_detokenizer(drain)
+     except Exception:
+         logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
+         if manager is not None:
+             manager.maybe_clear_socket_mapping()
+         parent_process.send_signal(signal.SIGQUIT)
++        if drain is not None:
++            raise

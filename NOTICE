@@ -1,0 +1,89 @@
+Meta-Infer
+Copyright 2026 the Meta-Infer authors
+
+The sources in models/*/optimizations/src and patches/common/optimizations include modifications of SGLang
+(https://github.com/sgl-project/sglang) and FlashInfer
+(https://github.com/flashinfer-ai/flashinfer), including adaptations of
+vLLM (https://github.com/vllm-project/vllm). See the source headers and
+the adjacent JSON manifests for the exact files, changes and target paths.
+These projects include code under Apache-2.0. Keep the original notices.
+The FlashInfer SM120 staging code includes BSD-3-Clause material.
+See patches/common/LICENSE-BSD-3-Clause and the license alongside tp4_c.
+
+The model weights, CUDA, container bases and native runtime dependencies
+are separate inputs. Their licenses and distribution terms are independent
+of this source repository.
+
+The same project notices apply to models/hy4/optimizations/public-hy4,
+models/glm53/optimizations/public-glm53 and the extracted HY4 activation implementation.
+The legacy dual-model build uses SGLang fd5c52588ff2399d25d31e49cf2121863cf620e3
+for the GLM Python tree and modifies FlashInfer 0.7.4 in a separate copy.
+
+The single-source build uses SGLang 168f85b3a1d85935da845cef2dd7fdd777329db1
+and FlashInfer 0.7.4. The same notices apply to patches/, models/*/patches/ and kernels/.
+The compiled HY4 IHC operator comes from Tencent/hpc-ops at
+cb43820383756d1c207402eb5f2a9706cfe25e47. Its license ships with the library.
+
+The same SGLang and FlashInfer notices cover models/deepseek/patches.
+The barrier in kernels/communication/int8_all_reduce.cu adapts SGLang/vLLM code.
+
+The GLM Flash FP8 and NVFP4 sources in models/glm53_flash adapt patches from SGLang
+baa9befa381511cd4d56f83980951e5a45fffc6d to SGLang
+168f85b3a1d85935da845cef2dd7fdd777329db1 and include adaptations of vLLM.
+The Apache-2.0 notices above apply. The TP4 BSD-3-Clause license is retained
+in the runtime under /usr/share/licenses/metainfer-glm53-flash-tp4-c.
+
+The Step5 source build combines Meta-Infer role-specific changes with SGLang
+168f85b3a1d85935da845cef2dd7fdd777329db1 and the public SGLang Step5 preview
+dfcafb2d952b6472d62626b13f94bc7c4b482841 (Apache-2.0). The latter includes
+contributions from StepFun, SGLang and vLLM contributors, CuTe kernels and
+code derived from FlashAttention and NVIDIA CUTLASS.
+See models/step5/source/licenses for the BSD-3-Clause terms.
+
+The HY4 processing and model sources include contributions from the HunYuan
+team, SGLang and vLLM. The Step5 preview uses portions of FlashAttention
+and Quack in its CuTe helpers. Quack is available under Apache-2.0 at
+https://github.com/Dao-AILab/quack/blob/2d98b796a3e04e31c433b5fc40daf14954c4da09/LICENSE
+
+FlashAttention CuTe authors as listed in the SGLang preview
+https://github.com/sgl-project/sglang/blob/dfcafb2d952b6472d62626b13f94bc7c4b482841/python/sglang/kernels/ops/attention/flash_attn/cute/AUTHORS
+
+Tri Dao
+Jay Shah
+Ted Zadouri
+Markus Hoehnerbach
+Vijay Thakkar
+Timmy Liu
+Driss Guessous
+Reuben Stern
+
+This software contains source code provided by NVIDIA Corporation.
+The SGLang distributed-state code includes portions adapted from NVIDIA
+Megatron-LM via vLLM. The attribution and terms below apply to those portions.
+https://github.com/NVIDIA/Megatron-LM/blob/core_v0.8.0/LICENSE
+
+# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+#  * Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+#  * Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#  * Neither the name of NVIDIA CORPORATION nor the names of its
+#    contributors may be used to endorse or promote products derived
+#    from this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
+# EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+# PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+# PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+# OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

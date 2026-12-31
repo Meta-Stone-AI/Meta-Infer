@@ -1,0 +1,57 @@
+--- a/kernels/ops/attention/step5/selection_triton.py
++++ b/kernels/ops/attention/step5/selection_triton.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Sort Step5 region IDs, append the current region and optionally pack addresses."""
+ 
++import torch
+ import triton
+ import triton.language as tl
+ 
+@@ -21,6 +22,30 @@
+ 
+ 
+ @triton.jit
++def _ordered_topk_keys(Scores, Keys, N, Width, BLOCK: tl.constexpr):
++    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offset < N
++    bits = tl.load(Scores + offset, mask, other=0.0).to(tl.int32, bitcast=True)
++    bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits)
++    # Map FP32 to a monotonic signed integer, then use the low 32 bits to
++    # preserve the lower-region-ID tie break without sorting the full width.
++    ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
++    region = offset % Width
++    tie_break = Width - 1 - region
++    key = ordered * 4294967296 + tie_break
++    tl.store(Keys + offset, key, mask)
++
++
++def ordered_topk(scores, k=512):
++    keys = torch.empty(scores.shape, dtype=torch.int64, device=scores.device)
++    size = scores.numel()
++    _ordered_topk_keys[(triton.cdiv(size, 1024),)](
++        scores, keys, size, scores.shape[1], 1024, num_warps=4
++    )
++    return torch.topk(keys, k, dim=-1, sorted=False).indices.to(torch.int32)
++
++
++@triton.jit
+ def _pack_regions(
+     Indices,
+     Positions,
+@@ -42,9 +67,12 @@
+     live = request > 0
+     count = tl.minimum(current, 512)
+     if K > 0:
+-        ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
+-        ids = tl.where((ids >= 0) & (ids < current), ids, 2147483647)
+-        ids = tl.sort(ids, descending=False)
++        if current <= 512:
++            ids = lane
++        else:
++            ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
++            ids = tl.where((ids >= 0) & (ids < current), ids, 2147483647)
++            ids = tl.sort(ids, descending=False)
+     else:
+         ids = lane
+     result = tl.where(lane < count, ids, tl.where(lane == count, current, -1))

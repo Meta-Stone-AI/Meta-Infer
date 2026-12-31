@@ -1,0 +1,63 @@
+--- a/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
++++ b/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
+@@ -127,10 +127,58 @@
+     if cfg.enable_hisparse:
+         raise ValueError("DSA DCP does not support HiSparse.")
+     platform = get_platform()
+-    if cfg.enable_hierarchical_cache and not platform.is_hip:
++    if (
++        cfg.enable_hierarchical_cache
++        and not platform.is_hip
++        and not (
++            __import__("os").environ.get("METAINFER_GLM54_ENABLE_DCP_HOST_CACHE") == "1"
++            and __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++            and cfg.kv_cache_dtype == "nvfp4"
++            and cfg.hicache_storage_backend is None
++            and cfg.disable_hybrid_swa_memory
++            and cfg.disaggregation_transfer_backend == "mooncake"
++            and cfg.dsa_prefill_backend == cfg.dsa_decode_backend == "flashmla_sparse"
++            and cfg.speculative_algorithm == "EAGLE"
++            and (
++                (
++                    cfg.disaggregation_mode == "prefill"
++                    and cfg.dcp_size == 1
++                    and cfg.cp_strategy == "interleave"
++                )
++                or (
++                    cfg.disaggregation_mode == "decode"
++                    and cfg.dcp_size == 4
++                    and cfg.disaggregation_decode_enable_radix_cache
++                )
++            )
++        )
++    ):
+         raise ValueError("DSA DCP supports HiCache only on ROCm.")
+     if cfg.disaggregation_mode != "null" and not platform.is_npu:
+-        raise ValueError("DSA DCP does not support PD disaggregation.")
++        from sglang.srt.configs.glm_loop import is_glm_loop_config
++
++        glm_loop_dcp4_decode = (
++            is_glm_loop_config(model_config_of(cfg).hf_config)
++            and cfg.disaggregation_mode == "decode"
++            and cfg.dcp_size in (4, 8)
++            and cfg.dsa_prefill_backend == "flashmla_sparse"
++            and cfg.dsa_decode_backend == "flashmla_sparse"
++            and cfg.kv_cache_dtype
++            in (
++                "bf16",
++                "bfloat16",
++                "fp8_e4m3",
++                (
++                    "nvfp4"
++                    if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++                    else "fp4_mx_block16"
++                ),
++            )
++            and cfg.disable_hybrid_swa_memory
++            and not cfg.enable_unified_memory
++        )
++        if not glm_loop_dcp4_decode:
++            raise ValueError("DSA DCP does not support PD disaggregation.")
+     if cfg.speculative_eagle_topk not in (None, 1):
+         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
+     require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")

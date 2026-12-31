@@ -1,0 +1,55 @@
+--- a/ops.py
++++ b/ops.py
+@@ -982,7 +982,8 @@
+     )
+ 
+     BLK = 128
+-    STATE = {"pass": 0, "last": -1, "cache": {}}
++    STATE = {"pass": 0, "last": -1, "cache": {}, "checked": set(), "hits": 0}
++    persistent = os.environ.get("METAINFER_GLM_FLASH_ENABLE_KDA_PERSISTENT_WEIGHTS") == "1"
+     STATS = {"qkv": 0, "o": 0, "skip": 0}
+ 
+     def _layer_idx(prefix):
+@@ -991,10 +992,11 @@
+ 
+     def _bump(idx):
+         # Layers run in ascending order inside one forward; wrapping means a new
+-        # pass, so the per-layer fp8 copies are stale and get dropped.
++        # pass. Opt-in persistent copies track immutable weight identity/version.
+         if idx <= STATE["last"]:
+             STATE["pass"] += 1
+-            STATE["cache"].clear()
++            if not persistent:
++                STATE["cache"].clear()
+         STATE["last"] = idx
+ 
+     def _quant_block(w):
+@@ -1011,8 +1013,28 @@
+     def _cached(role, idx, w, pad_to=None):
+         _bump(idx)
+         key = (role, idx)
++        if persistent:
++            try:
++                version = int(w._version)
++            except RuntimeError:
++                version = None  # Frozen inference tensors may omit version counters.
++            key = (role, idx, int(w.data_ptr()), tuple(w.shape), version, pad_to)
+         hit = STATE["cache"].get(key)
+         if hit is not None:
++            if persistent:
++                STATE["hits"] += 1
++                if key not in STATE["checked"]:
++                    reference = w.detach()
++                    if pad_to is not None and pad_to != w.shape[0]:
++                        reference = torch.nn.functional.pad(reference, (0, 0, 0, pad_to - w.shape[0]))
++                    qr, sr = _quant_block(reference)
++                    assert torch.equal(hit[0].view(torch.uint8), qr.view(torch.uint8))
++                    assert torch.equal(hit[1], sr)
++                    STATE["checked"].add(key)
++                    print(f"[KDA-persistent] checked role={role} layer={idx} shape={tuple(w.shape)} bitwise=True", flush=True)
++                elif STATE["hits"] in (1000, 10000):
++                    total = sum(q.numel() * q.element_size() + sc.numel() * sc.element_size() for q, sc in STATE["cache"].values())
++                    print(f"[KDA-persistent] hits={STATE['hits']} entries={len(STATE['cache'])} checked={len(STATE['checked'])} bytes={total}", flush=True)
+             return hit
+         if pad_to is not None and pad_to != w.shape[0]:
+             pad = torch.zeros(

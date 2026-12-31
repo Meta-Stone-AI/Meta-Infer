@@ -1,0 +1,98 @@
+--- a/flashinfer/mla/_sparse_mla_sm120/_calibration.py
++++ b/flashinfer/mla/_sparse_mla_sm120/_calibration.py
+@@ -500,6 +500,33 @@
+     if count * num_tokens * total_topk * 4 > 64 << 20:
+         raise CalibrationError("calibration samples exceed 64 MiB index budget")
+     return count
++
++
++_cold_call_streams = {}
++_cold_call_streams_lock = threading.Lock()
++
++
++def _cold_call_stream(device_index: int):
++    with _cold_call_streams_lock:
++        if device_index not in _cold_call_streams:
++            from cuda.bindings import runtime
++
++            # A calibration graph must not reset cuBLAS state for a pooled
++            # stream that is still used by a live serving graph.
++            error, handle = runtime.cudaStreamCreateWithFlags(
++                runtime.cudaStreamNonBlocking
++            )
++            if error != runtime.cudaError_t.cudaSuccess:
++                raise CalibrationError(f"cannot create calibration stream: {error}")
++            try:
++                stream = torch.cuda.ExternalStream(int(handle), device=device_index)
++            except BaseException:
++                runtime.cudaStreamDestroy(handle)
++                raise
++            # Keep the stream alive for the CUDA context lifetime. The torch
++            # allocator may still associate cached blocks with this stream.
++            _cold_call_streams[device_index] = (stream, threading.Lock())
++        return _cold_call_streams[device_index]
+ 
+ 
+ class _ColdCallGraph:
+@@ -510,22 +537,17 @@
+     constant cache lines. Eviction is capacity traffic, not a cache invalidate.
+     """
+ 
+-    def __init__(self, call, argument_sets, device):
+-        if not argument_sets:
+-            raise ValueError("calibration requires at least one argument set")
++    def __init__(self, call, argument_sets, device, stream, graph):
+         self.device = device
+         self.call = call
+         self.argument_sets = argument_sets
++        self.stream = stream
++        self.graph = graph
+         with torch.cuda.device(device):
+-            if torch.cuda.is_current_stream_capturing():
+-                raise CalibrationError(
+-                    "calibration timing must not run under CUDA graph capture"
+-                )
+             l2 = _device_l2(device)
+             props = torch.cuda.get_device_properties(device)
+             if int(getattr(props, "multi_processor_count", 0) or 0) <= 0:
+                 raise CalibrationError("calibration requires a queried device SM count")
+-            self.stream = torch.cuda.Stream(device=device)
+             self.stream.wait_stream(torch.cuda.current_stream(device))
+             with torch.cuda.stream(self.stream):
+                 try:
+@@ -557,7 +579,6 @@
+                     start.record(self.stream)
+                     end.record(self.stream)
+                 self.stream.synchronize()
+-                self.graph = torch.cuda.CUDAGraph()
+                 with torch.cuda.graph(self.graph, stream=self.stream):
+                     for args, (start, end) in zip(
+                         argument_sets, self.events, strict=True
+@@ -589,9 +610,24 @@
+     Eviction, event setup, host enqueue and synchronization are outside each
+     measured interval. The initial graph replay is discarded.
+     """
+-    graph = _ColdCallGraph(call, argument_sets, device)
+-    samples = [value for _ in range(_TIMED_BATCHES) for value in graph.sample()]
+-    return sum(samples) / len(samples)
++    if not argument_sets:
++        raise ValueError("calibration requires at least one argument set")
++    with torch.cuda.device(device):
++        if torch.cuda.is_current_stream_capturing():
++            raise CalibrationError(
++                "calibration timing must not run under CUDA graph capture"
++            )
++        stream, lock = _cold_call_stream(torch.cuda.current_device())
++        with lock:
++            cuda_graph = torch.cuda.CUDAGraph()
++            try:
++                graph = _ColdCallGraph(call, argument_sets, device, stream, cuda_graph)
++                samples = [
++                    value for _ in range(_TIMED_BATCHES) for value in graph.sample()
++                ]
++                return sum(samples) / len(samples)
++            finally:
++                cuda_graph.reset()
+ 
+ 
+ def _balanced_timings(candidates, measure) -> dict:

@@ -1,0 +1,120 @@
+--- a/srt/model_executor/runner/eager_runner.py
++++ b/srt/model_executor/runner/eager_runner.py
+@@ -14,6 +14,7 @@
+ """No-cuda-graph phase runner; the eager dual of BaseCudaGraphRunner."""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ from dataclasses import replace
+@@ -351,6 +352,14 @@
+         rank-local slice, then gather hidden states before the logits step.
+         """
+         model = self.model_runner.model
++        # VLM wrappers without a `.model` keep the text body, head and logits
++        # processor on `.language_model` (same order as resolve_language_model).
++        if _mi_hy4:
++            text_model = (
++                model
++                if hasattr(model, "model")
++                else getattr(model, "language_model", model)
++            )
+ 
+         input_ids = forward_batch.input_ids
+         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
+@@ -370,24 +379,44 @@
+             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
+                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
+ 
+-        with cp_shard_model_inputs(
+-            input_embeds,
+-            positions,
+-            forward_batch,
+-            input_ids,
+-        ) as (sharded_input_embeds, sharded_positions, model_input_ids):
+-            model_kwargs["input_embeds"] = sharded_input_embeds
+-            body = model.model
+-            if hasattr(body, "logits_processor"):
+-                # A multimodal wrapper exposes its causal LM as `.model`; run
+-                # that LM's text body, as the gather/logits tail below does.
+-                body = body.model
+-            hidden_states = body(
+-                model_input_ids,
+-                sharded_positions,
++        if _mi_hy4:
++            with cp_shard_model_inputs(
++                input_embeds,
++                positions,
+                 forward_batch,
+-                **model_kwargs,
+-            )
++                input_ids,
++            ) as (sharded_input_embeds, sharded_positions, model_input_ids):
++                model_kwargs["input_embeds"] = sharded_input_embeds
++                body = getattr(model, "model", text_model.model)
++                if hasattr(body, "logits_processor"):
++                    # A multimodal wrapper exposes its causal LM as `.model`; run
++                    # that LM's text body, as the gather/logits tail below does.
++                    body = body.model
++                hidden_states = body(
++                    model_input_ids,
++                    sharded_positions,
++                    forward_batch,
++                    **model_kwargs,
++                )
++        else:
++            with cp_shard_model_inputs(
++                input_embeds,
++                positions,
++                forward_batch,
++                input_ids,
++            ) as (sharded_input_embeds, sharded_positions, model_input_ids):
++                model_kwargs["input_embeds"] = sharded_input_embeds
++                body = model.model
++                if hasattr(body, "logits_processor"):
++                    # A multimodal wrapper exposes its causal LM as `.model`; run
++                    # that LM's text body, as the gather/logits tail below does.
++                    body = body.model
++                hidden_states = body(
++                    model_input_ids,
++                    sharded_positions,
++                    forward_batch,
++                    **model_kwargs,
++                )
+         if not model.pp_group.is_last_rank:
+             # A middle stage may return a PP proxy rather than a tuple.
+             return hidden_states
+@@ -422,14 +451,24 @@
+             # DSpark aux capture is on, else it overrides the packed aux.
+             if aux_hidden_states is None:
+                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
+-        return model.logits_processor(
+-            input_ids,
+-            hidden_states,
+-            model.lm_head,
+-            forward_batch,
+-            aux_hidden_states,
+-            **logits_kwargs,
+-        )
++        if _mi_hy4:
++            return text_model.logits_processor(
++                input_ids,
++                hidden_states,
++                text_model.lm_head,
++                forward_batch,
++                aux_hidden_states,
++                **logits_kwargs,
++            )
++        else:
++            return model.logits_processor(
++                input_ids,
++                hidden_states,
++                model.lm_head,
++                forward_batch,
++                aux_hidden_states,
++                **logits_kwargs,
++            )
+ 
+     def _execute_idle(
+         self, forward_batch: ForwardBatch, pp_proxy_tensors=None

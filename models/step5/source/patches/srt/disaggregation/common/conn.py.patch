@@ -1,0 +1,66 @@
+--- a/srt/disaggregation/common/conn.py
++++ b/srt/disaggregation/common/conn.py
+@@ -490,6 +490,7 @@
+             self.kv_args.system_dp_rank if self.kv_args.system_dp_rank else 0
+         )
+         self.pp_size = get_parallel().pp_size
++        self.step5_heterogeneous = getattr(self.kv_args, "step5_heterogeneous", False)
+         self.pp_rank = self.kv_args.pp_rank
+         self.local_ip = get_local_ip_auto()
+         if get_parallel().enable_kv_cache_sharding:
+@@ -566,7 +567,8 @@
+             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
+             # participate in KV transfer; Otherwise only CP rank 0 sends.
+             self.is_dummy_cp_rank = (
+-                not self.enable_all_cp_ranks_for_transfer
++                not self.step5_heterogeneous
++                and not self.enable_all_cp_ranks_for_transfer
+                 and not cp_tp_group_sharing
+                 and self.attn_cp_size > 1
+                 and self.attn_cp_rank != 0
+@@ -654,7 +656,8 @@
+         lists before transfer instead of suppressing whole ranks.
+         """
+         return (
+-            self.attn_cp_size > 1
++            not self.step5_heterogeneous
++            and self.attn_cp_size > 1
+             and self.attn_cp_rank != 0
+             and not get_parallel().enable_dsa_cache_layer_split
+             and not get_parallel().enable_cp_tp_group_sharing
+@@ -1547,6 +1550,9 @@
+         """Refuse a prefill whose state entries cannot pair with this server's:
+         its own stage when the stage counts match, else every prefill stage."""
+         decode_wire = state_wire(self.kv_args)
++        if self.step5_heterogeneous:
++            from sglang.srt.disaggregation.mooncake import step5_kv_transfer
++            return step5_kv_transfer.check_wires(info, decode_wire)
+         if info.state_wire is not None or not info.state_wires:
+             check_state_wire(info.state_wire, decode_wire)
+             return
+@@ -1691,6 +1697,7 @@
+             info.attn_tp_size != self.attn_tp_size
+             and not self.is_mla_backend
+             and not self.is_hybrid_mla_backend
++            and not self.step5_heterogeneous  # Step5 registers a separate 4:1 scale plane
+         ):
+             block_scale_states = [
+                 st
+@@ -1757,6 +1764,9 @@
+     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
+         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
+         Deterministic for a given (bootstrap_addr, decode engine) pair."""
++        if self.step5_heterogeneous:
++            from sglang.srt.disaggregation.mooncake import step5_kv_transfer
++            return step5_kv_transfer.ranks(self, info)
+         # TP rank mapping
+         if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
+@@ -2642,6 +2652,7 @@
+                 return kv_indices, index_slice, is_last_chunk, True
+         elif (
+             self.kv_mgr.enable_all_cp_ranks_for_transfer
++            and not self.kv_mgr.step5_heterogeneous
+             and not get_parallel().enable_dsa_cache_layer_split
+         ):
+             kv_indices, index_slice = filter_kv_indices_for_cp_rank(

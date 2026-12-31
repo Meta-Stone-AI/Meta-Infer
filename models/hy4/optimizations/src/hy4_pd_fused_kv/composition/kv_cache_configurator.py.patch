@@ -1,0 +1,30 @@
+--- a/kv_cache_configurator.py
++++ b/kv_cache_configurator.py
+@@ -3,6 +3,7 @@
+ import gc
+ import logging
+ import math
++import os
+ from dataclasses import dataclass, field
+ from functools import partial
+ from typing import TYPE_CHECKING, Any, Optional, Tuple
+@@ -3895,6 +3896,19 @@
+     if not is_dsa_model:
+         return kv_cache_dim
+ 
++    if (
++        os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") == "1"
++        and model_config.hf_config.architectures[0] in (
++            "HYV4VLForConditionalGeneration", "HYV4ForCausalLM"
++        )
++        and kv_cache_dtype == torch.float8_e4m3fn
++    ):
++        from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import ROW_BYTES
++
++        if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
++            raise ValueError("Hy4 FP4 MLA needs 512 latent and 64 RoPE elements")
++        return ROW_BYTES
++
+     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
+     # only the backend for the local role determines the local pool layout; the
+     # inactive role may legitimately have a different default backend.

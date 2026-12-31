@@ -1,0 +1,10 @@
+--- a/srt/parser/reasoning_parser_names.py
++++ b/srt/parser/reasoning_parser_names.py
+@@ -44,3 +44,7 @@
+     "response_template",
+     "xing4_0",
+ ]
++
++import os
++if os.getenv("METAINFER_MODEL") == "step5":
++    REASONING_PARSER_NAMES.append("step5")

@@ -1,0 +1,29 @@
+--- a/sglang/srt/distributed/pipeline_layout.py
++++ b/sglang/srt/distributed/pipeline_layout.py
+@@ -133,13 +133,20 @@
+         self, tensor_dict, dst=None, all_gather_group=None, async_send=False
+     ):
+         works = []
++        info = tensor_dict.get("_glm54_pipeline_proxy")
+         for peer in self._destinations(dst):
+-            works.extend(
+-                self.transport.send_tensor_dict(
+-                    tensor_dict, dst=peer, async_send=async_send
+-                )
+-                or []
+-            )
++            wire = tensor_dict
++            if info is not None and info[0] == "front":
++                if self.rank_in_group != 0 or self.layout.widths != (4, 8, 4):
++                    raise RuntimeError("unexpected GLM54 front route")
++                lane = peer - self.layout.offsets[1]
++                if lane not in (self.lane, self.lane + 4):
++                    raise ValueError("bad GLM54 destination")
++                wire = tensor_dict.copy()
++                count = info[1] // 8
++                for name in info[2]:
++                    wire[name] = tensor_dict[name].narrow(0, (lane // 4) * count, count)
++            works.extend(self.transport.send_tensor_dict(wire, dst=peer, async_send=async_send) or [])
+         return works
+ 
+     def recv_tensor_dict(self, src=None, all_gather_group=None):

@@ -1,0 +1,14 @@
+--- a/srt/mem_cache/hicache_storage.py
++++ b/srt/mem_cache/hicache_storage.py
+@@ -105,6 +105,11 @@
+ 
+ class PoolName(str, Enum):
+     """Well-known pool names used as PoolTransfer/PoolEntry identifiers."""
++    STEP5_COMPRESSED_INDEX_KEY = "step5_compressed_index_key"
++    STEP5_FP8_K_SCALE = "step5_fp8_k_scale"
++    STEP5_FP8_V_SCALE = "step5_fp8_v_scale"
++    STEP5_NVFP4_K_SCALE = "step5_nvfp4_k_scale"
++    STEP5_NVFP4_V_SCALE = "step5_nvfp4_v_scale"
+ 
+     KV = "kv"
+     MAMBA = "mamba"

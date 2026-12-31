@@ -1,0 +1,12 @@
+--- a/srt/layers/step5_allreduce.py
++++ b/srt/layers/step5_allreduce.py
+@@ -36,7 +36,8 @@
+     FlashInferTrtllmDeferredFinalizeOutput,
+ )
+ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+-from sglang.srt.runtime_context import get_exec, get_parallel, max_decode_batch_tokens
++from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.step5_compat import max_decode_batch_tokens
+ 
+ 
+ @cache_once

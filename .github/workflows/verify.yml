@@ -1,0 +1,32 @@
+name: CPU checks
+
+"on":
+  pull_request:
+    types: [opened, reopened, synchronize]
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: metainfer-cpu-py312
+    steps:
+      - name: Check out the event commit
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Test the checkout and build documentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'
+          make test
+          make docs-check
+          make lint
+          make docs-site
+          python3 -B tools/build_context.py --check

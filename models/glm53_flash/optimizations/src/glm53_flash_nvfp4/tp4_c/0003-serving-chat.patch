@@ -1,0 +1,47 @@
+--- a/serving_chat.py
++++ b/serving_chat.py
+@@ -2446,6 +2446,8 @@
+         interrupted = False
+         ended_choices: set[int] = set()
+ 
++        finish_choices = []
++
+         def end_frames(close_open_choices: bool):
+             finishes = dict(finish_reasons)
+             if close_open_choices:
+@@ -2467,6 +2469,16 @@
+                     final_finish_reason = "tool_calls"
+ 
+                 matched_stop = finish_reason_data.get("matched")
++                if continuous_usage_stats and not error_aborted and not close_open_choices:
++                    finish_choices.append(
++                        ChatCompletionResponseStreamChoice(
++                            index=idx,
++                            delta=DeltaMessage(),
++                            finish_reason=wire.finish_reason(final_finish_reason),
++                            matched_stop=matched_stop,
++                        )
++                    )
++                    continue
+                 yield build_sse_content(
+                     omit_null_reasoning=wire.omit_null_delta,
+                     chunk_id=wire.response_id(content["meta_info"]["id"]),
+@@ -2760,8 +2772,7 @@
+                 )
+                 yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+ 
+-            # Additional usage chunk
+-            if include_usage:
++            if include_usage or finish_choices:
+                 # Multimodal tokens are per-prompt (input side), so aggregate
+                 # once per prompt (first choice), matching prompt/cached semantics.
+                 total_image_tokens = sum(
+@@ -2795,7 +2806,7 @@
+                 usage_chunk = ChatCompletionStreamResponse(
+                     id=wire.response_id(content["meta_info"]["id"]),
+                     created=created,
+-                    choices=[],  # Empty choices array as per OpenAI spec
++                    choices=finish_choices,
+                     model=request.model,
+                     usage=usage,
+                 )

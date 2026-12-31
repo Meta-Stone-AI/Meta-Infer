@@ -1,0 +1,22 @@
+--- a/data/csrc/sparse_mla_sm120/attention_resolve.cu
++++ b/data/csrc/sparse_mla_sm120/attention_resolve.cu
+@@ -11,6 +11,7 @@
+ 
+ #include "../tvm_ffi_utils.h"
+ #include "attention_descriptor.h"
++#include <flashinfer/attention/sparse_mla_sm120/common/glm_fp4_staging.cuh>
+ 
+ namespace flashinfer::sparse_mla_sm120::execution {
+ 
+@@ -106,7 +107,10 @@
+   const auto format = cache_format_info(mt);
+   const bool inline_scale = format.inline_scale;
+   const bool dual = m.extra_topk > 0;
+-  const int bpt = bytes_per_token(mt);
++  const bool fp4 = mt == ModelType::GLM_NSA && m.row_stride_bytes == GLM_FP4_ROW_BYTES;
++  TVM_FFI_ICHECK(!fp4 || m.variant <= 2 || m.variant == 4)
++      << "unsupported packed GLM KV variant";
++  const int bpt = fp4 ? GLM_FP4_ROW_BYTES : bytes_per_token(mt);
+   TVM_FFI_ICHECK(main_page_supported(mt, m.page_size)) << "unsupported sparse-MLA main page size";
+   TVM_FFI_ICHECK(m.row_stride_bytes >= bpt &&
+                  (inline_scale ? m.row_stride_bytes % 16 == 0 : m.row_stride_bytes == bpt))

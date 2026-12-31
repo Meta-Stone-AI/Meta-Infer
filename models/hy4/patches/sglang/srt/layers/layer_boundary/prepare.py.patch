@@ -1,0 +1,575 @@
+--- a/srt/layers/layer_boundary/prepare.py
++++ b/srt/layers/layer_boundary/prepare.py
+@@ -12,6 +12,7 @@
+ # limitations under the License.
+ # ==============================================================================
+ """Complete pending output, update the residual, and read the consumer input."""
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from functools import partial
+ from typing import Callable, Optional, Tuple, Union
+@@ -293,27 +294,30 @@
+     return hidden_states
+ 
+ 
+-def _run_entry(
+-    hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize],
+-    residual: Optional[torch.Tensor],
+-    forward_batch: ForwardBatch,
+-    norm: torch.nn.Module,
+-    *,
+-    step: Callable,
+-    is_plain_add: bool,
+-    carried_fusions: Tuple[Callable, ...],
+-    carried_read_fusions: Tuple[ReadoutFusion, ...] = (),
+-    read: ResidualReadout = NORM_READOUT,
+-    expected_sum: Optional[SumGroup] = None,
+-    completed_step: Optional[Callable] = None,
+-    pending=None,
+-    written_step: Optional[Callable] = None,
+-    written: bool = False,
+-    update: ResidualUpdate = PLAIN_ADD,
+-    read_context=None,
+-    **call,
+-):
+-    """A boundary's half into a stage: complete what the value carries, a sum
++if _mi_hy4:
++    if _mi_prefill:
++        def _run_entry(
++            hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize],
++            residual: Optional[torch.Tensor],
++            forward_batch: ForwardBatch,
++            norm: torch.nn.Module,
++            *,
++            step: Callable,
++            is_plain_add: bool,
++            carried_fusions: Tuple[Callable, ...],
++            carried_read_fusions: Tuple[ReadoutFusion, ...] = (),
++            read: ResidualReadout = NORM_READOUT,
++            expected_sum: Optional[SumGroup] = None,
++            completed_step: Optional[Callable] = None,
++            pending=None,
++            written_step: Optional[Callable] = None,
++            written: bool = False,
++            gather_rows=None,
++            update: ResidualUpdate = PLAIN_ADD,
++            read_context=None,
++            **call,
++        ):
++            """A boundary's half into a stage: complete what the value carries, a sum
+     or a handoff its producer left for this batch, then run ``step`` on the
+     complete value. Under attention DP the reduction back to this rank's tokens
+     comes first; otherwise one of ``carried_fusions`` may complete it with the
+@@ -321,99 +325,345 @@
+     whose declared sum is already completed uses ``completed_step`` instead;
+     a pending declared sum must match ``expected_sum``. ``call`` is what the stage's read takes (the attention's
+     ``quant_format`` and ``post_residual_addition``)."""
+-    bind = read.bind
+-    if bind is not None:
+-        bound = bind_read(read, forward_batch, read_context)
+-        declared = read.completing_fusions
+-        actual = bound.completing_fusions
+-        carried_read_fusions = tuple(
+-            actual[i]
+-            for i, spec in enumerate(declared)
+-            if any(spec is selected for selected in carried_read_fusions)
+-        )
+-        read = bound
+-    if residual is not None and update.is_plain_add != is_plain_add:
+-        raise RuntimeError("producer update does not match the boundary's capability")
+-    if pending is not None:
+-        if isinstance(pending.owed, DeclaredSum):
+-            if pending.owed.group is not expected_sum:
+-                raise RuntimeError("producer sum does not match the input declaration")
+-        elif expected_sum is not None:
+-            if pending.owed is not None:
+-                raise RuntimeError("a declared input sum carried another completion")
+-            step = completed_step
+-    if pending is not None and isinstance(pending.owed, DeclaredSum):
+-        owed = pending.owed
+-        if owed.complete_sum is not None:
+-            result = _run_read_fusions(
+-                tuple(
+-                    f
+-                    for f in read.completing_fusions
+-                    if f.completes is owed.group and not f.scatters
+-                ),
+-                hidden_states,
+-                residual,
+-                forward_batch,
+-                norm,
+-                read=read,
+-                update=update,
+-                **call,
+-            )
+-            if result is not None:
+-                return result
+-            hidden_states = pending.complete()
+-            step = completed_step
+-    if written and written_step is not None:
+-        step = written_step
+-    if isinstance(hidden_states, (UnreducedOutput, DeferredFinalize)):
+-        owed = hidden_states
+-        if residual is None:
+-            raise RuntimeError(f"{type(owed).__name__} requires residual input")
+-        if expected_sum is not None:
+-            raise RuntimeError(
+-                f"an input that owes its sum by construction arrived as "
+-                f"{type(owed).__name__}"
+-            )
+-        if isinstance(owed, UnreducedOutput) and owed.reduce_to_dp_local is not None:
+-            hidden_states = complete_owed(owed)
+-        else:
+-            read_candidates = tuple(
+-                fused
+-                for fused in carried_read_fusions
+-                if (
+-                    isinstance(owed, DeferredFinalize)
+-                    and fused.completes is owed.completion_group
++            bind = read.bind
++            if bind is not None:
++                bound = bind_read(read, forward_batch, read_context)
++                declared = read.completing_fusions
++                actual = bound.completing_fusions
++                carried_read_fusions = tuple(
++                    actual[i]
++                    for i, spec in enumerate(declared)
++                    if any(spec is selected for selected in carried_read_fusions)
+                 )
+-                or (
+-                    isinstance(owed, UnreducedOutput)
+-                    and _sum_group(fused.completes) is owed.group
++                read = bound
++            if residual is not None and update.is_plain_add != is_plain_add:
++                raise RuntimeError("producer update does not match the boundary's capability")
++            if pending is not None:
++                if isinstance(pending.owed, DeclaredSum):
++                    if pending.owed.group is not expected_sum:
++                        raise RuntimeError("producer sum does not match the input declaration")
++                elif expected_sum is not None:
++                    if pending.owed is not None:
++                        raise RuntimeError("a declared input sum carried another completion")
++                    step = completed_step
++            if pending is not None and isinstance(pending.owed, DeclaredSum):
++                owed = pending.owed
++                if owed.complete_sum is not None:
++                    result = _run_read_fusions(
++                        tuple(
++                            f
++                            for f in read.completing_fusions
++                            if f.completes is owed.group and not f.scatters
++                        ),
++                        hidden_states,
++                        residual,
++                        forward_batch,
++                        norm,
++                        read=read,
++                        update=update,
++                        **call,
++                    )
++                    if result is not None:
++                        return result
++                    hidden_states = pending.complete()
++                    step = completed_step
++            if written and written_step is not None:
++                step = written_step
++            if isinstance(hidden_states, (UnreducedOutput, DeferredFinalize)):
++                owed = hidden_states
++                if residual is None:
++                    raise RuntimeError(f"{type(owed).__name__} requires residual input")
++                if expected_sum is not None:
++                    raise RuntimeError(
++                        f"an input that owes its sum by construction arrived as "
++                        f"{type(owed).__name__}"
++                    )
++                if isinstance(owed, UnreducedOutput) and owed.reduce_to_dp_local is not None:
++                    hidden_states = complete_owed(owed)
++                else:
++                    read_candidates = tuple(
++                        fused
++                        for fused in carried_read_fusions
++                        if (
++                            isinstance(owed, DeferredFinalize)
++                            and fused.completes is owed.completion_group
++                        )
++                        or (
++                            isinstance(owed, UnreducedOutput)
++                            and _sum_group(fused.completes) is owed.group
++                        )
++                    )
++                    result = _run_read_fusions(
++                        read_candidates,
++                        owed,
++                        residual,
++                        forward_batch,
++                        norm,
++                        read=read,
++                        update=update,
++                        **call,
++                    )
++                    if result is not None:
++                        return result
++                    for fused in carried_fusions:
++                        result = fused(
++                            owed, residual, forward_batch, call.get("post_residual_addition")
++                        )
++                        if result is not None:
++                            return result
++                    if isinstance(owed, DeferredFinalize) or owed.partial.shape[0] != 0:
++                        hidden_states = complete_owed(owed)
++                    else:
++                        hidden_states = owed.partial
++            if bind is not None:
++                call["read"] = read
++            if gather_rows is not None and getattr(step, "func", None) is _then_attn_cp_gather:
++                call["gather_rows"] = gather_rows
++            return step(hidden_states, residual, forward_batch, norm, update=update, **call)
++    else:
++        def _run_entry(
++            hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize],
++            residual: Optional[torch.Tensor],
++            forward_batch: ForwardBatch,
++            norm: torch.nn.Module,
++            *,
++            step: Callable,
++            is_plain_add: bool,
++            carried_fusions: Tuple[Callable, ...],
++            carried_read_fusions: Tuple[ReadoutFusion, ...] = (),
++            read: ResidualReadout = NORM_READOUT,
++            expected_sum: Optional[SumGroup] = None,
++            completed_step: Optional[Callable] = None,
++            pending=None,
++            written_step: Optional[Callable] = None,
++            written: bool = False,
++            update: ResidualUpdate = PLAIN_ADD,
++            read_context=None,
++            **call,
++        ):
++            """A boundary's half into a stage: complete what the value carries, a sum
++    or a handoff its producer left for this batch, then run ``step`` on the
++    complete value. Under attention DP the reduction back to this rank's tokens
++    comes first; otherwise one of ``carried_fusions`` may complete it with the
++    residual add and the read, and an empty batch has nothing to sum. An input
++    whose declared sum is already completed uses ``completed_step`` instead;
++    a pending declared sum must match ``expected_sum``. ``call`` is what the stage's read takes (the attention's
++    ``quant_format`` and ``post_residual_addition``)."""
++            bind = read.bind
++            if bind is not None:
++                bound = bind_read(read, forward_batch, read_context)
++                declared = read.completing_fusions
++                actual = bound.completing_fusions
++                carried_read_fusions = tuple(
++                    actual[i]
++                    for i, spec in enumerate(declared)
++                    if any(spec is selected for selected in carried_read_fusions)
+                 )
+-            )
+-            result = _run_read_fusions(
+-                read_candidates,
+-                owed,
+-                residual,
+-                forward_batch,
+-                norm,
+-                read=read,
+-                update=update,
+-                **call,
++                read = bound
++            if residual is not None and update.is_plain_add != is_plain_add:
++                raise RuntimeError("producer update does not match the boundary's capability")
++            if pending is not None:
++                if isinstance(pending.owed, DeclaredSum):
++                    if pending.owed.group is not expected_sum:
++                        raise RuntimeError("producer sum does not match the input declaration")
++                elif expected_sum is not None:
++                    if pending.owed is not None:
++                        raise RuntimeError("a declared input sum carried another completion")
++                    step = completed_step
++            if pending is not None and isinstance(pending.owed, DeclaredSum):
++                owed = pending.owed
++                if owed.complete_sum is not None:
++                    result = _run_read_fusions(
++                        tuple(
++                            f
++                            for f in read.completing_fusions
++                            if f.completes is owed.group and not f.scatters
++                        ),
++                        hidden_states,
++                        residual,
++                        forward_batch,
++                        norm,
++                        read=read,
++                        update=update,
++                        **call,
++                    )
++                    if result is not None:
++                        return result
++                    hidden_states = pending.complete()
++                    step = completed_step
++            if written and written_step is not None:
++                step = written_step
++            if isinstance(hidden_states, (UnreducedOutput, DeferredFinalize)):
++                owed = hidden_states
++                if residual is None:
++                    raise RuntimeError(f"{type(owed).__name__} requires residual input")
++                if expected_sum is not None:
++                    raise RuntimeError(
++                        f"an input that owes its sum by construction arrived as "
++                        f"{type(owed).__name__}"
++                    )
++                if isinstance(owed, UnreducedOutput) and owed.reduce_to_dp_local is not None:
++                    hidden_states = complete_owed(owed)
++                else:
++                    read_candidates = tuple(
++                        fused
++                        for fused in carried_read_fusions
++                        if (
++                            isinstance(owed, DeferredFinalize)
++                            and fused.completes is owed.completion_group
++                        )
++                        or (
++                            isinstance(owed, UnreducedOutput)
++                            and _sum_group(fused.completes) is owed.group
++                        )
++                    )
++                    result = _run_read_fusions(
++                        read_candidates,
++                        owed,
++                        residual,
++                        forward_batch,
++                        norm,
++                        read=read,
++                        update=update,
++                        **call,
++                    )
++                    if result is not None:
++                        return result
++                    for fused in carried_fusions:
++                        result = fused(
++                            owed, residual, forward_batch, call.get("post_residual_addition")
++                        )
++                        if result is not None:
++                            return result
++                    if isinstance(owed, DeferredFinalize) or owed.partial.shape[0] != 0:
++                        hidden_states = complete_owed(owed)
++                    else:
++                        hidden_states = owed.partial
++            if bind is not None:
++                call["read"] = read
++            return step(hidden_states, residual, forward_batch, norm, update=update, **call)
++else:
++    def _run_entry(
++        hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize],
++        residual: Optional[torch.Tensor],
++        forward_batch: ForwardBatch,
++        norm: torch.nn.Module,
++        *,
++        step: Callable,
++        is_plain_add: bool,
++        carried_fusions: Tuple[Callable, ...],
++        carried_read_fusions: Tuple[ReadoutFusion, ...] = (),
++        read: ResidualReadout = NORM_READOUT,
++        expected_sum: Optional[SumGroup] = None,
++        completed_step: Optional[Callable] = None,
++        pending=None,
++        written_step: Optional[Callable] = None,
++        written: bool = False,
++        update: ResidualUpdate = PLAIN_ADD,
++        read_context=None,
++        **call,
++    ):
++        """A boundary's half into a stage: complete what the value carries, a sum
++    or a handoff its producer left for this batch, then run ``step`` on the
++    complete value. Under attention DP the reduction back to this rank's tokens
++    comes first; otherwise one of ``carried_fusions`` may complete it with the
++    residual add and the read, and an empty batch has nothing to sum. An input
++    whose declared sum is already completed uses ``completed_step`` instead;
++    a pending declared sum must match ``expected_sum``. ``call`` is what the stage's read takes (the attention's
++    ``quant_format`` and ``post_residual_addition``)."""
++        bind = read.bind
++        if bind is not None:
++            bound = bind_read(read, forward_batch, read_context)
++            declared = read.completing_fusions
++            actual = bound.completing_fusions
++            carried_read_fusions = tuple(
++                actual[i]
++                for i, spec in enumerate(declared)
++                if any(spec is selected for selected in carried_read_fusions)
+             )
+-            if result is not None:
+-                return result
+-            for fused in carried_fusions:
+-                result = fused(
+-                    owed, residual, forward_batch, call.get("post_residual_addition")
++            read = bound
++        if residual is not None and update.is_plain_add != is_plain_add:
++            raise RuntimeError("producer update does not match the boundary's capability")
++        if pending is not None:
++            if isinstance(pending.owed, DeclaredSum):
++                if pending.owed.group is not expected_sum:
++                    raise RuntimeError("producer sum does not match the input declaration")
++            elif expected_sum is not None:
++                if pending.owed is not None:
++                    raise RuntimeError("a declared input sum carried another completion")
++                step = completed_step
++        if pending is not None and isinstance(pending.owed, DeclaredSum):
++            owed = pending.owed
++            if owed.complete_sum is not None:
++                result = _run_read_fusions(
++                    tuple(
++                        f
++                        for f in read.completing_fusions
++                        if f.completes is owed.group and not f.scatters
++                    ),
++                    hidden_states,
++                    residual,
++                    forward_batch,
++                    norm,
++                    read=read,
++                    update=update,
++                    **call,
+                 )
+                 if result is not None:
+                     return result
+-            if isinstance(owed, DeferredFinalize) or owed.partial.shape[0] != 0:
++                hidden_states = pending.complete()
++                step = completed_step
++        if written and written_step is not None:
++            step = written_step
++        if isinstance(hidden_states, (UnreducedOutput, DeferredFinalize)):
++            owed = hidden_states
++            if residual is None:
++                raise RuntimeError(f"{type(owed).__name__} requires residual input")
++            if expected_sum is not None:
++                raise RuntimeError(
++                    f"an input that owes its sum by construction arrived as "
++                    f"{type(owed).__name__}"
++                )
++            if isinstance(owed, UnreducedOutput) and owed.reduce_to_dp_local is not None:
+                 hidden_states = complete_owed(owed)
+             else:
+-                hidden_states = owed.partial
+-    if bind is not None:
+-        call["read"] = read
+-    return step(hidden_states, residual, forward_batch, norm, update=update, **call)
++                read_candidates = tuple(
++                    fused
++                    for fused in carried_read_fusions
++                    if (
++                        isinstance(owed, DeferredFinalize)
++                        and fused.completes is owed.completion_group
++                    )
++                    or (
++                        isinstance(owed, UnreducedOutput)
++                        and _sum_group(fused.completes) is owed.group
++                    )
++                )
++                result = _run_read_fusions(
++                    read_candidates,
++                    owed,
++                    residual,
++                    forward_batch,
++                    norm,
++                    read=read,
++                    update=update,
++                    **call,
++                )
++                if result is not None:
++                    return result
++                for fused in carried_fusions:
++                    result = fused(
++                        owed, residual, forward_batch, call.get("post_residual_addition")
++                    )
++                    if result is not None:
++                        return result
++                if isinstance(owed, DeferredFinalize) or owed.partial.shape[0] != 0:
++                    hidden_states = complete_owed(owed)
++                else:
++                    hidden_states = owed.partial
++        if bind is not None:
++            call["read"] = read
++        return step(hidden_states, residual, forward_batch, norm, update=update, **call)
+ 
+ 
+ def _update_read(
+@@ -564,24 +814,65 @@
+     return _tp_all_reduce_with_scattered_residual(hidden_states, residual, norm, read)
+ 
+ 
+-def _then_attn_cp_gather(
+-    hidden_states: torch.Tensor,
+-    residual: torch.Tensor,
+-    forward_batch: ForwardBatch,
+-    norm: torch.nn.Module,
+-    *,
+-    cache=None,
+-    gather: Callable,
+-    update: ResidualUpdate = PLAIN_ADD,
+-    **call,
+-):
+-    """DSA and MLA CP: complete this rank's shard, then gather the shards, of
++if _mi_hy4:
++    if _mi_prefill:
++        def _then_attn_cp_gather(
++            hidden_states: torch.Tensor,
++            residual: torch.Tensor,
++            forward_batch: ForwardBatch,
++            norm: torch.nn.Module,
++            *,
++            cache=None,
++            gather: Callable,
++            gather_rows: Callable = attn_cp_interleave_gather,
++            update: ResidualUpdate = PLAIN_ADD,
++            **call,
++        ):
++            """DSA and MLA CP: complete this rank's shard, then gather the shards, of
+     equal length, over the attention-CP group. The residual stays on the
+     shard."""
+-    hidden_states, residual = gather(
+-        hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
+-    )
+-    return attn_cp_interleave_gather(hidden_states), residual
++            hidden_states, residual = gather(
++                hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
++            )
++            return gather_rows(hidden_states), residual
++    else:
++        def _then_attn_cp_gather(
++            hidden_states: torch.Tensor,
++            residual: torch.Tensor,
++            forward_batch: ForwardBatch,
++            norm: torch.nn.Module,
++            *,
++            cache=None,
++            gather: Callable,
++            update: ResidualUpdate = PLAIN_ADD,
++            **call,
++        ):
++            """DSA and MLA CP: complete this rank's shard, then gather the shards, of
++    equal length, over the attention-CP group. The residual stays on the
++    shard."""
++            hidden_states, residual = gather(
++                hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
++            )
++            return attn_cp_interleave_gather(hidden_states), residual
++else:
++    def _then_attn_cp_gather(
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor,
++        forward_batch: ForwardBatch,
++        norm: torch.nn.Module,
++        *,
++        cache=None,
++        gather: Callable,
++        update: ResidualUpdate = PLAIN_ADD,
++        **call,
++    ):
++        """DSA and MLA CP: complete this rank's shard, then gather the shards, of
++    equal length, over the attention-CP group. The residual stays on the
++    shard."""
++        hidden_states, residual = gather(
++            hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
++        )
++        return attn_cp_interleave_gather(hidden_states), residual
+ 
+ 
+ def _move_before_read(

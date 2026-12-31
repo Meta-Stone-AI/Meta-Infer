@@ -1,0 +1,57 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/managers/scheduler.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/managers/scheduler.py
+@@ -452,6 +452,7 @@
+ 
+ 
+ logger = logging.getLogger(__name__)
++METAINFER_HY4_ENABLE_STABLE_PP_CHUNK = os.environ.get("METAINFER_HY4_ENABLE_STABLE_PP_CHUNK") == "1"
+ 
+ # Cap on rids printed per --log-schedule-decisions line.
+ _MAX_LOGGED_RIDS = 16
+@@ -4701,10 +4702,37 @@
+             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+         )
+ 
++        def apply_hy4_pp_chunk(req):
++            if adder.can_run_list or not adder.rem_chunk_tokens:
++                return
++            cap = getattr(req, "_hy4_pp_chunk_cap", None)
++            if cap is None:
++                # Only the active request has completed its prefix match.
++                pending = len(req.full_untruncated_fill_ids) - req.prefix_len
++                pending += sum(
++                    max(0, len(other.origin_input_ids) - other.prefix_len)
++                    for other in self.waiting_queue if other is not req
++                )
++                quantum = max(256, self.page_size)
++                shards = get_parallel().pp_size
++                cap = max(1536, math.ceil(pending / (shards * quantum)) * quantum)
++                req._hy4_pp_chunk_cap = cap = min(self.chunked_prefill_size, cap)
++                if cap < self.chunked_prefill_size and not getattr(self, "_hy4_combo_cap_seen", False):
++                    logger.info("HY4 combo PP fixed cap=%d original=%d", cap, self.chunked_prefill_size)
++                    self._hy4_combo_cap_seen = True
++            adder.rem_chunk_tokens = min(adder.rem_chunk_tokens, cap)
++
++        stable_pp = (
++            METAINFER_HY4_ENABLE_STABLE_PP_CHUNK and get_parallel().pp_size == 4
++            and get_disagg().disaggregation_mode == "prefill"
++            and self.chunked_prefill_size and self.chunked_prefill_size > 0
++        )
+         # The request between two chunks: in chunked_reqs, not in waiting_queue.
+         resumed_req = self.chunked_req
+         if resumed_req is not None:
+             resumed_req.init_next_round_input()
++            if stable_pp:
++                apply_hy4_pp_chunk(resumed_req)
+             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+                 resumed_req,
+                 self.waiting_queue,
+@@ -4854,6 +4882,8 @@
+                     if bounded_active:
+                         self.policy.mark_admission_skipped(req)
+                     continue
++            if stable_pp:
++                apply_hy4_pp_chunk(req)
+             res = adder.add_one_req(
+                 req,
+                 has_chunked_req=(self.chunked_req is not None),

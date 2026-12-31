@@ -1,0 +1,119 @@
+{
+  "/opt/meta-infer/glm_flash/hot_whole_suffix.py": [
+    {
+      "source": "helpers/hot_whole_suffix.py",
+      "method": "overlay",
+      "source_sha256": "1a4642b3005bfa0a4bded172d8d7a351a9a78488548a767e37b334be25560046",
+      "base_sha256": null,
+      "output_sha256": "1a4642b3005bfa0a4bded172d8d7a351a9a78488548a767e37b334be25560046"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/lowm_tma.py": [
+    {
+      "source": "helpers/lowm_tma.py",
+      "method": "overlay",
+      "source_sha256": "5e2340065b086d1165402141802bb81ff93a0781998090e72ed9f700ea5ae173",
+      "base_sha256": null,
+      "output_sha256": "5e2340065b086d1165402141802bb81ff93a0781998090e72ed9f700ea5ae173"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/fused_owner_epilogue.py": [
+    {
+      "source": "helpers/fused_owner_epilogue.py",
+      "method": "overlay",
+      "source_sha256": "ef8f56d4e45ddfd16977a70cafa4f9ac477c6192616e7bc5f92cba8b9668953d",
+      "base_sha256": null,
+      "output_sha256": "ef8f56d4e45ddfd16977a70cafa4f9ac477c6192616e7bc5f92cba8b9668953d"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/reduced_greedy_head.py": [
+    {
+      "source": "helpers/reduced_greedy_head.py",
+      "method": "overlay",
+      "source_sha256": "19f35a3d52936c81bb1d6899138f0f247f159e1d7085948f3a5d8acc76b9b106",
+      "base_sha256": null,
+      "output_sha256": "19f35a3d52936c81bb1d6899138f0f247f159e1d7085948f3a5d8acc76b9b106"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/kda_owner_hook.py": [
+    {
+      "source": "patches/kda_owner_hook.patch",
+      "method": "patch",
+      "source_sha256": "01f529ba01a9f6b65e3dd7ca893733713c9ff8b829b263f8209feaba4392f1a1",
+      "base_sha256": "124acc0ea9f2d9cbdceeabb870261de1fdc999bc7f2033151780a54d135e9999",
+      "output_sha256": "4484a5aeabb9d5e2fec7ff3a9ac684c6a3fe917a36351a33ad99c07a669dc72e"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/linear/fused_kda_conv_recurrent_verify.py": [
+    {
+      "source": "patches/fused_kda_conv_recurrent_verify.patch",
+      "method": "patch",
+      "source_sha256": "b3a80ebe05a00ec6ef84d821e113b9cf8c3e4eb681920f6d6de516ea9df61715",
+      "base_sha256": "7b8a2e5005a495c604527fe8fdb7f109ebfbc70ae0e4eadc3f1cc28187e3c77a",
+      "output_sha256": "b160f79363af35b36c4fe63f7c2a1299a5b0c9608906aae603f1a44841487765"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py": [
+    {
+      "source": "patches/kda_replayssm_spec_decode.patch",
+      "method": "patch",
+      "source_sha256": "3edc84664a27ca346a5ddaab5ea216cfe865d02b68bcf639a363b8355c8772b9",
+      "base_sha256": "ce7cea6f38697f228e133aa56363b19417bb8227966cbedc8d3c0bd689fd81a9",
+      "output_sha256": "8658c1301e079ce912296b20efe65bda1803dce7ed7319697b54b2e7289ea451"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/linear/kda_backend.py": [
+    {
+      "source": "patches/kda_backend.patch",
+      "method": "patch",
+      "source_sha256": "5171032ddb9a4e2c7d04c3ad575987001d25813945287a9f566ed481a9afb953",
+      "base_sha256": "0b0b6bb90591af0d78e34de80966ffafb49611143a9867dc0101738e4570c9c5",
+      "output_sha256": "28737a22782e5b6bf45a4e52cea2c8d5bf436c83e966680b5dd1891c5d5ea705"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layer_boundary/ops.py": [
+    {
+      "source": "patches/ops.patch",
+      "method": "patch",
+      "source_sha256": "2055629992a52d27deab13a86b27a70e3373196049708fec412d926997975a98",
+      "base_sha256": "d89a4e3c4f82fc3200aca1fa0a9af3a5daf9cd6df3a24a39ad7cf4ae254045c1",
+      "output_sha256": "4fbe104527b10117b9109a500ff7f412e1a3fd60f8ab378210a607c7c623ac72"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/logits_processor.py": [
+    {
+      "source": "patches/logits_processor.patch",
+      "method": "patch",
+      "source_sha256": "a629647de054c2c1218ac8d85a05b07edd921ae1376d24efb9148271167ffd5c",
+      "base_sha256": "7dcfc452fe99f5750fc3117bb9a98b01c433282ddc768bd11d6140db15b1ae42",
+      "output_sha256": "f990ac2dfc345b7b2c9cbef9d8d7e96ddcc3f59528c612cb5912eb79be1d126e"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py": [
+    {
+      "source": "patches/fused_moe.patch",
+      "method": "patch",
+      "source_sha256": "c4039bd999093971d7d088b8b1e814bd4c82339528ebb5633af5f7b671ce9fb3",
+      "base_sha256": "4198a7f65d22468025fdb880d62f6a0ade99bdf63229b95c29f5169d33441cd4",
+      "output_sha256": "5f4f14ff400ef2f7afb9bc3ea0d783d59cc13b60099cae37177b4d7aa4c3cec4"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/schedule_policy.py": [
+    {
+      "source": "patches/schedule_policy.patch",
+      "method": "patch",
+      "source_sha256": "19d698147eafb5fcb1f52b3db9d299eff8940a8f58bb66d28b38bfcd8bcc0428",
+      "base_sha256": "749e44935560f934d47ef93b9c67f99e1243af4424e656d7851e8fc8597ec305",
+      "output_sha256": "b6cb5f7f2fa77b763816d149e4960a2d4c9e47b5f3a2d86dc5d22c68c6f1e6fe"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/tokenizer_manager.py": [
+    {
+      "source": "patches/tokenizer_manager.patch",
+      "method": "patch",
+      "source_sha256": "698c03637046b3e6eae1668a6444f8a3f1d641829a822333c81159db5c60f782",
+      "base_sha256": "d1309a3f9ee6781587f592e132481be2ea185a01e324a93ae40dc81e6fedf3ca",
+      "output_sha256": "57ef16a7e3622f880dc180805454a7ec71b4a47e8455f48f0bdf3100e773afce"
+    }
+  ]
+}

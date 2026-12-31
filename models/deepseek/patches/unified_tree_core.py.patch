@@ -1,0 +1,74 @@
+--- a/srt/mem_cache/unified_cache/unified_tree_core.py
++++ b/srt/mem_cache/unified_cache/unified_tree_core.py
+@@ -457,6 +457,8 @@
+     TAIL = auto()
+ 
+ 
++from sglang.srt import dsv41_radix as _fast_radix
++
+ class _InsertWalkState(msgspec.Struct):
+     """In-flight resumable-insert state persisted across step barriers."""
+ 
+@@ -474,6 +476,7 @@
+     overlap_prefix_len: int = 0
+     # Emitted actions awaiting the next barrier flush (or the final step).
+     pending_actions: list[CacheAction | ComponentAction] = []
++    offset_walk: bool = False
+     # The node the walk's last buffer-only backup ended on; later chains stop there.
+     backup_chain_tail: Optional[NodeId] = None
+ 
+@@ -995,7 +998,7 @@
+         key, _ = key.maybe_to_bigram_view(self.is_eagle)
+         if len(key) == 0:
+             return self._empty_match_result
+-        key = key.page_aligned(self.page_size)
++        key = _fast_radix.align_read(key,self.page_size)
+         if len(key) == 0:
+             return self._empty_match_result
+ 
+@@ -1328,6 +1331,7 @@
+ 
+         self._ongoing_insert_walk_state = _InsertWalkState(
+             phase=_InsertPhase.WALK,
++            offset_walk=_fast_radix.mode()>=2 and self.page_size>1,
+             node=self.root_node,
+             key=key,
+             value=value,
+@@ -1439,8 +1443,17 @@
+     def _insert_walk_step(self, state: _InsertWalkState) -> None:
+         """Process one walked node, appending its barrier actions to the state."""
+         key = state.key
+-        child_key = key.child_key(self.page_size) if len(key) else None
++        offset=state.total_prefix_length if state.offset_walk else 0
++        child_key=key.child_key_at(offset,self.page_size) if offset<len(key) else None
++        if state.offset_walk and _fast_radix.mode()==3:
++            _fast_radix.check_child(key,offset,self.page_size,child_key)
+         if child_key not in state.node.children:
++            if state.offset_walk:
++                if offset:
++                    state.key=key[offset:]
++                if _fast_radix.mode()==3:
++                    _fast_radix.COUNTS[5]+=1
++                    if offset:_fast_radix.COUNTS[4]-=len(state.key)
+             state.phase = _InsertPhase.COMMIT
+             return
+         step_actions = state.pending_actions
+@@ -1448,7 +1461,7 @@
+         # Under joint_lru an access to only the prefix keeps the suffix's recency.
+         suffix_time = node.last_access_time if self.joint_lru is not None else None
+         self._touch_node(node)
+-        prefix_len = node.key.match(key, page_size=self.page_size)
++        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
+         if prefix_len < len(node.key):
+             suffix = node
+             node, action = self._split_node(node.key, node, prefix_len)
+@@ -1545,7 +1558,8 @@
+             state.pending_actions.append(self._insert_backup_action(state, node))
+         state.node = node
+         state.total_prefix_length += prefix_len
+-        state.key = state.key[prefix_len:]
++        if not state.offset_walk:
++            state.key = state.key[prefix_len:]
+         state.value = state.value[prefix_len:]
+         state.overlap_node = None
+         state.overlap_prefix_len = 0

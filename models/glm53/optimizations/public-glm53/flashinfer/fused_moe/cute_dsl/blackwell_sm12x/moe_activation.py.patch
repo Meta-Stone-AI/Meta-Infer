@@ -1,0 +1,14 @@
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_activation.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_activation.py
+@@ -111,6 +111,11 @@
+       z = 0.7978845608*(g + 0.044715*g^3))
+     - swigluoai: ``g*sigmoid(alpha*g)*(u+beta)``, clamped when ``limit`` is set
+     """
++    # GLM SiLU diagnostic: native CUTLASS materializes FC1 output in BF16.
++    # Keep the existing FP4 bytes, scales, and post-activation quantization.
++    if cutlass.const_expr(activation == "silu"):
++        g = Float32(cutlass.BFloat16(g))
++        u = Float32(cutlass.BFloat16(u))
+     if cutlass.const_expr(activation == "swigluoai_uninterleave"):
+         if cutlass.const_expr(limit is not None):
+             lim = Float32(limit)

@@ -1,0 +1,98 @@
+{
+  "/opt/meta-infer/dsv41/mxfp8/control.json": [
+    {
+      "source": "src/dsv41_flash/frozen/control.json",
+      "method": "overlay",
+      "source_sha256": "12e0a960fec90bfe4fb234bedebb4d820877efb287cd18e19c253535dcb94259",
+      "base_sha256": null,
+      "output_sha256": "12e0a960fec90bfe4fb234bedebb4d820877efb287cd18e19c253535dcb94259"
+    }
+  ],
+  "/opt/meta-infer/dsv41/mxfp8/policy.py": [
+    {
+      "source": "src/dsv41_flash/frozen/policy.py",
+      "method": "overlay",
+      "source_sha256": "41edcd04ef5c3c10c536a651e10b837c1d1fc51ea933bc35939fc36f0efe48b5",
+      "base_sha256": null,
+      "output_sha256": "41edcd04ef5c3c10c536a651e10b837c1d1fc51ea933bc35939fc36f0efe48b5"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/distributed/communication_op.py": [
+    {
+      "source": "src/dsv41_flash/frozen/communication_op.py",
+      "method": "overlay",
+      "source_sha256": "84b2bb64ceee2904f56d187a31f8756efaa16e58f88d057ac36673656f51a717",
+      "base_sha256": "5572d3c7675ac9c7d7fc81e4c54e572f91368ed85ad6fa8f412b7345a25bc3d2",
+      "output_sha256": "84b2bb64ceee2904f56d187a31f8756efaa16e58f88d057ac36673656f51a717",
+      "release_sha256": [
+        "5579173ba785deacd788559a231ede279232c194bd157a0e5048386f3885daea"
+      ]
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/communicator_dsa_cp.py": [
+    {
+      "source": "src/dsv41_flash/frozen/communicator_dsa_cp.py",
+      "method": "overlay",
+      "source_sha256": "63cdae4924c8686f9a63addcddab336c479b3020dd6ab3e5005861cbb00807af",
+      "base_sha256": "5446c365602255893c64a2134e7f6252c887f18bd32c400c81e588388dabc65c",
+      "output_sha256": "63cdae4924c8686f9a63addcddab336c479b3020dd6ab3e5005861cbb00807af",
+      "release_sha256": [
+        "43016fd65b7373a7db5aef202bbfe34188bc8e1a9f626ec9d831ab5b9a3bbada"
+      ]
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/dsv41_cp_mxfp8.py": [
+    {
+      "source": "src/dsv41_flash/frozen/dsv41_cp_mxfp8.py",
+      "method": "overlay",
+      "source_sha256": "50fdae56a3cd1365c39e9f433512c614ca37db592061a072c614f802c8561b15",
+      "base_sha256": null,
+      "output_sha256": "50fdae56a3cd1365c39e9f433512c614ca37db592061a072c614f802c8561b15"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/dsv41_cp_fp8_collectives.py": [
+    {
+      "source": "src/dsv41_flash/frozen/dsv41_cp_fp8_collectives.py",
+      "method": "overlay",
+      "source_sha256": "a284ba5e85614f83dcac19b050b0cdd23f6365458c78b8448d5107f791758156",
+      "base_sha256": null,
+      "output_sha256": "a284ba5e85614f83dcac19b050b0cdd23f6365458c78b8448d5107f791758156"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py": [
+    {
+      "source": "src/dsv41_flash/frozen/flashinfer_cutlass.py",
+      "method": "overlay",
+      "source_sha256": "fc76f08f65357f0a037f862229edf3d2778a559bd8e749035073c40d81f71ed1",
+      "base_sha256": "07d062ab65db98b1aa5bea838a63287a64badae240631b4aabb240d248aca254",
+      "output_sha256": "fc76f08f65357f0a037f862229edf3d2778a559bd8e749035073c40d81f71ed1",
+      "release_sha256": [
+        "e5f99009d90600b211ff483e29e1405c7b1fa65865ef7f5ba29da26c25c5a20c"
+      ]
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/quantization/fp8.py": [
+    {
+      "source": "src/dsv41_flash/frozen/fp8.py",
+      "method": "overlay",
+      "source_sha256": "3de84c9716e5b6d33e947f7d6942ebad679b3de284363ec738943c2a122f2212",
+      "base_sha256": "e05e0c165dd91a474be1ffc89c58a589d87fac0ae36b08090129e722f319f55d",
+      "output_sha256": "3de84c9716e5b6d33e947f7d6942ebad679b3de284363ec738943c2a122f2212",
+      "release_sha256": [
+        "d2a2737240df55ace10c576e9f95c2e1409dcb5316ea8982ada14c62e004ddef"
+      ]
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/deepseek_v4.py": [
+    {
+      "source": "src/dsv41_flash/frozen/deepseek_v4.py",
+      "method": "overlay",
+      "source_sha256": "6f9b1f22142ee16f2a3c7f57ce73af2055c11704f99299d9970e0069436c752e",
+      "base_sha256": "0e78ca98c3f57cea9fd402b3a349af53c634e8a5a4491804c7a32057d7ac536b",
+      "output_sha256": "6f9b1f22142ee16f2a3c7f57ce73af2055c11704f99299d9970e0069436c752e",
+      "release_sha256": [
+        "be0ff716d679357383adf7f27d3b93cae09e775b4cf7fa3447921008c67176c2"
+      ]
+    }
+  ]
+}

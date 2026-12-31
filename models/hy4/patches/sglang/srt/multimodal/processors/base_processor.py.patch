@@ -1,0 +1,18 @@
+--- a/srt/multimodal/processors/base_processor.py
++++ b/srt/multimodal/processors/base_processor.py
+@@ -1,3 +1,4 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import asyncio
+ import concurrent
+ import concurrent.futures
+@@ -243,6 +244,10 @@
+     # Artifact-based processors may keep their prompt/M-RoPE fast path even
+     # when artifact retention is disabled.
+     uses_media_artifacts_without_cache = False
++    # Modality -> placeholder text inserted where a 'string'-format chat template
++    # would drop media parts; None keeps the text-only flattening.
++    if _mi_hy4:
++        string_content_media_placeholders: Optional[Dict[str, str]] = None
+     # Placeholder tokens that the loader matches per modality; a processor without
+     # them reads media its own way, so callers cannot tell which media it reads.
+     mm_tokens: Optional[MultimodalSpecialTokens] = None

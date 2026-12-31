@@ -1,0 +1,119 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/models/hy4_nvfp4_packed_cp.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/models/hy4_nvfp4_packed_cp.py
+@@ -1,6 +1,7 @@
+ """Send packed FP4 activations and router outputs over the 4-rank Prefill gather."""
+
+ import logging
++import os
+
+ from flashinfer import nvfp4_block_scale_interleave
+ from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+@@ -18,8 +19,64 @@
+ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
++import triton
++import triton.language as tl
+
+ 
++PACKET_WIDTH = 3520
++ACTIVATION_WIDTH = 3072
++SCALE_WIDTH = 384
++EXPERTS_PER_TOKEN = 8
++
++
++@triton.jit
++def _unpack(
++    packet, activation, scale, weight, expert_id, rows: tl.constexpr,
++    activation_programs: tl.constexpr, block: tl.constexpr,
++):
++    program = tl.program_id(0)
++    lane = tl.arange(0, block)
++    if program < activation_programs:
++        offset = program * block + lane
++        row = offset // 3072
++        col = offset % 3072
++        valid = row < rows
++        value = tl.load(packet + row * 3520 + col, valid, 0)
++        tl.store(activation + offset, value, valid)
++    else:
++        offset = (program - activation_programs) * block + lane
++        row = offset // 512
++        col = offset % 512
++        valid = (row < rows) & (col < 448)
++        value = tl.load(packet + row * 3520 + 3072 + col, valid, 0)
++        # FlashInfer interleaves each 128x4 tile as [inner row, row group, scale].
++        swizzled = (row // 128 * 96 + col // 4) * 512
++        swizzled += (row % 32) * 16 + (row % 128 // 32) * 4 + col % 4
++        tl.store(scale + swizzled, value, valid & (col < 384))
++        tl.store(weight + row * 32 + col - 384, value, valid & (col >= 384) & (col < 416))
++        tl.store(expert_id + row * 32 + col - 416, value, valid & (col >= 416))
++
++
++def unpack_nvfp4_packet(packet):
++    """Return packed activations, interleaved FP4 scales, weights and expert IDs."""
++    rows, width = packet.shape
++    if (width != PACKET_WIDTH or rows == 0 or rows % 128
++            or packet.dtype != torch.uint8 or not packet.is_cuda or not packet.is_contiguous()):
++        raise ValueError("Expected a contiguous Hy4 CUDA byte packet with 128-row alignment")
++    activation = packet.new_empty((rows, ACTIVATION_WIDTH))
++    scale = packet.new_empty(rows * SCALE_WIDTH)
++    weight = packet.new_empty((rows, EXPERTS_PER_TOKEN), dtype=torch.float32)
++    expert_id = packet.new_empty((rows, EXPERTS_PER_TOKEN), dtype=torch.int32)
++    block = 2048
++    activation_programs = triton.cdiv(rows * ACTIVATION_WIDTH, block)
++    grid = (activation_programs + triton.cdiv(rows * 512, block),)
++    _unpack[grid](
++        packet, activation, scale, weight.view(torch.uint8), expert_id.view(torch.uint8),
++        rows, activation_programs, block,
++    )
++    return activation, scale, weight, expert_id
++
++
+ def eligible(mlp, local):
+     parallel = get_parallel()
+     experts = mlp.experts
+@@ -28,7 +85,9 @@
+         local.dtype == torch.bfloat16
+         and local.shape[1] == 6144
+         and 256 <= local.shape[0] <= 2048
+-        and local.shape[0] % 128 == 0
++        # The gathered tensor needs 128-row scale tiles. Unswizzled
++        # quantization and per-row metadata operate on each local CP shard.
++        and local.shape[0] * 4 % 128 == 0
+         and parallel.attn_cp_size == parallel.tp_size == 4
+         and ep_size in (1, 4)
+         and not mlp.is_hash
+@@ -61,6 +120,12 @@
+     group = get_parallel().attn_cp_group.device_group
+     experts = mlp.experts
+     gate_up, down = shared_weights(mlp, group)
++    local_rows = local.size(0)
++    if local_rows % 128 and not getattr(mlp, "_hy4_packed_tail_logged", False):
++        logging.getLogger(__name__).info(
++            "HY4 Prefill packed CP tail active, layer=%d local_rows=%d", mlp.layer_id, local_rows
++        )
++        mlp._hy4_packed_tail_logged = True
+     quant, scales = fp4_quantize(
+         local, experts.w13_input_scale_quant[:1], is_sf_swizzled_layout=False
+     )
+@@ -80,11 +145,14 @@
+     transfer = dist.all_gather_into_tensor(full, packet, group=group, async_op=True)
+     local_shared = F.linear(mlp.shared_experts.act_fn(F.linear(local, gate_up)), down)
+     transfer.wait()
+-    x, scales, weights, ids = full.split((3072, 384, 32, 32), dim=1)
+-    x = x.contiguous()
+-    scales = nvfp4_block_scale_interleave(scales.contiguous())
+-    weights = weights.contiguous().view(torch.float32)
+-    ids = ids.contiguous().view(torch.int32)
++    if os.getenv("METAINFER_HY4_ENABLE_PREFILL_FUSED_CP_UNPACK") == "1":
++        x, scales, weights, ids = unpack_nvfp4_packet(full)
++    else:
++        x, scales, weights, ids = full.split((3072, 384, 32, 32), dim=1)
++        x = x.contiguous()
++        scales = nvfp4_block_scale_interleave(scales.contiguous())
++        weights = weights.contiguous().view(torch.float32)
++        ids = ids.contiguous().view(torch.int32)
+     dispatched = StandardDispatchOutput(
+         hidden_states=x,
+         hidden_states_scale=scales,

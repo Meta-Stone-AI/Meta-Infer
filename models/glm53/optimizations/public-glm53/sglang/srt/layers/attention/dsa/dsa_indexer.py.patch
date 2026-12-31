@@ -1,0 +1,348 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -22,6 +22,7 @@
+ from sglang.srt.compilation.compilation_config import register_split_op
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
++from sglang.srt.layers.attention.dsa import dcp_verify_indexer_rows
+ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
+ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
+@@ -152,6 +153,7 @@
+     from aiter.ops.cache import indexer_k_quant_and_cache
+ 
+ from sglang.srt.layers import deep_gemm_wrapper
++from sglang.srt.layers.attention.glm53_prefill import indexer_chunk_rows, indexer_wave_rows
+ from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import is_cp_active
+@@ -264,6 +266,13 @@
+     return hadamard_transform(x, scale=hidden_size**-0.5)
+ 
+ 
++import os as _wk_tiny_os
++import logging as _wk_tiny_logging
++from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16 as _native_wk_tiny_gemm
++
++_WK_TINY_ENABLED = _wk_tiny_os.environ.get('METAINFER_GLM53_ENABLE_DCP_WK_TINY_GEMM', '0') == '1'
++
++
+ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
+     _MQA_LOGITS_STATIC_SKIP_ELEMS = MQA_LOGITS_STATIC_SKIP_ELEMS
+@@ -304,6 +313,17 @@
+         self.index_topk = index_topk
+         self.q_lora_rank = q_lora_rank
+         self.layer_id = layer_id
++        self._glm53_prefill_chunk = (
++            getattr(config, "model_type", None) == "glm_moe_dsa"
++            and layer_id is not None
++            and layer_id < getattr(config, "num_hidden_layers", 0)
++        )
++        self._glm53_wave_geometry = (
++            self._glm53_prefill_chunk
++            and _is_cuda
++            and (index_n_heads, index_head_dim) == (32, 128)
++            and torch.cuda.get_device_capability() == (12, 0)
++        )
+         self.is_neox_style = is_neox_style
+         self.block_size = block_size
+         self.scale_fmt = scale_fmt
+@@ -600,9 +620,29 @@
+     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
+         weights = weights_raw * self.n_heads**-0.5
+         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
++
++    def _wk_weights_projection(self, x: torch.Tensor):
++        # Reuse the native SM120 BF16 TinyGEMM for the measured fused indexer
++        # projection. Other shapes keep the module's existing dispatch.
++        weight = self.wk_weights_proj.weight
++        if (
++            _WK_TINY_ENABLED
++            and x.ndim == 2 and 0 < x.shape[0] <= 16 and x.shape[1] == 6144
++            and weight.shape == (160, 6144)
++            and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
++            and x.is_cuda and x.device == weight.device
++            and x.is_contiguous() and weight.is_contiguous()
++            and self.wk_weights_proj.bias is None
++        ):
++            if not getattr(self, '_wk_tiny_logged', False):
++                _wk_tiny_logging.getLogger(__name__).info(
++                    'DCP native WK TinyGEMM engaged: N160 K6144 maxM16 BF16')
++                self._wk_tiny_logged = True
++            return _native_wk_tiny_gemm(x, weight, max_m=16), None
++        return self.wk_weights_proj(x)
+ 
+     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+-        kw, _ = self.wk_weights_proj(x)
++        kw, _ = self._wk_weights_projection(x)
+         return kw.split([self.head_dim, self.n_heads], dim=-1)
+ 
+     def _aiter_fused_fp8_active(self, forward_batch: ForwardBatch) -> bool:
+@@ -1087,7 +1127,7 @@
+             out_cache_loc = out_cache_loc[:num_tokens]
+ 
+         if self.alt_stream is None or not enable_dual_stream:
+-            kw, _ = self.wk_weights_proj(x)
++            kw, _ = self._wk_weights_projection(x)
+             key, weights_raw = kw.split([self.head_dim, self.n_heads], dim=-1)
+             if num_tokens is not None:
+                 key = key[:num_tokens]
+@@ -1118,7 +1158,7 @@
+         current_stream = torch.cuda.current_stream()
+         self.alt_stream.wait_stream(current_stream)
+ 
+-        kw, _ = self.wk_weights_proj(x)
++        kw, _ = self._wk_weights_projection(x)
+         key, weights_raw = kw.split([self.head_dim, self.n_heads], dim=-1)
+         if num_tokens is not None:
+             key = key[:num_tokens]
+@@ -1377,6 +1417,54 @@
+                 )
+             return torch.cat(logits_chunks, dim=0)
+ 
++        sharded_result = None
++        grouped = None
++        mode = dcp_verify_indexer_rows.MODE
++        if (
++            mode != "off"
++            and not use_dg_native
++            and _is_cuda
++            and forward_batch.forward_mode.is_target_verify()
++            and self.paged_mqa_logits_backend.is_deepgemm()
++            and q_offset == q_fp8.shape[0]
++            and get_parallel().attn_dcp_size == 4
++            and 8 <= B <= 12
++            and next_n == 4
++            and q_fp8.shape == (B * next_n, 32, 128)
++            and seqlens_32_2d.shape == (B * next_n, 1)
++            and block_tables.shape[0] == B * next_n
++            and self.index_topk == 2048
++            and self.num_init_tokens == 0
++            and self.num_local_tokens == 0
++            and get_kv_shard_pool(get_token_to_kv_pool()) is None
++        ):
++            if mode in ("grouped", "audit"):
++                grouped = dcp_verify_indexer_rows.grouped_scores(
++                    _chunked_fp8_paged_mqa_logits, q_fp8, kv_cache_fp8, weights,
++                    seqlens_32_2d, block_tables, B, next_n, page_size,
++                    max_seq_len, self.sm_count,
++                )
++                if mode == "grouped":
++                    return metadata.topk_transform(grouped, self.index_topk)
++            if mode != "grouped":
++                sharded_result = dcp_verify_indexer_rows.try_sharded_verify_topk(
++                    metadata,
++                    _chunked_fp8_paged_mqa_logits,
++                    q_fp8,
++                    kv_cache_fp8,
++                    weights,
++                    seqlens_32_2d,
++                    seqlens_32,
++                    block_tables,
++                    B,
++                    next_n,
++                    page_size,
++                    max_seq_len,
++                    self.sm_count,
++                )
++                if sharded_result is not None and mode == "on":
++                    return sharded_result[0]
++
+         if self.paged_mqa_logits_backend.is_aiter():
+             logits = aiter_paged_mqa_logits(
+                 q_fp8,
+@@ -1448,6 +1536,14 @@
+         # NOTE(dark): logits should be cleaned in topk_transform
+         self._mask_init_and_local_tokens(logits, seqlens_32)
+         topk_result = metadata.topk_transform(logits, self.index_topk)
++        if sharded_result is not None:
++            if mode == "audit":
++                dcp_verify_indexer_rows.audit_indexer_result(
++                    layer_id, B, topk_result, sharded_result, logits, grouped,
++                    seqlens_32, metadata, block_tables, page_size,
++                )
++            else:
++                dcp_verify_indexer_rows.check_result(topk_result, sharded_result[0])
+         # Restore possible padding exist in the hidden states.
+         if not _is_hip and q_offset < q_fp8.shape[0]:
+             pad_len = q_fp8.shape[0] - q_offset
+@@ -1542,9 +1638,13 @@
+ 
+         ks, ke = metadata.get_indexer_kvcache_range()
+ 
+-        indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
+-        seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
+-        max_seq_len = torch.max(indexer_seq_lens_cpu).item()
++        batch_plan = getattr(metadata.attn_metadata, "glm53_indexer_plan", None)
++        if batch_plan is not None:
++            seq_len_sum, max_seq_len = batch_plan.seq_len_sum, batch_plan.max_seq_len
++        else:
++            indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
++            seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
++            max_seq_len = torch.max(indexer_seq_lens_cpu).item()
+         k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
+             layer_id,
+             metadata.get_indexer_seq_len(),
+@@ -1565,6 +1665,91 @@
+         token_to_batch_idx = metadata.get_token_to_batch_idx()
+         q_offset = ks.shape[0]
+         k_offset = k_fp8.shape[0]
++        if (
++            get_bool_env_var("METAINFER_GLM53_ENABLE_FUSED_STRIDED_MQA")
++            and self._glm53_wave_geometry
++            and self.dsa_enable_prefill_cp
++            and forward_batch.attn_cp_metadata is not None
++            and not get_is_capture_mode()
++            and 1 <= batch_size == forward_batch.batch_size <= 8
++            and max_seq_len >= (98304 if self.logits_with_pp_recv else 524288)
++            and q_offset >= 128
++            and self.index_topk == 2048
++            and self.num_init_tokens == self.num_local_tokens == 0
++            and metadata.attn_metadata.indexer_logical_page_table is None
++            and metadata.topk_backend.is_sgl_kernel()
++            and q_fp8.dtype == k_fp8.dtype == torch.float8_e4m3fn
++            and weights.dtype == k_scale.dtype == torch.float32
++            and (
++                metadata.force_unfused_topk
++                or (
++                    metadata.topk_transform_method.name == "PAGED"
++                    and metadata.attn_metadata.page_table_1 is not None
++                    and metadata.attn_metadata.page_table_1.shape[0] == batch_size
++                )
++            )
++        ):
++            import os
++
++            from sglang.srt.layers.attention.dsa.fused_sm120._api import dsa_indexer_det_topk
++            from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
++
++            cp_size = get_parallel().attn_cp_size
++            control = os.getenv("METAINFER_GLM53_FUSED_STRIDED_MQA_CONTROL_FILE")
++            batch_control = os.getenv("METAINFER_GLM53_FUSED_STRIDED_MQA_BATCH_CONTROL_FILE")
++            counts = metadata.get_dsa_extend_len_cpu()
++            batched = (
++                batch_size > 1
++                and batch_control
++                and os.path.isfile(batch_control)
++                and len(counts) == batch_size
++                and min(counts) > 0
++                and sum(counts) == q_offset
++                and seq_len_sum == k_offset
++                and metadata.attn_metadata.cu_seqlens_q.numel() == batch_size + 1
++                and metadata.attn_metadata.cu_seqlens_k.numel() == batch_size + 1
++                and token_to_batch_idx.numel() == q_offset
++            )
++            if (
++                cp_size in (2, 4)
++                and isinstance(get_cp_strategy(), InterleaveCPStrategy)
++                and (not control or os.path.isfile(control))
++                and (batch_size == 1 or batched)
++            ):
++                # Each selected request occupies one contiguous segment of Q
++                # and K. Start at its first surviving CP query position.
++                if batch_size == 1:
++                    cu_q = ks.new_tensor([0, q_offset])
++                    cu_k = ks.new_tensor([0, k_offset])
++                    offset = (ke[:1] - ks[:1] - 1).to(torch.int64)
++                else:
++                    cu_q = metadata.attn_metadata.cu_seqlens_q
++                    cu_k = metadata.attn_metadata.cu_seqlens_k
++                    first_rows = cu_q[:-1].long()
++                    offset = (ke[first_rows] - ks[first_rows] - 1).to(torch.int64)
++                positions = topk_result[:q_offset]
++                dsa_indexer_det_topk(
++                    q_fp8[:q_offset].contiguous(), k_fp8, weights[:q_offset].contiguous(),
++                    cu_q, cu_k, k_scale=k_scale, q_causal_offsets=offset, query_stride=cp_size,
++                    reserved_sms=int(self.logits_with_pp_recv), top_k=self.index_topk,
++                    max_seqlen_k=max_seq_len, indices=positions, return_scores=False,
++                )
++                if not metadata.force_unfused_topk:
++                    table = metadata.attn_metadata.page_table_1
++                    safe = positions.clamp_min(0).long()
++                    if batch_size == 1:
++                        slots = table[0, safe]
++                    else:
++                        slots = table[token_to_batch_idx[:, None].long(), safe]
++                    positions.copy_(torch.where(positions >= 0, slots, positions))
++                log_key = ("_glm53_fused_batched_mqa_logged" if batch_size > 1
++                           else "_glm53_fused_strided_mqa_logged")
++                if not getattr(self, log_key, False):
++                    logger.info("GLM53_FUSED_STRIDED_MQA layer=%s cp=%s keys=%s rows=%s segments=%s",
++                                layer_id, cp_size, k_offset, q_offset, batch_size)
++                    setattr(self, log_key, True)
++                return topk_result
++
+         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
+             num_rows=q_offset,
+             num_cols=k_offset,
+@@ -1572,7 +1757,18 @@
+             rocm=_is_hip,
+         )
+ 
+-        if not need_chunk:
++        wave_rows = indexer_wave_rows(
++            q_offset,
++            k_offset,
++            eligible=(
++                self._glm53_wave_geometry
++                and self.dsa_enable_prefill_cp
++                and not get_is_capture_mode()
++            ),
++            num_sms=(self.sm_count - int(self.logits_with_pp_recv)) if _is_cuda else 0,
++        )
++
++        if not need_chunk and wave_rows == q_offset:
+             assert q_fp8[:q_offset].shape[0] != 0
+             with self._with_real_sm_count():
+                 if _is_hip:
+@@ -1622,13 +1818,34 @@
+             return topk_result
+ 
+         bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
+-        max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
++        max_rows = (
++            max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
++            if need_chunk else q_offset
++        )
+         max_rows = min(max_rows, q_offset)
++        budget_max_rows = max_rows
++        max_rows = min(max_rows, wave_rows)
++        max_rows = indexer_chunk_rows(
++            max_rows,
++            eligible=(
++                _is_cuda
++                and self._glm53_prefill_chunk
++                and self.dsa_enable_prefill_cp
++                and not get_is_capture_mode()
++            ),
++        )
++
++        if max_rows < budget_max_rows and not getattr(self, "_glm53_chunk_logged", False):
++            logger.info("GLM53 indexer row cap: layer=%s rows=%s->%s", layer_id, budget_max_rows, max_rows)
++            self._glm53_chunk_logged = True
+ 
+         global_topk_offset = metadata.attn_metadata.topk_indices_offset
+         cu_seqlens_q_full = None
+         if global_topk_offset is None:
+-            cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
++            if batch_plan is not None and batch_plan.unit_query_lens.numel() == q_offset:
++                cu_seqlens_q_full = batch_plan.unit_query_lens
++            else:
++                cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
+ 
+         assert seq_lens_expanded.shape[0] == q_offset, (
+             f"seq_lens_expanded length mismatch: {seq_lens_expanded.shape[0]} != {q_offset}"
+@@ -1702,6 +1919,12 @@
+                 ke_offset=lengths_chunk,
+                 batch_idx_list=batch_idx_chunk,
+                 topk_indices_offset_override=topk_offset_chunk,
++                unit_query_rows=(
++                    global_topk_offset is None
++                    and self._glm53_wave_geometry
++                    and self.dsa_enable_prefill_cp
++                    and not get_is_capture_mode()
++                ),
+             )
+             topk_result[start:end] = raw_topk_chunk
+             start = end

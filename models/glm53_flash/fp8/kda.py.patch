@@ -1,0 +1,85 @@
+--- a/kernels/ops/attention/fla/kda.py
++++ b/kernels/ops/attention/fla/kda.py
+@@ -25,6 +25,69 @@
+ )
+ from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+ from sglang.kernels.ops.attention.fla.op import exp, exp2, log
++
++# ---------------------------------------------------------------------------
++# 2026-10-28: strided q/k l2norm.
++#
++# `chunk_kda` runs `l2norm_fwd(x.contiguous())` on q and k. In the GLM-5.3-Flash
++# KDA layer those two are column slices of the fused qkv conv output
++# ([T, 3072] -> q|k|v of [T, 1024]), so `.contiguous()` materialises a full
++# [T, H, D] copy of each (measured: 2 x 63 us per layer at T=16384, 0.6% of a
++# 16K prefill pass) purely because `l2norm_fwd` assumes a row stride of D.
++#
++# Here the (H, D) block of one token is contiguous even when the token stride is
++# not, so one program handles BT tokens = BT*H contiguous rows and normalises
++# each H-row independently. Output stays a contiguous [T*H, D], i.e. exactly
++# what `l2norm_fwd` returns, so nothing downstream changes.
++# ---------------------------------------------------------------------------
++
++
++@triton.jit
++def _l2norm_hd_strided_kernel(
++    X,
++    Y,
++    T,
++    TSTR,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    BT: tl.constexpr,
++    eps,
++):
++    pid = tl.program_id(0)
++    offs_t = pid * BT + tl.arange(0, BT)
++    tm = offs_t < T
++    offs = tl.arange(0, H * D)
++    x = tl.load(
++        X + offs_t[:, None] * TSTR + offs[None, :], mask=tm[:, None], other=0.0
++    ).to(tl.float32)
++    x2 = tl.reshape(x, (BT, H, D))
++    var = tl.sum(x2 * x2, axis=2)
++    rstd = 1.0 / tl.sqrt(var + eps)
++    y = tl.reshape(x2 * rstd[:, :, None], (BT, H * D))
++    tl.store(Y + offs_t[:, None] * (H * D) + offs[None, :], y, mask=tm[:, None])
++
++
++def _l2norm_fwd_maybe_strided(x: torch.Tensor, eps: float = 1e-6):
++    """`l2norm_fwd(x.contiguous())` without the copy when (H, D) is contiguous."""
++    if x.dim() < 2 or x.stride(-1) != 1:
++        return l2norm_fwd(x.contiguous(), eps)
++    H, D = x.shape[-2], x.shape[-1]
++    if x.stride(-2) != D:
++        return l2norm_fwd(x.contiguous(), eps)
++    tstr = x.stride(-3) if x.dim() >= 3 else D * H
++    T = x.numel() // (H * D)
++    if tstr == H * D:
++        return l2norm_fwd(x, eps)  # already contiguous: upstream is as fast
++    if x.dim() == 4 and x.shape[0] != 1:
++        return l2norm_fwd(x.contiguous(), eps)
++    if H * D > 4096 or (H * D) & (H * D - 1):
++        return l2norm_fwd(x.contiguous(), eps)
++    y = torch.empty((T * H, D), dtype=x.dtype, device=x.device)
++    BT = 4
++    _l2norm_hd_strided_kernel[(triton.cdiv(T, BT),)](
++        x, y, T, tstr, H, D, BT, eps, num_warps=8
++    )
++    return y.view(x.shape)
+ from sglang.kernels.ops.attention.fla.utils import (
+     autotune_cache_kwargs,
+     check_shared_mem,
+@@ -1194,8 +1257,10 @@
+         scale = k.shape[-1] ** -0.5
+ 
+     if use_qk_l2norm_in_kernel:
+-        q = l2norm_fwd(q.contiguous())
+-        k = l2norm_fwd(k.contiguous())
++        # No `.contiguous()`: q/k are column slices of the fused qkv conv output,
++        # and the strided kernel reads them in place (see the helper above).
++        q = _l2norm_fwd_maybe_strided(q)
++        k = _l2norm_fwd_maybe_strided(k)
+ 
+     # Returns o [B, T, H, V] when output_intermediate_states=False, or (o, h [B, NT, H, V, K]) when output_intermediate_states=True.
+     return chunk_kda_fwd(

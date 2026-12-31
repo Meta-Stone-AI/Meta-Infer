@@ -1,0 +1,25 @@
+--- a/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh
++++ b/flashinfer/data/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh
+@@ -728,6 +728,13 @@
+ #pragma unroll 1
+     for (int ti = 0; ti < actual_ni; ti++) {
+       uint8_t* kv_smem = sm.kv_buf(ti & 1);
++      const bool packed_fp4 = MT == ModelType::GLM_NSA && kv_stride_bytes == flashinfer::sparse_mla_sm120::GLM_FP4_ROW_BYTES;
++      if constexpr (MT == ModelType::GLM_NSA) {
++        if (packed_fp4) {
++          flashinfer::sparse_mla_sm120::expand_glm_fp4_rows<Cfg::BI, Cfg::MATH_THREADS, KV::KV_SMEM_STRIDE>(kv_smem, threadIdx.x);
++          bar_sync_t<Fp8PrefillSync::MATH, Cfg::MATH_THREADS>();
++        }
++      }
+       const int32_t* ib = idx_base + ti * Cfg::BI;
+ 
+       for (int i = threadIdx.x; i < CT::N_V_CHUNKS * HPB; i += Cfg::MATH_THREADS)
+@@ -749,7 +756,7 @@
+             prefill_kv_entry_base<MT, PAGE_BLOCK_SIZE>(KV_cache, idx_rope, kv_stride_bytes, pg);
+ 
+         KVRopePrefetch<MT> rope_pf = prefetch_kv_rope<MT>(
+-            reinterpret_cast<const bf16*>(entry_base_gid + KV::KV_ROPE_GMEM_OFFSET), lane);
++            reinterpret_cast<const bf16*>(entry_base_gid + (packed_fp4 ? flashinfer::sparse_mla_sm120::GLM_FP4_ROPE_OFFSET : KV::KV_ROPE_GMEM_OFFSET)), lane);
+ 
+         // ── QK nope MMA ─────────────────────
+         float qk_storage[1][4] = {};

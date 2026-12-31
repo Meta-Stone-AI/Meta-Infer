@@ -1,0 +1,83 @@
+--- a/srt/entrypoints/http_server.py
++++ b/srt/entrypoints/http_server.py
+@@ -135,6 +135,7 @@
+ from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+ from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+ from sglang.srt.entrypoints.warmup import execute_warmups
++from sglang.srt import step5_shutdown
+ from sglang.srt.environ import envs
+ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+ from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+@@ -279,6 +280,7 @@
+     torch.set_num_threads(1)
+     tokenizer_worker_class = get_tokenizer_worker_class(server_args)
+     tokenizer_manager = tokenizer_worker_class(server_args, port_args)
++    tokenizer_manager._step5_drain = step5_shutdown.directory(port_args)
+     template_manager = TemplateManager()
+     template_manager.initialize_templates(
+         tokenizer_manager=tokenizer_manager,
+@@ -472,6 +474,10 @@
+             await tool_server.aclose()
+         if warmup_thread is not None:
+             warmup_thread.join()
++
++    worker = _global_state.tokenizer_manager
++    if getattr(worker, "_step5_drain", None) is not None:
++        await step5_shutdown.confirm_worker(worker)
+ 
+ 
+ # Fast API
+@@ -2664,6 +2670,12 @@
+         self._sigquit_handler = signal.getsignal(signal.SIGQUIT)
+         super().__init__(*args, **kwargs)
+ 
++    def join_all(self) -> None:
++        router = getattr(_global_state, "tokenizer_manager", None)
++        if getattr(router, "_step5_drain", None) is None:
++            return super().join_all()
++        step5_shutdown.join_workers(router, self.processes)
++
+     def handle_quit(self) -> None:
+         if callable(self._sigquit_handler):
+             self._sigquit_handler(signal.SIGQUIT, None)
+@@ -3185,7 +3197,7 @@
+         if get_serving().tokenizer_worker_num > 1:
+             if multi_tokenizer_args_shm is not None:
+                 multi_tokenizer_args_shm.unlink()
+-            if _global_state is not None:
++            if _global_state is not None and getattr(tokenizer_manager, "_step5_drain", None) is None:
+                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+ 
+ 
+@@ -3303,17 +3315,20 @@
+                 else:
+                     scheduler_init_result.block_until_scheduler_exits()
+         else:
+-            _setup_and_run_http_server(
+-                server_args,
+-                tokenizer_manager,
+-                template_manager,
+-                port_args,
+-                scheduler_init_result.scheduler_infos,
+-                subprocess_watchdog,
+-                execute_warmup_func=execute_warmup_func,
+-                launch_callback=launch_callback,
+-                reserved_socket=reserved_socket,
+-            )
++            with step5_shutdown.supervise(
++                port_args, tokenizer_manager, scheduler_init_result, subprocess_watchdog
++            ):
++                _setup_and_run_http_server(
++                    server_args,
++                    tokenizer_manager,
++                    template_manager,
++                    port_args,
++                    scheduler_init_result.scheduler_infos,
++                    subprocess_watchdog,
++                    execute_warmup_func=execute_warmup_func,
++                    launch_callback=launch_callback,
++                    reserved_socket=reserved_socket,
++                )
+     finally:
+         if reserved_socket is not None:
+             reserved_socket.close()

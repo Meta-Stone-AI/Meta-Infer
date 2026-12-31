@@ -1,0 +1,75 @@
+--- a/srt/mem_cache/kv_cache_configurator.py
++++ b/srt/mem_cache/kv_cache_configurator.py
+@@ -624,7 +624,25 @@
+             if reason is not None:
+                 raise ValueError(reason)
+ 
+-        if not self.spec_algorithm.is_none() and self.is_draft_worker:
++        step5_budget = None
++        from mi_runtime import MODEL
++        if MODEL == "step5":
++            from sglang.srt.configs.step5 import get_step5_text_config
++            if get_step5_text_config(self.model_config.hf_config) is None:
++                raise ValueError("Step5 KV pool requires Step5 text config")
++            if get_memory().enable_unified_memory:
++                raise ValueError("Step5 requires the static KV pool")
++            from sglang.srt.model_executor.step5_pool_configurator import (
++                Step5PoolConfigurator,
++            )
++
++            config = self.memory_pool_config
++            if config is None and not self.is_draft_worker:
++                config = self._resolve_memory_pool_config(pre_model_load_memory)
++            step5_budget = Step5PoolConfigurator._validate_step5_construction(
++                kvc=self, config=config
++            )
++        elif not self.spec_algorithm.is_none() and self.is_draft_worker:
+             assert self.memory_pool_config is not None, (
+                 "Draft worker requires memory_pool_config"
+             )
+@@ -659,6 +677,15 @@
+                 "SWA ring: swa_max_total_num_tokens "
+                 f"{sizes.swa_max_total_num_tokens} -> {swa_max_total_num_tokens} "
+                 "(fixed per-request SWA ring capacity)."
++            )
++
++        if step5_budget is not None:
++            Step5PoolConfigurator._finish_step5_construction(
++                kvc=self,
++                config=step5_budget,
++                req_pool=pools.req_to_token_pool,
++                kv_pool=pools.token_to_kv_pool,
++                allocator=pools.token_to_kv_pool_allocator,
+             )
+ 
+         logger.info(
+@@ -1954,6 +1981,7 @@
+         else:
+             if self.is_hybrid_swa:
+                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
++                    req_to_token_pool=req_to_token_pool,
+                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                     mha_pool_class=mha_pool_class,
+@@ -2676,10 +2704,21 @@
+     def _build_hybrid_swa_kv_pool(
+         self,
+         *,
++        req_to_token_pool: Optional[ReqToTokenPool] = None,
+         full_max_total_num_tokens: Optional[int],
+         swa_max_total_num_tokens: Optional[int],
+         mha_pool_class: type,
+     ) -> KVCache:
++        from mi_runtime import MODEL
++        if MODEL == "step5":
++            if req_to_token_pool is None:
++                raise ValueError("Step5 requires the live request pool")
++            from sglang.srt.model_executor.step5_pool_configurator import Step5PoolConfigurator
++            return Step5PoolConfigurator.build_kv_pool(
++                self, full_max_total_num_tokens=full_max_total_num_tokens,
++                swa_max_total_num_tokens=swa_max_total_num_tokens,
++                req_to_token_pool=req_to_token_pool, mha_pool_class=mha_pool_class,
++            )
+         kwargs = {}
+         if self.is_hybrid_swa_compress:
+             kwargs = {

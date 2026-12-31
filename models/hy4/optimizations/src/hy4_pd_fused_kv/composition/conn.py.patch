@@ -1,0 +1,11 @@
+--- a/conn.py
++++ b/conn.py
+@@ -363,6 +363,8 @@
+             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+         )
+         self.kv_cache_dtype_str = args.kv_cache_dtype_str
++        if os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") == "1":
++            self.kv_cache_dtype_str = "hy4_nvfp4_mla_432"
+         self.kv_layout = args.kv_layout
+         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
+         self.spec_kv_layout = get_spec_kv_layout(args)

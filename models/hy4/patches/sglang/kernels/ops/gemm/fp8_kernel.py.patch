@@ -1,0 +1,29 @@
+--- a/kernels/ops/gemm/fp8_kernel.py
++++ b/kernels/ops/gemm/fp8_kernel.py
+@@ -1,3 +1,4 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import functools
+ import json
+ import logging
+@@ -23,6 +24,9 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++if _mi_hy4:
++    if not _mi_prefill:
++        _hy4_logged_m7 = set()
+ @register_custom_op(mutates_args=["C"])
+ def deep_gemm_fp8_fp8_bf16_nt(
+     A: torch.Tensor,
+@@ -610,6 +614,11 @@
+     block_n, block_k = block_size
+ 
+     configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
++    if _mi_hy4:
++        if not _mi_prefill:
++            if M == 7 and configs and 7 in configs and (N,K) not in _hy4_logged_m7:
++                log_info_on_rank0(logger, f"Hy4 TP8 width7 projection N={N} K={K}, selected={configs[7]}")
++                _hy4_logged_m7.add((N,K))
+     if configs:
+         # If an optimal configuration map has been found, look up the
+         # optimal config

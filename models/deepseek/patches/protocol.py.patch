@@ -1,0 +1,24 @@
+--- a/srt/entrypoints/openai/protocol.py
++++ b/srt/entrypoints/openai/protocol.py
+@@ -1192,6 +1192,21 @@
+     def normalize_reasoning_inputs(cls, values: Dict):
+         r = values.get("reasoning")
+         thinking = None
++        raw_kwargs = values.get("chat_template_kwargs")
++        if values.get("model") == "deepseek-v4.1-flash" and (
++            raw_kwargs is None or isinstance(raw_kwargs, dict)
++        ):
++            kwargs = {} if raw_kwargs is None else raw_kwargs.copy()
++            native = values.get("thinking")
++            enabled = kwargs.get("thinking", kwargs.get("enable_thinking"))
++            if enabled is None and isinstance(native, dict):
++                mode = native.get("type")
++                if mode in ("enabled", "disabled"):
++                    enabled = mode == "enabled"
++            if isinstance(enabled, bool):
++                kwargs["thinking"] = enabled
++                kwargs["enable_thinking"] = enabled
++                values["chat_template_kwargs"] = kwargs
+ 
+         if r is not None and isinstance(r, dict):
+             effort = r.get("effort")

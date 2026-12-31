@@ -1,0 +1,94 @@
+--- a/sglang/srt/configs/glm_loop.py
++++ b/sglang/srt/configs/glm_loop.py
+@@ -568,6 +568,14 @@
+     def is_loop_slot(self, slot: int) -> bool:
+         return self.first_cycle_start <= slot < self.first_coda_slot
+ 
++    def slots_of_physical(self, physical: int) -> Tuple[int, ...]:
++        """The effective slots that run checkpoint layer ``physical``."""
++        if not 0 <= physical < self.physical_layers:
++            raise ValueError(
++                f"checkpoint layer {physical} is outside the {self.physical_layers} physical layers"
++            )
++        return tuple(slot for slot, source in enumerate(self.effective_to_physical) if source == physical)
++
+ 
+ def resolve_glm_loop_layout(config) -> Optional[GlmLoopLayout]:
+     """Build the frozen layout from config fields, mutating nothing."""
+@@ -612,6 +620,63 @@
+         ),
+         region_boundaries=cycle_starts + (first_coda_slot,),
+     )
++
++
++def resolve_glm_loop_pipeline_cuts(
++    layout: GlmLoopLayout,
++    pp_size: int,
++    partition: Optional[Tuple[int, ...]] = None,
++) -> Tuple[int, ...]:
++    """Resolve PP boundaries without separating paired loop slots or their state.
++
++    PP3 uses the prelude/loop/coda regions directly. PP4 requires an explicit
++    partition which splits only the prelude or coda; the whole repeated loop,
++    including both KV banks and the final damp commit, stays on one stage.
++    """
++    if pp_size < 1:
++        raise ValueError(f"pp_size must be positive, got {pp_size}")
++    if partition is None:
++        if pp_size == 1:
++            partition = (layout.effective_layers,)
++        elif pp_size == 3:
++            partition = (
++                layout.prelude_layers,
++                layout.first_coda_slot - layout.first_cycle_start,
++                layout.coda_layers,
++            )
++        else:
++            raise ValueError(
++                f"PP{pp_size} requires SGLANG_PP_LAYER_PARTITION; only PP3 has "
++                "a safe prelude/loop/coda default"
++            )
++    if len(partition) != pp_size or any(size <= 0 for size in partition):
++        raise ValueError(f"pipeline partition must contain {pp_size} positive stage sizes, got {partition}")
++    if sum(partition) != layout.effective_layers:
++        raise ValueError(
++            f"pipeline partition sum {sum(partition)} does not match "
++            f"{layout.effective_layers} effective slots"
++        )
++    cuts = (0,)
++    for size in partition:
++        cuts += (cuts[-1] + size,)
++    if layout.cycles > 1 and (layout.first_cycle_start not in cuts or layout.first_coda_slot not in cuts):
++        raise ValueError(
++            f"pipeline cuts {cuts} must include the complete loop boundaries "
++            f"{layout.first_cycle_start} and {layout.first_coda_slot}; a stage "
++            "boundary inside the cycles would separate saved Top-K, damp state "
++            "or paired KV banks"
++        )
++
++    def stage_of(slot: int) -> int:
++        for stage in range(pp_size):
++            if cuts[stage] <= slot < cuts[stage + 1]:
++                return stage
++        raise AssertionError(f"slot {slot} is outside pipeline cuts {cuts}")
++
++    for later, cycle0 in layout.alias_pairs:
++        if stage_of(later) != stage_of(cycle0):
++            raise ValueError(f"pipeline cuts {cuts} separate aliased slots {cycle0} and {later}")
++    return cuts
+ 
+ 
+ def glm_loop_window_slots(config) -> Optional[Tuple[int, ...]]:
+@@ -709,11 +774,7 @@
+     if physical >= layout.physical_layers:
+         # The MTP/NextN head keeps its physical id; the draft is not expanded.
+         return [name]
+-    return [
+-        f"model.layers.{slot}{tail}"
+-        for slot, source in enumerate(layout.effective_to_physical)
+-        if source == physical
+-    ]
++    return [f"model.layers.{slot}{tail}" for slot in layout.slots_of_physical(physical)]
+ 
+ 
+ def normalize_glm_loop_weight_name(name: str) -> str:

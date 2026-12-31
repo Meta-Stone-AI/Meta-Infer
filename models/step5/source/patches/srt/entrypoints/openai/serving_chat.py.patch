@@ -1,0 +1,83 @@
+--- a/srt/entrypoints/openai/serving_chat.py
++++ b/srt/entrypoints/openai/serving_chat.py
+@@ -1,5 +1,5 @@
+ from __future__ import annotations
+-from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
++from mi_runtime import MODEL as _mi_model, HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import copy
+ import json
+@@ -1259,6 +1259,19 @@
+             return "text", processed_messages.prompt_ids
+         return "input_ids", processed_messages.prompt_ids
+ 
++    def _step5_text_ids(self, is_multimodal, image, video, audio, modalities):
++        # Step5's template already emits BOS. Re-encoding the decoded
++        # template via the multimodal text path adds a second BOS.
++        return (
++            _mi_model == "step5"
++            and os.environ.get("METAINFER_STEP5_ENABLE_TEXT_TOKEN_IDS", "1") == "1"
++            and is_multimodal
++            and not (image or video or audio or modalities)
++            and self.chat_encoding_spec is None
++            and self.template_manager.chat_template_name is None
++            and not self._prompt_text_round_trip_is_lossy
++        )
++
+     def _can_reuse_text_only_prompt_ids(
+         self, processed_messages: MessageProcessingResult, is_multimodal: bool
+     ) -> bool:
+@@ -1274,7 +1287,14 @@
+             and self.chat_encoding_spec is None
+             and self.template_manager.chat_template_name is None
+             and not self._prompt_text_round_trip_is_lossy
+-            and not self._tokenizer_auto_adds_specials
++            and (
++                not self._tokenizer_auto_adds_specials
++                or self._step5_text_ids(
++                    is_multimodal, processed_messages.image_data,
++                    processed_messages.video_data, processed_messages.audio_data,
++                    processed_messages.modalities,
++                )
++            )
+             and isinstance(processed_messages.prompt_ids, list)
+             and bool(processed_messages.prompt_ids)
+             and not processed_messages.image_data
+@@ -2530,13 +2550,16 @@
+                     if self._tokenizer_auto_adds_specials or add_special_tokens
+                     else {}
+                 )
++                direct_ids = self._step5_text_ids(
++                    is_multimodal, image_data, video_data, audio_data, modalities
++                )
+                 try:
+                     prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                         openai_compatible_messages,
+                         tools=tools,
+                         template_kwargs=extra_template_kwargs,
+                         encode_kwargs=encode_kwargs,
+-                        use_cache=is_multimodal,
++                        use_cache=is_multimodal and not direct_ids,
+                         add_generation_prompt=add_generation_prompt is not False,
+                     )
+                 except Exception:
+@@ -2553,7 +2576,7 @@
+                             tools=tools,
+                             template_kwargs=extra_template_kwargs,
+                             encode_kwargs=encode_kwargs,
+-                            use_cache=is_multimodal,
++                            use_cache=is_multimodal and not direct_ids,
+                             add_generation_prompt=add_generation_prompt is not False,
+                         )
+                     except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
+@@ -2570,7 +2593,9 @@
+                     # The cached decode corresponds to prompt_ids before the prefix.
+                     decoded_prompt = None
+ 
+-                if is_multimodal:
++                if is_multimodal and not (
++                    direct_ids and isinstance(prompt_ids, list) and prompt_ids
++                ):
+                     prompt = (
+                         decoded_prompt
+                         if decoded_prompt is not None

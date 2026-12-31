@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+.env*
+*.tar
+*.safetensors
+
+/llmd-run/
+hpc.tar.gz*
+sglang-glm.tar.gz
+
+# Generated documentation and local release artifacts
+/site/
+/dist/
+/.release/

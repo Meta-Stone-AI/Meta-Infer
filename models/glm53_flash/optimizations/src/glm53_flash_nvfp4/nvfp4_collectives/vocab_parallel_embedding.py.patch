@@ -1,0 +1,26 @@
+--- a/vocab_parallel_embedding.py
++++ b/vocab_parallel_embedding.py
+@@ -525,6 +525,23 @@
+                 output_parallel = attn_tp_all_reduce(output_parallel)
+             else:
+                 # Reduce across all the model parallel GPUs.
++                if (self.tp_size==4 and output_parallel.ndim==2
++                        and output_parallel.shape[1]==4096 and 512<=output_parallel.shape[0]<=8192
++                        and output_parallel.shape[0]%4==0 and output_parallel.dtype==torch.bfloat16
++                        and output_parallel.is_contiguous()):
++                    from sglang.srt.layers.layer_boundary.ops import _nvfp4_embedding, _NVFP4_EXTRA
++                    if _NVFP4_EXTRA:
++                        tp=get_parallel().tp_group
++                        if not torch.cuda.is_current_stream_capturing():
++                            from sglang.srt.layers.layer_boundary.ops import _tp4_embedding
++                            shard=self.shard_indices
++                            valid=(input_.ndim==1 and len(input_)==len(output_parallel)
++                                   and self.org_vocab_size==self.num_embeddings_padded==154880
++                                   and self.num_added_embeddings==0
++                                   and shard.org_vocab_start_index==tp.rank_in_group*38720
++                                   and shard.org_vocab_end_index==(tp.rank_in_group+1)*38720)
++                            return _tp4_embedding(output_parallel,tp,input_ if valid else None)
++                        return _nvfp4_embedding(output_parallel,tp)
+                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+         return output_parallel
+ 

@@ -1,0 +1,87 @@
+--- a/sglang/srt/disaggregation/prefill.py
++++ b/sglang/srt/disaggregation/prefill.py
+@@ -66,6 +66,10 @@
+     prepare_abort,
+     setup_state_kv_args,
+ )
++from sglang.srt.utils.request_lifecycle_logger import (
++    REQUEST_LIFECYCLE_LOG_ENABLED,
++    log_request_lifecycle,
++)
+ from sglang.srt.environ import envs
+ from sglang.srt.managers.schedule_batch import (
+     FINISH_ABORT,
+@@ -440,6 +444,13 @@
+         num_pages = self._num_pages_to_send(req, decode_prefix_len)
+         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
+         req.pending_bootstrap = False
++        if REQUEST_LIFECYCLE_LOG_ENABLED:
++            log_request_lifecycle(
++                "prefill.bootstrap.finished",
++                req,
++                decode_prefix_tokens=decode_prefix_len,
++                transfer_pages=num_pages,
++            )
+         return True
+ 
+     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
+@@ -448,17 +459,18 @@
+             self.scheduler.token_to_kv_pool_allocator.page_size,
+         )
+ 
+-    def add(self, req: Req, num_kv_heads: int) -> None:
++    def add(self, req: Req, num_kv_heads: int) -> bool:
+         # Rejected at intake: `set_finish_with_abort` left the verdict in
+         # `to_finish`, which `finished()` does not read, and swapped the prompt
+         # for a one-token stub. Bootstrapping it costs a handshake, a metadata
+         # buffer and a forward pass before anything unwinds it.
+         if is_unadmitted_reject(req):
+             self.scheduler.retire_unadmitted_request(req)
+-            return
++            return False
+         if not self.create_sender(req, num_kv_heads):
+-            return
++            return False
+         self.queue.append(req)
++        return True
+ 
+     def extend(self, reqs: List[Req], num_kv_heads: int) -> None:
+         for req in reqs:
+@@ -951,6 +963,13 @@
+         ):
+             if req.inflight_middle_chunks <= 0:
+                 req.time_stats.set_prefill_finished_time()
++                if REQUEST_LIFECYCLE_LOG_ENABLED:
++                    log_request_lifecycle(
++                        "prefill.compute.finished",
++                        req,
++                        prompt_tokens=len(req.origin_input_ids),
++                        cached_tokens=req.cached_tokens,
++                    )
+ 
+                 # Its KV never landed: abort instead of sending it to decode.
+                 if req.discard_output_reason is not None:
+@@ -1239,6 +1258,13 @@
+                     self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
+                 if "speed_gb_s" in metrics:
+                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
++            if REQUEST_LIFECYCLE_LOG_ENABLED:
++                log_request_lifecycle(
++                    "prefill.kv_transfer.finished",
++                    req,
++                    latency_ms=(metrics or {}).get("latency_ms"),
++                    speed_gb_s=(metrics or {}).get("speed_gb_s"),
++                )
+ 
+         # Stream requests which have finished transfer
+         self.output_streamer.stream_output(
+@@ -1478,6 +1504,9 @@
+         last_chunk: bool = False,
+         end_idx: Optional[int] = None,
+     ) -> None:
++        if last_chunk and len(req.origin_input_ids) == 2049:
++            from sglang.srt.disaggregation.checksum import observe_dcp_handoff
++            observe_dcp_handoff(self, req, "P")
+         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
+         if last_chunk and computer is not None:
+             if is_health_check_req(req):

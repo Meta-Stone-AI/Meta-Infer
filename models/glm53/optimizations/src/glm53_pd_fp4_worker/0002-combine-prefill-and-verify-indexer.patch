@@ -1,0 +1,172 @@
+--- a/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -22,6 +22,7 @@
+ from sglang.srt.compilation.compilation_config import register_split_op
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
++from sglang.srt.layers.attention.dsa import dcp_verify_indexer_rows
+ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
+ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
+@@ -1416,6 +1417,54 @@
+                 )
+             return torch.cat(logits_chunks, dim=0)
+ 
++        sharded_result = None
++        grouped = None
++        mode = dcp_verify_indexer_rows.MODE
++        if (
++            mode != "off"
++            and not use_dg_native
++            and _is_cuda
++            and forward_batch.forward_mode.is_target_verify()
++            and self.paged_mqa_logits_backend.is_deepgemm()
++            and q_offset == q_fp8.shape[0]
++            and get_parallel().attn_dcp_size == 4
++            and 8 <= B <= 12
++            and next_n == 4
++            and q_fp8.shape == (B * next_n, 32, 128)
++            and seqlens_32_2d.shape == (B * next_n, 1)
++            and block_tables.shape[0] == B * next_n
++            and self.index_topk == 2048
++            and self.num_init_tokens == 0
++            and self.num_local_tokens == 0
++            and get_kv_shard_pool(get_token_to_kv_pool()) is None
++        ):
++            if mode in ("grouped", "audit"):
++                grouped = dcp_verify_indexer_rows.grouped_scores(
++                    _chunked_fp8_paged_mqa_logits, q_fp8, kv_cache_fp8, weights,
++                    seqlens_32_2d, block_tables, B, next_n, page_size,
++                    max_seq_len, self.sm_count,
++                )
++                if mode == "grouped":
++                    return metadata.topk_transform(grouped, self.index_topk)
++            if mode != "grouped":
++                sharded_result = dcp_verify_indexer_rows.try_sharded_verify_topk(
++                    metadata,
++                    _chunked_fp8_paged_mqa_logits,
++                    q_fp8,
++                    kv_cache_fp8,
++                    weights,
++                    seqlens_32_2d,
++                    seqlens_32,
++                    block_tables,
++                    B,
++                    next_n,
++                    page_size,
++                    max_seq_len,
++                    self.sm_count,
++                )
++                if sharded_result is not None and mode == "on":
++                    return sharded_result[0]
++
+         if self.paged_mqa_logits_backend.is_aiter():
+             logits = aiter_paged_mqa_logits(
+                 q_fp8,
+@@ -1487,6 +1536,14 @@
+         # NOTE(dark): logits should be cleaned in topk_transform
+         self._mask_init_and_local_tokens(logits, seqlens_32)
+         topk_result = metadata.topk_transform(logits, self.index_topk)
++        if sharded_result is not None:
++            if mode == "audit":
++                dcp_verify_indexer_rows.audit_indexer_result(
++                    layer_id, B, topk_result, sharded_result, logits, grouped,
++                    seqlens_32, metadata, block_tables, page_size,
++                )
++            else:
++                dcp_verify_indexer_rows.check_result(topk_result, sharded_result[0])
+         # Restore possible padding exist in the hidden states.
+         if not _is_hip and q_offset < q_fp8.shape[0]:
+             pad_len = q_fp8.shape[0] - q_offset
+@@ -1608,6 +1665,91 @@
+         token_to_batch_idx = metadata.get_token_to_batch_idx()
+         q_offset = ks.shape[0]
+         k_offset = k_fp8.shape[0]
++        if (
++            get_bool_env_var("METAINFER_GLM53_ENABLE_FUSED_STRIDED_MQA")
++            and self._glm53_wave_geometry
++            and self.dsa_enable_prefill_cp
++            and forward_batch.attn_cp_metadata is not None
++            and not get_is_capture_mode()
++            and 1 <= batch_size == forward_batch.batch_size <= 8
++            and max_seq_len >= (98304 if self.logits_with_pp_recv else 524288)
++            and q_offset >= 128
++            and self.index_topk == 2048
++            and self.num_init_tokens == self.num_local_tokens == 0
++            and metadata.attn_metadata.indexer_logical_page_table is None
++            and metadata.topk_backend.is_sgl_kernel()
++            and q_fp8.dtype == k_fp8.dtype == torch.float8_e4m3fn
++            and weights.dtype == k_scale.dtype == torch.float32
++            and (
++                metadata.force_unfused_topk
++                or (
++                    metadata.topk_transform_method.name == "PAGED"
++                    and metadata.attn_metadata.page_table_1 is not None
++                    and metadata.attn_metadata.page_table_1.shape[0] == batch_size
++                )
++            )
++        ):
++            import os
++
++            from sglang.srt.layers.attention.dsa.fused_sm120._api import dsa_indexer_det_topk
++            from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
++
++            cp_size = get_parallel().attn_cp_size
++            control = os.getenv("METAINFER_GLM53_FUSED_STRIDED_MQA_CONTROL_FILE")
++            batch_control = os.getenv("METAINFER_GLM53_FUSED_STRIDED_MQA_BATCH_CONTROL_FILE")
++            counts = metadata.get_dsa_extend_len_cpu()
++            batched = (
++                batch_size > 1
++                and batch_control
++                and os.path.isfile(batch_control)
++                and len(counts) == batch_size
++                and min(counts) > 0
++                and sum(counts) == q_offset
++                and seq_len_sum == k_offset
++                and metadata.attn_metadata.cu_seqlens_q.numel() == batch_size + 1
++                and metadata.attn_metadata.cu_seqlens_k.numel() == batch_size + 1
++                and token_to_batch_idx.numel() == q_offset
++            )
++            if (
++                cp_size in (2, 4)
++                and isinstance(get_cp_strategy(), InterleaveCPStrategy)
++                and (not control or os.path.isfile(control))
++                and (batch_size == 1 or batched)
++            ):
++                # Each selected request occupies one contiguous segment of Q
++                # and K. Start at its first surviving CP query position.
++                if batch_size == 1:
++                    cu_q = ks.new_tensor([0, q_offset])
++                    cu_k = ks.new_tensor([0, k_offset])
++                    offset = (ke[:1] - ks[:1] - 1).to(torch.int64)
++                else:
++                    cu_q = metadata.attn_metadata.cu_seqlens_q
++                    cu_k = metadata.attn_metadata.cu_seqlens_k
++                    first_rows = cu_q[:-1].long()
++                    offset = (ke[first_rows] - ks[first_rows] - 1).to(torch.int64)
++                positions = topk_result[:q_offset]
++                dsa_indexer_det_topk(
++                    q_fp8[:q_offset].contiguous(), k_fp8, weights[:q_offset].contiguous(),
++                    cu_q, cu_k, k_scale=k_scale, q_causal_offsets=offset, query_stride=cp_size,
++                    reserved_sms=int(self.logits_with_pp_recv), top_k=self.index_topk,
++                    max_seqlen_k=max_seq_len, indices=positions, return_scores=False,
++                )
++                if not metadata.force_unfused_topk:
++                    table = metadata.attn_metadata.page_table_1
++                    safe = positions.clamp_min(0).long()
++                    if batch_size == 1:
++                        slots = table[0, safe]
++                    else:
++                        slots = table[token_to_batch_idx[:, None].long(), safe]
++                    positions.copy_(torch.where(positions >= 0, slots, positions))
++                log_key = ("_glm53_fused_batched_mqa_logged" if batch_size > 1
++                           else "_glm53_fused_strided_mqa_logged")
++                if not getattr(self, log_key, False):
++                    logger.info("GLM53_FUSED_STRIDED_MQA layer=%s cp=%s keys=%s rows=%s segments=%s",
++                                layer_id, cp_size, k_offset, q_offset, batch_size)
++                    setattr(self, log_key, True)
++                return topk_result
++
+         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
+             num_rows=q_offset,
+             num_cols=k_offset,

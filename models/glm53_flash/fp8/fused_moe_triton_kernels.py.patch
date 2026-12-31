@@ -1,0 +1,109 @@
+--- a/kernels/ops/moe/fused_moe_triton_kernels.py
++++ b/kernels/ops/moe/fused_moe_triton_kernels.py
+@@ -317,6 +317,7 @@
+     b_desc,
+     bias_ptr,
+     c_ptr,
++    c_scale_ptr,
+     a_scale_ptr,
+     b_scale_ptr,
+     topk_weights_ptr,
+@@ -375,6 +376,7 @@
+     A_OUTPUT_SLICES: tl.constexpr = 1,
+     A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
+     A_OUTPUT_SLICE_K: tl.constexpr = 0,
++    C_FP8: tl.constexpr = False,
+ ):
+     """
+     Implements the fused computation for a Mixture of Experts (MOE) using
+@@ -465,6 +467,23 @@
+                 BLOCK_SIZE_N,
+                 compute_type,
+             )
++            if C_FP8:
++                # The scale buffer must be written here as well. The payload above is
++                # deterministic zeros, but the scales come from `torch.empty`; a stale
++                # fp32 can be a NaN bit pattern and 0 * NaN = NaN would poison this
++                # token's whole sum in the reduce kernel, where a filtered expert has
++                # to contribute exactly 0. Zero is the correct value: the quantiser
++                # never emits one (it floors at 1e-12) and an all-zero group
++                # dequantises to 0 anyway.
++                s_rows = offs_token_id if c_sorted else offs_token
++                NG: tl.constexpr = 128
++                GN: tl.constexpr = BLOCK_SIZE_N // NG
++                offs_g = pid_n * GN + tl.arange(0, GN)
++                tl.store(
++                    c_scale_ptr + s_rows[:, None] * (N // NG) + offs_g[None, :],
++                    tl.zeros((BLOCK_SIZE_M, GN), dtype=tl.float32),
++                    mask=token_mask[:, None],
++                )
+         return
+ 
+     if A_OUTPUT_SLICES == 2:
+@@ -712,6 +731,42 @@
+         )
+         c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+         tl.atomic_add(c_ptrs, accumulator, mask=c_mask)
++    elif C_FP8:
++        # fp8 expert partials: the MoE writes topk+1 per-token partial sums that
++        # `moe_sum_reduce` reads straight back, so the partial buffer alone moves
++        # 2 x (tokens x (topk+1) x N x 2 B) per layer through DRAM (~100 GB per
++        # 16K pass, 12.7% of the pass). Storing it as e4m3 with per-128-column
++        # scales halves both the store and the reload; the reduce dequantises in
++        # fp32 before summing (same rounding class as the fp8 layer-boundary
++        # wire). Scales ride in a separate [(tokens*topk), N/128] fp32 buffer
++        # indexed exactly like C, so no extra address math is needed.
++        if c_sorted:
++            c_ptrs = (
++                c_ptr
++                + stride_cm * offs_token_id[:, None]
++                + stride_cn * offs_cn[None, :]
++            )
++            rows = offs_token_id
++        else:
++            c_ptrs = (
++                c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
++            )
++            rows = offs_token
++        c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
++        NG: tl.constexpr = 128
++        GN: tl.constexpr = BLOCK_SIZE_N // NG
++        acc_f = accumulator.to(tl.float32)
++        acc_g = tl.reshape(acc_f, (BLOCK_SIZE_M, GN, NG))
++        amax = tl.max(tl.abs(acc_g), axis=2)
++        sc = tl.maximum(amax / 448.0, 1e-12)
++        qv = tl.reshape(acc_g / sc[:, :, None], (BLOCK_SIZE_M, BLOCK_SIZE_N))
++        tl.store(c_ptrs, qv.to(tl.float8e4nv), mask=c_mask)
++        offs_g = pid_n * GN + tl.arange(0, GN)
++        tl.store(
++            c_scale_ptr + rows[:, None] * (N // NG) + offs_g[None, :],
++            sc,
++            mask=token_mask[:, None],
++        )
+     else:
+         if c_sorted:
+             c_ptrs = (
+@@ -834,6 +889,7 @@
+     lora_preserve_base: bool = False,
+     fuse_swiglu: bool = False,
+     a_output_slices: int = 1,
++    C_scale: Optional[torch.Tensor] = None,
+ ) -> None:
+     """Skip inactive experts, including with filter_expert=False.
+ 
+@@ -1073,6 +1129,7 @@
+             b_desc,
+             bias,
+             C,
++            C_scale if C_scale is not None else C,
+             A_scale,
+             B_scale,
+             topk_weights,
+@@ -1118,6 +1175,7 @@
+             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
+             ROUTER_TOPK=router_topk,
+             FUSE_SWIGLU=fuse_swiglu,
++            C_FP8=C_scale is not None,
+             **pdl_kwargs,
+             **config,
+         )

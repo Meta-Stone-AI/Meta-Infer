@@ -1,0 +1,38 @@
+--- a/sglang/srt/model_executor/model_runner.py
++++ b/sglang/srt/model_executor/model_runner.py
+@@ -1485,11 +1485,17 @@
+     @property
+     def logical_max_total_num_tokens(self):
+         """Request-token capacity in logical tokens, not per-rank DCP rows."""
+-        return self.req_to_token_pool.schedulable_token_capacity(
+-            self.kv_cache_configurator.logical_token_capacity(
+-                max_total_num_tokens=self.max_total_num_tokens
+-            )
++        capacity = self.kv_cache_configurator.logical_token_capacity(
++            max_total_num_tokens=self.max_total_num_tokens
+         )
++        if self.enable_hisparse:
++            # HiSparse allocates request IDs from the host-backed logical pool.
++            # The target GPU pool is only the resident subset of those IDs.
++            try:
++                capacity = self.token_to_kv_pool_allocator.size_full
++            except AttributeError as exc:
++                raise RuntimeError("HiSparse allocator must expose logical capacity size_full") from exc
++        return self.req_to_token_pool.schedulable_token_capacity(capacity)
+ 
+     @property
+     def effective_logical_max_total_num_tokens(self):
+@@ -1574,6 +1580,13 @@
+             if resolved_kv_cache_dtype is not None
+             else get_model().kv_cache_dtype
+         )
++
++        if (
++            self.kv_cache_dtype_str == "nvfp4"
++            and self.model_config.hf_config.model_type == "glm_moe_dsa"
++        ):
++            # Each token is a byte record including scales and BF16 RoPE.
++            self.kv_cache_dtype = torch.uint8
+ 
+     def _get_attention_backend(self, init_new_workspace: bool = False):
+         return get_attention_backend(

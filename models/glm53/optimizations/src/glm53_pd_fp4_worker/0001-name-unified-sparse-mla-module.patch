@@ -1,0 +1,11 @@
+--- a/opt/sglang/lib/python3.12/site-packages/flashinfer/jit/mla.py
++++ b/opt/sglang/lib/python3.12/site-packages/flashinfer/jit/mla.py
+@@ -53,7 +53,7 @@
+         supported_major_versions=[12]
+     )
+     return gen_jit_spec(
+-        "sparse_mla_sm120",
++        "sparse_mla_sm120_glm_fp4_worker_r1",
+         [
+             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_binding.cu",
+             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv32_decode_dispatch.cu",

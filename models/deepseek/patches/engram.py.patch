@@ -1,0 +1,48 @@
+--- a/srt/layers/engram.py
++++ b/srt/layers/engram.py
+@@ -1306,6 +1306,21 @@
+         config = resolve_engram_config(len(column_bounds) - 1)
+         self.lookup = config.lookup
+         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
++        # v1 already partitions by hash columns. The packed TP8 kernel
++        # requires three complete columns per rank and private host storage.
++        from sglang.srt import dsv41_hash_heads
++
++        self.head_layer = layer_id
++        self.head_shard = (
++            dsv41_hash_heads.MODE != 0
++            and self.tp_size == 8
++            and self._cols_per_rank == 3
++            and not mxfp4
++            and dim == 256
++            and (layer_id, num_embeddings) in ((1, 384006168), (14, 384016682))
++            and config.placement == EngramPlacement.CPU
++            and config.replication == EngramReplication.NONE
++        )
+         if config.replication == EngramReplication.GROUP_SHARDS:
+             self.peer = _GroupShards(
+                 num_embeddings,
+@@ -1449,9 +1464,23 @@
+             )
+             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+             start = parallel.attn_cp_rank * local_rows
++            from sglang.srt import dsv41_engram, dsv41_hash_heads
++
++            heads = dsv41_hash_heads.try_heads(self, all_indices, forward_batch, True)
++            if heads is not None:
++                return heads
++            packed = dsv41_engram.try_cp(self, all_indices, start, local_rows, parallel)
++            if packed is not None:
++                return packed
+             return self._lookup(all_indices)[start : start + local_rows]
+         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
+             return self._dp_sharded_lookup(indices, forward_batch)
++        if self.head_shard:
++            from sglang.srt import dsv41_hash_heads
++
++            heads = dsv41_hash_heads.try_heads(self, indices, forward_batch, False)
++            if heads is not None:
++                return heads
+         return self._lookup(indices)
+ 
+     def dequant_staged(

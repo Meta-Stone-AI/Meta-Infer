@@ -1,0 +1,10 @@
+--- a/srt/managers/utils.py
++++ b/srt/managers/utils.py
+@@ -109,6 +109,7 @@
+     ] = None
+     num_correct_drafts: int = 0  # no bonus included
+     num_correct_drafts_per_req_cpu: Optional[List[int]] = None
++    num_proposed_drafts_per_req_cpu: Optional[List[int]] = None
+     num_block_accept_tokens: int = 0
+     num_cap_tokens: int = 0
+     # FDFO dLLM batching: per-request accepted block length and carried algo state.

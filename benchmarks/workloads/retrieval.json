@@ -1,0 +1,6 @@
+{
+  "control": "What is 17 + 25? Return only the integer in digits.",
+  "record": "Ledger record: A blue bicycle was delivered to the depot.\n",
+  "needle": "The unique pickup code for the red suitcase is 73915.\n",
+  "question": "What is the red suitcase pickup code? Return only its five digits."
+}

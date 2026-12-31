@@ -1,0 +1,86 @@
+--- a/sglang/srt/disaggregation/mooncake/conn.py
++++ b/sglang/srt/disaggregation/mooncake/conn.py
+@@ -347,6 +347,12 @@
+             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
+             if self.enable_staging:
+                 self._init_staging_buffers(len(self.transfer_queues))
++            # P1: capture the current device in the scheduler thread (which has
++            # already called set_device(local_rank)); worker threads inherit
++            # device 0 by CUDA per-thread default and must not use bare
++            # torch.cuda.synchronize() — it would sync the wrong GPU for
++            # ranks > 0 when the process sees multiple devices.
++            self._transfer_device = torch.cuda.current_device()
+             for i, (queue, executor) in enumerate(
+                 zip(self.transfer_queues, self.executors)
+             ):
+@@ -1370,7 +1376,17 @@
+                 # The remote target prefix is host-backed, even across PP stages;
+                 # only the draft suffix uses logical device page IDs.
+                 num_draft_entries = self.kv_args.num_draft_entries
+-                if not 0 < num_draft_entries < len(dst_kv_ptrs):
++                # Only the final prefill PP stage owns the MTP draft suffix.
++                # Earlier stages send target layers to host and have no local
++                # device-only draft entry to route.
++                target_only_pp_stage = (
++                    num_draft_entries == 0
++                    and self.pp_size > 1
++                    and self.pp_rank < self.pp_size - 1
++                )
++                if not target_only_pp_stage and not (
++                    0 < num_draft_entries < len(dst_kv_ptrs)
++                ):
+                     raise ValueError(
+                         "HiSparse spec PD transfer requires an appended device-only "
+                         "draft KV buffer"
+@@ -1465,6 +1481,7 @@
+                 kv_data_ptrs=target_src_kv_ptrs,
+                 src_token_indices=src_token_indices,
+                 token_item_lens=dcp_token_item_lens[:num_target],
++                source_ready_after_native_fence=True,
+             )
+             if packed is not None:
+                 target_src_kv_ptrs, src_token_indices = packed
+@@ -1565,6 +1582,7 @@
+                 token_item_lens=copy_widths,
+                 src_token_item_lens=src_strides,
+                 pack_offset_bytes=target_pack_bytes,
++                source_ready_after_native_fence=True,
+             )
+             if packed is None:
+                 sliced_draft_params.extend(draft_to_pack)
+@@ -2501,17 +2519,10 @@
+                     self._staging_outstanding[kv_chunk.room] += 1
+                     kv_chunk.staging_counted = True
+ 
+-                # Under overlap scheduling an early cached-prefix send can
+-                # precede completion of the previous prefill forward. Wait on
+-                # the worker, not the scheduler, before reading source KV.
+-                # A room that already failed skips the wait; the status check
+-                # below then drops the chunk, including on an abort during it.
+                 if kv_chunk.wait_event is not None:
+-                    if (
+-                        kv_chunk.room in self.request_status
+-                        and self.check_status(kv_chunk.room) != KVPoll.Failed
+-                    ):
+-                        kv_chunk.wait_event.synchronize()
++                    # Synchronize unconditionally: the event was recorded
++                    # before enqueue, so it always completes (no hang risk).
++                    kv_chunk.wait_event.synchronize()
+                     kv_chunk.wait_event = None
+                 if kv_chunk.indices_event is not None:
+                     kv_chunk.indices_event.synchronize()
+@@ -2538,6 +2549,14 @@
+                         self._maybe_ack_drained_abort(kv_chunk.room)
+                     continue
+ 
++                # Worker-side device sync: ensures all GPU writes (compute
++                # stream, CP all-gather, copy streams) for this chunk are
++                # complete before the RDMA read. Runs in the worker thread
++                # so the scheduler is never blocked — chunk pipelining is
++                # preserved. Uses the device captured at spawn time
++                # (self._transfer_device), not the thread's default (device 0).
++                torch.cuda.synchronize(self._transfer_device)
++
+                 if (
+                     self.enable_staging
+                     and staging_strategy is None

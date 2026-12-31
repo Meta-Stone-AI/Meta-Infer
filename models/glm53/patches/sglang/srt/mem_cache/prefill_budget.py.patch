@@ -1,0 +1,139 @@
+--- a/srt/mem_cache/prefill_budget.py
++++ b/srt/mem_cache/prefill_budget.py
+@@ -10,7 +10,9 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+-"""Memory reservations for one prefill pass.
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
++if _mi_hy4:
++    """Memory reservations for one prefill pass.
+ 
+ The scheduler supplies token demand and its chunk/decode limits. These objects
+ account for admitted but not yet allocated work and query live cache capacity:
+@@ -18,7 +20,16 @@
+ Selection checks do not mutate cache state. Shared-pool load preparation
+ realizes the selected reservation before a host transfer pins device rows.
+ """
++else:
++    """Memory reservations for one prefill pass.
+ 
++The scheduler supplies token demand and its chunk/decode limits. These objects
++account for admitted but not yet allocated work and query live cache capacity:
++locking a prefix or preempting a request must affect the next admission check.
++Selection checks do not mutate cache state. Load preparation runs once the
++host match is pinned: separate pools re-check it, shared pools realize it.
++"""
++
+ from contextlib import nullcontext
+ from types import MappingProxyType
+ from typing import Dict, Mapping, Optional, Sequence, Tuple
+@@ -124,19 +135,34 @@
+     def ceil_paged_tokens(self, tokens: int) -> int:
+         return -(-tokens // self.page_size) * self.page_size
+ 
+-    def prepare_load_back(
+-        self,
+-        *,
+-        full_tokens: int,
+-        extend_input_len: int,
+-        max_new_tokens: int,
+-        chunk_limit: int | None,
+-        window_host_hit_lengths: Optional[Mapping[str, int]] = None,
+-        state_slots: int = 0,
+-        request_rows: int = 0,
+-    ) -> bool:
+-        """Prepare pools whose admission depends on movable shared space."""
+-        return True
++    if _mi_hy4:
++        def prepare_load_back(
++            self,
++            *,
++            full_tokens: int,
++            extend_input_len: int,
++            max_new_tokens: int,
++            chunk_limit: int | None,
++            window_host_hit_lengths: Optional[Mapping[str, int]] = None,
++            state_slots: int = 0,
++            request_rows: int = 0,
++        ) -> bool:
++            """Prepare pools whose admission depends on movable shared space."""
++            return True
++    else:
++        def prepare_load_back(
++            self,
++            *,
++            full_tokens: int,
++            extend_input_len: int,
++            max_new_tokens: int,
++            chunk_limit: int | None,
++            window_host_hit_lengths: Optional[Mapping[str, int]] = None,
++            state_slots: int = 0,
++            request_rows: int = 0,
++        ) -> bool:
++            """Re-check or realize admission with the load-back's host match pinned."""
++            return True
+ 
+     def load_back_scope(self, **kwargs):
+         return nullcontext()
+@@ -369,6 +395,35 @@
+             size_swa = from_cp_sharded(size_swa)
+         return needed > size_swa if self.req_ring else needed >= size_swa
+ 
++    if not _mi_hy4:
++        def _swa_fits(self, needed: int) -> bool:
++            return (
++                needed <= self.remaining_window_tokens
++                if self.req_ring
++                else needed < self.remaining_window_tokens
++            )
++
++        def prepare_load_back(
++            self,
++            *,
++            full_tokens: int,
++            extend_input_len: int,
++            max_new_tokens: int,
++            chunk_limit: int | None,
++            window_host_hit_lengths: Optional[Mapping[str, int]] = None,
++            state_slots: int = 0,
++            request_rows: int = 0,
++        ) -> bool:
++            # Selection pinned only the device match; best_match_node's window, now
++            # pinned too, can hold device SWA past it that selection counted as free.
++            return self._swa_fits(
++                self.swa_tokens(
++                    self.ceil_paged_tokens(extend_input_len),
++                    max_new_tokens,
++                    chunk_limit=chunk_limit,
++                    window_host_hit_lengths=window_host_hit_lengths,
++                )
++            )
+     def _chunk_cap(
+         self,
+         max_new_tokens,
+@@ -420,13 +475,17 @@
+             chunk_limit=chunk_limit,
+             window_host_hit_lengths=window_host_hit_lengths,
+         )
+-        fits = (
+-            needed <= self.remaining_window_tokens
+-            if self.req_ring
+-            else needed < self.remaining_window_tokens
+-        )
+-        if fits:
+-            return True, chunk_limit
++        if _mi_hy4:
++            fits = (
++                needed <= self.remaining_window_tokens
++                if self.req_ring
++                else needed < self.remaining_window_tokens
++            )
++            if fits:
++                return True, chunk_limit
++        else:
++            if self._swa_fits(needed):
++                return True, chunk_limit
+         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
+         # so a new prefill does not consume running decodes' window headroom.
+         cap = 0

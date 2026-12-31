@@ -1,0 +1,134 @@
+--- a/srt/layers/cp/interleave.py
++++ b/srt/layers/cp/interleave.py
+@@ -27,6 +27,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from dataclasses import dataclass
+ from typing import Any, List, Optional
+@@ -54,23 +55,48 @@
+ from sglang.srt.runtime_context import get_parallel
+ 
+ 
+-def attn_cp_interleave_gather(hidden_states: torch.Tensor):
+-    """Gather equal padded interleave shards in rank order, not token order.
++if _mi_hy4:
++    def attn_cp_interleave_gather(hidden_states: torch.Tensor):
++        """Gather equal padded interleave shards in rank order, not token order.
+ 
+     Size from the actual shard: the DP scratch length can already describe a
+     shard when dense FFNs run over TP, and is not a CP collective's output size.
+     """
+-    parallel = get_parallel()
+-    with use_symmetric_memory(
+-        parallel.attn_cp_group, disabled=not is_allocation_symmetric()
+-    ):
+-        gathered = hidden_states.new_empty(
+-            (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
+-        )
+-    attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
+-    return gathered
++        parallel = get_parallel()
++        with use_symmetric_memory(
++            parallel.attn_cp_group, disabled=not is_allocation_symmetric()
++        ):
++            gathered = hidden_states.new_empty(
++                (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
++            )
++        attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
++        return gathered
++else:
++    def attn_cp_interleave_gather(hidden_states: torch.Tensor):
++        """Gather equal padded interleave shards in rank order, not token order.
+ 
++    Size from the actual shard: the DP scratch length can already describe a
++    shard when dense FFNs run over TP, and is not a CP collective's output size.
++    """
++        parallel = get_parallel()
++        with use_symmetric_memory(
++            parallel.attn_cp_group, disabled=not is_allocation_symmetric()
++        ):
++            gathered = hidden_states.new_empty(
++                (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
++            )
++        # The boundary's hidden rows on a packed fp8 wire (METAINFER_QUANT_COMM_SITES=cp_ag).
++        from sglang.srt.distributed.device_communicators import quantized_collectives
+ 
++        hidden_states = hidden_states.contiguous()
++        if quantized_collectives.all_gather_rows(
++            parallel.attn_cp_group, gathered, hidden_states, "cp_ag"
++        ):
++            return gathered
++        attn_cp_all_gather_into_tensor(gathered, hidden_states)
++        return gathered
++
++
+ @dataclass
+ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
+     per_rank_actual_token: Optional[List[int]] = None
+@@ -219,10 +245,21 @@
+         local_x = self._interleave_shard(x[: metadata.total_seq_lens])
+         return pad_local_rows(local_x, metadata, dim=0)
+ 
+-    def shard_position_ids(self, positions: Any, forward_batch) -> Any:
+-        metadata = forward_batch.attn_cp_metadata
+-        local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
+-        return pad_local_rows(local_positions, metadata, dim=0)
++    if _mi_hy4:
++        def shard_position_ids(self, positions: Any, forward_batch) -> Any:
++            metadata = forward_batch.attn_cp_metadata
++            if positions.ndim == 2:
++                # (3, num_tokens) mRoPE positions: shard the token axis, keep the rows.
++                tokens_major = positions[:, : metadata.total_seq_lens].t()
++                local_positions = self._interleave_shard(tokens_major).t().contiguous()
++                return pad_local_rows(local_positions, metadata, dim=-1)
++            local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
++            return pad_local_rows(local_positions, metadata, dim=0)
++    else:
++        def shard_position_ids(self, positions: Any, forward_batch) -> Any:
++            metadata = forward_batch.attn_cp_metadata
++            local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
++            return pad_local_rows(local_positions, metadata, dim=0)
+ 
+     def _interleave_shard(self, input_: Any) -> Any:
+         cp_size = self.cp_size
+@@ -497,6 +534,37 @@
+         from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
+ 
+         attention = self.attention
++        if _mi_hy4:
++            if _mi_prefill:
++                from sglang.srt.models.hy4_prefill_alignment import ARM
++                if "kv" in ARM.get() and self._kv is None:
++                    from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import pack_prefill_rows
++                    from sglang.srt.mem_cache.memory_pool import KVWriteLoc
++                    from sglang.srt.model_executor.forward_context import get_attn_backend
++                    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
++                    from sglang.srt.models.hy4_alignment_extra import packed_kv_eligible
++
++                    backend = get_attn_backend()
++                    batch = self.forward_batch
++                    if not get_is_capture_mode() and packed_kv_eligible(
++                        backend, attention, batch, k_nope, k_pe, defer=defer_materialization
++                    ):
++                        packed = pack_prefill_rows(k_nope, k_pe)
++                        if self._deferred is not None:
++                            topk, packed = indexer_with_cp_kv(
++                                attention.indexer, kv_local=packed, **self._deferred
++                            )
++                        else:
++                            packed = get_cp_strategy().gather_kv_cache(packed, batch)
++                        layer = attention.attn_mqa
++                        backend.kv_layers.layer(layer.layer_id).store_mla(
++                            layer, KVWriteLoc.for_layer(batch, layer), packed, None
++                        )
++                        from sglang.srt.models.hy4_prefill_alignment import mark_path
++                        mark_path("kv-packed-store")
++                        attention._kv_cache_saved_early = True
++                        return q_nope, q_pe, k_nope, k_pe, topk
++
+         if self._deferred is not None:
+             if defer_materialization:
+                 from sglang.kernels.ops.attention.utils import (

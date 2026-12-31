@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 788" width="1280" height="788" role="img" aria-labelledby="title">
+<title id="title">Meta-Infer runtime selection and serving</title>
+<defs>
+<marker id="go" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path fill="#244DF4" d="M0 0 4.5 2.5 0 5Z"/></marker>
+<marker id="kv" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path fill="#007E79" d="M0 0 4.5 2.5 0 5Z"/></marker>
+</defs>
+<g font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="1" y="1" width="1278" height="786" rx="26" fill="#FFFFFF" stroke="#DFE6F3" stroke-width="2"/>
+<g id="startup">
+<rect x="42" y="30" width="52" height="36" rx="9" fill="#244DF4" stroke="none" stroke-width="2"/>
+<text x="68" y="56" fill="white" font-size="22" font-weight="700" text-anchor="middle">01</text>
+<text x="110" y="58" fill="#102044" font-size="29" font-weight="700" text-anchor="start">Runtime selection at startup</text>
+<text x="1234" y="56" fill="#244DF4" font-size="25" font-weight="700" text-anchor="end">metainfer:all</text>
+<rect x="42" y="135" width="250" height="110" rx="16" fill="#F2F5FC" stroke="none" stroke-width="2"/>
+<text x="167" y="180" fill="#102044" font-size="26" font-weight="700" text-anchor="middle">Checkpoint</text>
+<text x="167" y="216" fill="#435777" font-size="23" font-weight="500" text-anchor="middle">config.json</text>
+<path d="M292 190H353" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<rect x="358" y="135" width="266" height="110" rx="16" fill="#102044" stroke="none" stroke-width="2"/>
+<text x="491" y="180" fill="white" font-size="27" font-weight="700" text-anchor="middle">Launcher</text>
+<text x="491" y="216" fill="#7BF6DB" font-size="23" font-weight="500" text-anchor="middle">--mode auto</text>
+<path d="M624 190H663V126H823" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<path d="M663 190V254H823" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<text x="743" y="112" fill="#244DF4" font-size="21" font-weight="600" text-anchor="middle">One match</text>
+<text x="743" y="240" fill="#244DF4" font-size="21" font-weight="600" text-anchor="middle">Otherwise</text>
+<rect x="828" y="80" width="410" height="94" rx="16" fill="#EAF0FF" stroke="none" stroke-width="2"/>
+<text x="1033" y="119" fill="#244DF4" font-size="26" font-weight="700" text-anchor="middle">Optimized runtime</text>
+<text x="1033" y="152" fill="#435777" font-size="21" font-weight="500" text-anchor="middle">One of eight profiles</text>
+<rect x="828" y="208" width="410" height="94" rx="16" fill="#E5F8F4" stroke="none" stroke-width="2"/>
+<text x="1033" y="247" fill="#007E79" font-size="26" font-weight="700" text-anchor="middle">Native SGLang</text>
+<text x="1033" y="280" fill="#435777" font-size="21" font-weight="500" text-anchor="middle">Subject to upstream support</text>
+</g><g id="serving">
+<rect x="42" y="330" width="1196" height="2" rx="0" fill="#DEE6F5" stroke="none" stroke-width="2"/>
+<rect x="42" y="362" width="52" height="36" rx="9" fill="#244DF4" stroke="none" stroke-width="2"/>
+<text x="68" y="388" fill="white" font-size="22" font-weight="700" text-anchor="middle">02</text>
+<text x="110" y="390" fill="#102044" font-size="29" font-weight="700" text-anchor="start">Serving optimized models</text>
+<text x="1235" y="388" fill="#435777" font-size="22" font-weight="500" text-anchor="end">One image · Separate containers per role</text>
+<rect x="42" y="422" width="408" height="322" rx="19" fill="#F3F6FC" stroke="none" stroke-width="2"/>
+<rect x="472" y="422" width="766" height="322" rx="19" fill="#F3F6FC" stroke="none" stroke-width="2"/>
+<text x="246" y="466" fill="#102044" font-size="26" font-weight="700" text-anchor="middle">Single node</text>
+<text x="855" y="466" fill="#102044" font-size="26" font-weight="700" text-anchor="middle">Disaggregated serving</text>
+<rect x="80" y="500" width="332" height="58" rx="12" fill="#102044" stroke="none" stroke-width="2"/>
+<text x="246" y="538" fill="white" font-size="24" font-weight="600" text-anchor="middle">Inference server</text>
+<path d="M246 558V600" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<rect x="80" y="606" width="332" height="52" rx="10" fill="white" stroke="#CCD9FD" stroke-width="2"/>
+<text x="246" y="640" fill="#244DF4" font-size="23" font-weight="700" text-anchor="middle">Prefill + Decode</text>
+<text x="246" y="695" fill="#435777" font-size="21" font-weight="600" text-anchor="middle">GLM-5.3-Flash · FP8 / NVFP4</text>
+<text x="246" y="724" fill="#435777" font-size="21" font-weight="600" text-anchor="middle">DeepSeek-V4.1-Flash</text>
+<rect x="701" y="500" width="308" height="58" rx="12" fill="#102044" stroke="none" stroke-width="2"/>
+<text x="855" y="538" fill="white" font-size="24" font-weight="600" text-anchor="middle">Built-in router</text>
+<path d="M701 529H622V600" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<path d="M1009 529H1088V600" stroke="#244DF4" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#go)"/>
+<rect x="512" y="606" width="220" height="52" rx="10" fill="white" stroke="#CCD9FD" stroke-width="2"/>
+<text x="622" y="640" fill="#244DF4" font-size="23" font-weight="700" text-anchor="middle">Prefill</text>
+<rect x="978" y="606" width="220" height="52" rx="10" fill="white" stroke="#CCD9FD" stroke-width="2"/>
+<text x="1088" y="640" fill="#244DF4" font-size="23" font-weight="700" text-anchor="middle">Decode</text>
+<path d="M732 632H973" stroke="#007E79" fill="none" stroke-width="3" stroke-linejoin="round" marker-end="url(#kv)"/>
+<text x="855" y="618" fill="#007E79" font-size="21" font-weight="700" text-anchor="middle">KV transfer</text>
+<text x="855" y="695" fill="#435777" font-size="21" font-weight="600" text-anchor="middle">HY4 / GLM-5.3 / GLM-5.4  ·  2 prefill nodes + 1 decode node</text>
+<text x="855" y="724" fill="#435777" font-size="21" font-weight="600" text-anchor="middle">Step5  ·  1 prefill node + 1 decode node</text>
+</g></g>
+</svg>

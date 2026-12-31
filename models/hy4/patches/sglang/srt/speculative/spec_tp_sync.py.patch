@@ -1,0 +1,56 @@
+--- a/srt/speculative/spec_tp_sync.py
++++ b/srt/speculative/spec_tp_sync.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ from enum import IntEnum
+@@ -34,6 +35,10 @@
+     DFLASH_ACCEPT_GREEDY = 15
+     DFLASH_TARGET = 16
+ 
++    if _mi_hy4:
++        DFLY_ACCEPT_GREEDY = 18
++        DFLY_ACCEPT_SAMPLE = 19
++
+     @property
+     def slug(self) -> str:
+         return self.name.lower().replace("_", "-")
+@@ -44,15 +49,27 @@
+ # Sites that draw from the RNG, so they can differ under identical logits; so did the
+ # renorm output the accept sites consume, before sampling_renorm.py made it
+ # bit-identical across ranks whenever tp_size > 1.
+-_RNG = frozenset(
+-    {
+-        SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
+-        SpecTpSyncSite.DSPARK_TARGET,
+-        SpecTpSyncSite.DFLASH_SELECTOR,
+-        SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+-        SpecTpSyncSite.DFLASH_TARGET,
+-    }
+-)
++if _mi_hy4:
++    _RNG = frozenset(
++        {
++            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
++            SpecTpSyncSite.DSPARK_TARGET,
++            SpecTpSyncSite.DFLASH_SELECTOR,
++            SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
++            SpecTpSyncSite.DFLASH_TARGET,
++            SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
++        }
++    )
++else:
++    _RNG = frozenset(
++        {
++            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
++            SpecTpSyncSite.DSPARK_TARGET,
++            SpecTpSyncSite.DFLASH_SELECTOR,
++            SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
++            SpecTpSyncSite.DFLASH_TARGET,
++        }
++    )
+ 
+ _PRESETS = {
+     "all": _ALL,

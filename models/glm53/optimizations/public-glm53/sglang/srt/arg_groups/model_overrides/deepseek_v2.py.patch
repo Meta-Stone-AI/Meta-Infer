@@ -1,0 +1,43 @@
+--- a/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
++++ b/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
+@@ -1,6 +1,7 @@
+ """Config-time override declarations for deepseek_v2."""
+ 
+ import logging
++import os
+ from typing import Any, Dict
+ 
+ from sglang.srt.arg_groups.model_override_base import (
+@@ -15,13 +16,21 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def _dsa_dcp_overrides(cfg: Any) -> dict:
++def _dsa_dcp_overrides(cfg: Any, hf_config: Any) -> dict:
+     if cfg.dcp_size <= 1:
+         return {}
+     if cfg.enable_hisparse or cfg.enable_hierarchical_cache:
+         raise ValueError("DSA DCP does not support HiSparse or HiCache.")
+     if cfg.disaggregation_mode != "null":
+-        raise ValueError("DSA DCP does not support PD disaggregation.")
++        enabled = os.environ.get("METAINFER_GLM53_ENABLE_DCP_PD") == "1"
++        adapted = os.environ.get("METAINFER_GLM53_ENABLE_SM120_DCP_ATTENTION") == "1"
++        if not (enabled and adapted and cfg.disaggregation_mode == "decode"
++                and cfg.disaggregation_transfer_backend == "mooncake"
++                and (
++                    cfg.kv_cache_dtype == "fp8_e4m3"
++                    or (cfg.kv_cache_dtype == "nvfp4" and hf_config.model_type == "glm_moe_dsa")
++                )):
++            raise ValueError("DSA DCP does not support PD disaggregation outside the opt-in SM120 decode experiment.")
+     if cfg.speculative_eagle_topk not in (None, 1):
+         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
+     overrides = {
+@@ -97,7 +106,7 @@
+                     )
+ 
+     if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
+-        overrides.update(_dsa_dcp_overrides(cfg))
++        overrides.update(_dsa_dcp_overrides(cfg, hf_config))
+         # Set attention backend for DeepSeek
+         if is_attention_backend_not_set(cfg):
+             overrides["attention_backend"] = "dsa"

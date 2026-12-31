@@ -1,0 +1,12 @@
+--- a/srt/parser/deepseek_recipe_renderer.py
++++ b/srt/parser/deepseek_recipe_renderer.py
+@@ -355,7 +355,8 @@
+                 cursor = end
+             if cursor < len(prompt):
+                 segments.append((prompt[cursor:], False))
+-            prompt_ids = self._fast_prompt_tokenizer.encode_segments(segments).ids
++            from sglang.srt import dsv41_token_cache
++            prompt_ids = dsv41_token_cache.encode_segments(self._fast_prompt_tokenizer, segments)
+         if effort_budget is not None and conversation.thinking_mode:
+             prompt_ids = self._replace_effort_budget(prompt_ids, effort_budget)
+         return prompt_ids

@@ -1,0 +1,12 @@
+--- a/srt/models/registry.py
++++ b/srt/models/registry.py
+@@ -119,6 +119,9 @@
+     model_arch_name_to_cls = {}
+     package = importlib.import_module(package_name)
+     for _, name, ispkg in pkgutil.iter_modules(package.__path__, package_name + "."):
++        from mi_runtime import MODEL
++        if package_name == "sglang.srt.models" and MODEL != "step5" and name.split(".")[-1] in ('prefill_graph', 'prefill_projection', 'registry', 'route', 'step5', 'step5_balance', 'step5_mtp', 'step5_vl', 'stream_moe', 'warp_moe'):
++            continue
+         if not ispkg:
+             if name.split(".")[-1] in envs.SGLANG_DISABLED_MODEL_ARCHS.get():
+                 logger.debug(f"Skip loading {name} due to SGLANG_DISABLED_MODEL_ARCHS")

@@ -1,0 +1,32 @@
+--- a/srt/disaggregation/common/conn.py
++++ b/srt/disaggregation/common/conn.py
+@@ -109,0 +110,24 @@
++def _kv_cache_dtype_for_transfer(args, is_mla_backend: bool) -> str:
++    if os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") != "1":
++        return args.kv_cache_dtype_str
++
++    # P and D register target buffers first and append the draft buffers.
++    # Each registered MLA target item is one page of actual pool storage.
++    target_count = len(args.kv_item_lens) - args.num_draft_entries
++    target_page_bytes = set(args.kv_item_lens[:max(0, target_count)])
++    expected_page_bytes = 432 * args.page_size
++    if (
++        not is_mla_backend
++        or args.kv_cache_dtype_str != "fp8_e4m3"
++        or target_page_bytes != {expected_page_bytes}
++    ):
++        raise RuntimeError(
++            "METAINFER_HY4_ENABLE_NVFP4_MLA_KV=1 requires 432-byte packed target MLA KV "
++            "before PD registration; "
++            f"got dtype={args.kv_cache_dtype_str}, mla={is_mla_backend}, "
++            f"target page bytes={sorted(target_page_bytes)}, "
++            f"expected page bytes={expected_page_bytes}."
++        )
++    return "hy4_nvfp4_mla_432"
++
++
+@@ -365,3 +389 @@
+-        self.kv_cache_dtype_str = args.kv_cache_dtype_str
+-        if os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") == "1":
+-            self.kv_cache_dtype_str = "hy4_nvfp4_mla_432"
++        self.kv_cache_dtype_str = _kv_cache_dtype_for_transfer(args, is_mla_backend)

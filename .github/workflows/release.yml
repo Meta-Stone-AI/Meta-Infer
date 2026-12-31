@@ -1,0 +1,72 @@
+name: Validate a local release candidate
+
+"on":
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Reviewed 40-character commit SHA for the selected protected version tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  EXPECTED_SHA: ${{ github.event.inputs.sha }}
+  TRUSTED_REPOSITORY: ${{ vars.METAINFER_TRUSTED_RELEASE_REPOSITORY }}
+  REF_PROTECTED: ${{ github.ref_protected }}
+  REF_TYPE: ${{ github.ref_type }}
+
+jobs:
+  preflight:
+    runs-on: metainfer-cpu-py312
+    steps:
+      - name: Require a trusted repository, protected version tag and matching commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch || -z $TRUSTED_REPOSITORY || $GITHUB_REPOSITORY != "$TRUSTED_REPOSITORY" ]]; then
+            echo "Use manual dispatch in the isolated release repository." >&2
+            exit 1
+          fi
+          if [[ $REF_TYPE != tag || $REF_PROTECTED != true || ! $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "A protected version tag is required. If protection cannot be verified, see .github/WORKFLOWS.md." >&2
+            exit 1
+          fi
+          if [[ ! $EXPECTED_SHA =~ ^[0-9a-f]{40}$ || $EXPECTED_SHA != "$GITHUB_SHA" ]]; then
+            echo "The reviewed SHA must match the selected tag commit." >&2
+            exit 1
+          fi
+
+  release:
+    needs: preflight
+    # Register this runner only in an isolated, maintainer-only repository.
+    # The label cannot prevent a different workflow from requesting the runner.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == vars.METAINFER_TRUSTED_RELEASE_REPOSITORY &&
+      github.ref_type == 'tag' && github.ref_protected == true &&
+      startsWith(github.ref, 'refs/tags/v') && github.event.inputs.sha == github.sha
+    runs-on: metainfer-release-sm120
+    steps:
+      - name: Check out the selected tag without retaining credentials
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify the exact checkout before running repository code
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse --verify "$GITHUB_REF^{commit}")" = "$EXPECTED_SHA"
+          test "$GITHUB_REF" = "refs/tags/v$(cat VERSION)"
+          test -z "$(git status --porcelain)"
+      - name: Replay sources, build and validate locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .github/release-inputs.sh
+          make release

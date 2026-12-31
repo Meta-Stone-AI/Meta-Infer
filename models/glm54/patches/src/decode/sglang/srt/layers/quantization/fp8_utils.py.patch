@@ -1,0 +1,42 @@
+--- a/sglang/srt/layers/quantization/fp8_utils.py
++++ b/sglang/srt/layers/quantization/fp8_utils.py
+@@ -3693,6 +3693,39 @@
+         if out is not None:
+             return out
+ 
++    if (
++        channelwise_cutlass
++        and bias is None
++        and output_dtype == torch.bfloat16
++        and qinput.dtype == weight.dtype == torch.float8_e4m3fn
++        and qinput.ndim == 2
++        and 0 < qinput.shape[0] <= 64
++        and qinput.is_contiguous()
++        and weight.t().is_contiguous()
++        and x_scale.is_contiguous()
++        and weight_scale.is_contiguous()
++        and x_scale.numel() in (1, qinput.shape[0])
++        and tuple(weight.shape) in ((6144, 512), (2048, 2048), (2048, 6144), (256, 6144))
++    ):
++        from metainfer_glm54.expert_gate import gate
++
++        m = qinput.shape[0]
++        k, n = weight.shape
++        marker = f"_mi_logged_{k}_{n}"
++        if not getattr(apply_fp8_linear, marker, False):
++            logger.info("GLM54 tuned FP8 active K=%d N=%d", k, n)
++            setattr(apply_fp8_linear, marker, True)
++        bm = 16 if m <= 16 else 32 if m <= 32 else 64
++        if n == 6144 or (k == 2048 and m > 32):
++            bn, bk, nw = (64, 64, 4) if k == 256 else (64, 128, 4) if n == 6144 else (32, 128, 2)
++            if n == 2048:
++                bm = 32 if m > 48 else 16
++            return triton_scaled_mm(
++                qinput, weight, x_scale, weight_scale, output_dtype, None, bm, bn, bk, False, nw, 3
++            ).view(*output_shape)
++        cfg = (bm, 64, 128, 16, 4, 3) if k == 6144 else (bm, 64, 64, 8, 4, 3)
++        return gate(qinput, weight, x_scale, weight_scale, cfg).view(*output_shape)
++
+     if channelwise_cutlass:
+         # A tuned config exists only for shapes where tuned Triton beat the
+         # CUTLASS dispatch on this GPU; otherwise this is None and the backend

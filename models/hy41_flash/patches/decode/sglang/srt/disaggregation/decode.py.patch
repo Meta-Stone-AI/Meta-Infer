@@ -1,0 +1,13 @@
+--- a/srt/disaggregation/decode.py
++++ b/srt/disaggregation/decode.py
+@@ -3490,6 +3490,10 @@
+             else:
+                 committed_output_id = output_id[0].item()
+                 customized_info = self.metadata_buffers.get_customized_info(idx)
++                from sglang.srt.disaggregation.utils import flash_tail_restore
++                customized_info = flash_tail_restore(
++                    customized_info, self.scheduler.req_to_token_pool, decode_req.req
++                )
+                 if customized_info is not None:
+                     if decode_req.req.customized_info is None:
+                         decode_req.req.customized_info = {}

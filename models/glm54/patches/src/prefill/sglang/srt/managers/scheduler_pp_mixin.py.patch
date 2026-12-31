@@ -1,0 +1,51 @@
+--- a/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -1076,6 +1076,14 @@
+         self.cur_batch_for_debug = None
+ 
+     def init_pp_loop_state(self: Scheduler):
++        self._glm54_times = (
++            __import__("os").getenv("METAINFER_GLM54_ENABLE_PIPELINE_TIMING") == "1"
++            and get_disagg().disaggregation_mode == "prefill"
++            and get_parallel().tp_group.rank_in_group == 0
++            and torch.cuda.is_available()
++        )
++        self._glm54_pending = deque(maxlen=32)
++        self._glm54_prev = None
+         self.pp_loop_size: int = (
+             get_parallel().pp_size + get_parallel().pp_async_batch_depth
+         )
+@@ -2436,7 +2444,33 @@
+                     for tensor in pp_proxy_tensors.tensors.values():
+                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
+                             tensor.record_stream(self.forward_stream)
++                if self._glm54_times:
++                    pending = self._glm54_pending
++                    while pending and pending[0][-1].query():
++                        slot, n, q, k, prev, enter, finish = pending.popleft()
++                        gap = -1.0 if prev is None else prev.elapsed_time(enter)
++                        logger.info(
++                            "GLM54 stage=%d slot=%d n=%d q=%d cached=%d gpu_ms=%.3f gap_ms=%.3f",
++                            get_parallel().pp_rank,
++                            slot,
++                            n,
++                            q,
++                            k,
++                            enter.elapsed_time(finish),
++                            gap,
++                        )
++                    q = int(cur_batch.extend_num_tokens or 0)
++                    k = sum(req.prefix_len for req in cur_batch.reqs)
++                    enter = torch.cuda.Event(enable_timing=True)
++                    enter.record(self.forward_stream)
+                 result = self.run_batch(cur_batch, pp_proxy_tensors)
++                if self._glm54_times:
++                    finish = torch.cuda.Event(enable_timing=True)
++                    finish.record(self.forward_stream)
++                    self._glm54_pending.append(
++                        (mb_id, len(cur_batch.reqs), q, k, self._glm54_prev, enter, finish)
++                    )
++                    self._glm54_prev = finish
+                 if verdict_chunked_req is not None:
+                     # After run_batch, so this forward's own early send still runs.
+                     verdict_chunked_req.pp_linker_verdict_pending = True

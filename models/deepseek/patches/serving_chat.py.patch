@@ -1,0 +1,62 @@
+--- a/srt/entrypoints/openai/serving_chat.py
++++ b/srt/entrypoints/openai/serving_chat.py
+@@ -713,14 +713,19 @@
+         """Whether sampled output token ids should be returned via sglext."""
+         return request.return_output_ids_in_sglext or get_serving().return_output_ids
+ 
++    def _stream_cached_tokens(self, meta_info: dict[str, Any]) -> int | None:
++        if not get_serving().enable_cache_report or "cached_tokens" not in meta_info:
++            return None
++        count = meta_info["cached_tokens"]
++        if type(count) is not int or not 0 <= count <= self._reported_prompt_tokens(meta_info):
++            raise ValueError("Invalid cached_tokens for the reported prompt length")
++        return count
++
+     def _continuous_usage_cached_details(
+         self, content: dict[str, Any]
+     ) -> PromptTokensDetails | None:
+-        if not get_serving().enable_cache_report:
+-            return None
+-        return PromptTokensDetails(
+-            cached_tokens=content["meta_info"].get("cached_tokens", 0)
+-        )
++        count = self._stream_cached_tokens(content["meta_info"])
++        return PromptTokensDetails(cached_tokens=count) if count is not None else None
+ 
+     def _uncounted_prompt_tokens(self) -> int:
+         if self._encoding_adapter is None:
+@@ -1261,7 +1266,13 @@
+         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+ 
+         # Process messages and apply chat template
+-        processed_messages = self._process_messages(request, is_multimodal)
++        from sglang.srt import dsv41_token_cache
++        if (dsv41_token_cache.MODE != 'off' and self.chat_encoding_spec == 'dsv41'
++                and request.input_ids is None and get_serving().tokenizer_worker_num == 1):
++            with dsv41_token_cache.session(raw_request):
++                processed_messages = self._process_messages(request, is_multimodal)
++        else:
++            processed_messages = self._process_messages(request, is_multimodal)
+         # Build sampling parameters
+         sampling_params = request.to_sampling_params(
+             stop=processed_messages.stop,
+@@ -2511,7 +2522,9 @@
+                 reasoning_tokens[index] = content["meta_info"].get(
+                     "reasoning_tokens", 0
+                 )
+-                cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
++                count = self._stream_cached_tokens(content["meta_info"])
++                if count is not None:
++                    cached_tokens[index] = count
+                 hidden_states[index] = content["meta_info"].get("hidden_states", None)
+                 routed_experts[index] = content["meta_info"].get("routed_experts", None)
+                 cached_tokens_details[index] = content["meta_info"].get(
+@@ -2779,7 +2792,7 @@
+                     completion_tokens,
+                     cached_tokens=cached_tokens,
+                     n_choices=request.n,
+-                    enable_cache_report=get_serving().enable_cache_report,
++                    enable_cache_report=get_serving().enable_cache_report and cached_tokens.keys() == prompt_tokens.keys(),
+                     image_tokens=total_image_tokens,
+                     audio_tokens=total_audio_tokens,
+                     video_tokens=total_video_tokens,

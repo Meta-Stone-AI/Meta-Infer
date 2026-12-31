@@ -1,0 +1,40 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/kernels/ops/kvcache/hy4_nvfp4_kv.py
++++ b/opt/meta-infer/hy4-prefill/sglang/kernels/ops/kvcache/hy4_nvfp4_kv.py
+@@ -5,6 +5,15 @@
+ import triton.language as tl
+ 
+ ROW_BYTES = 432
++
++@triton.jit
++def _scatter_packed(source, loc, cache):
++    row = tl.program_id(0)
++    slot = tl.load(loc + row).to(tl.int64)
++    if slot > 0:
++        columns = tl.arange(0, 512)
++        data = tl.load(source + row * 432 + columns, columns < 432, 0)
++        tl.store(cache + slot * 432 + columns, data, columns < 432)
+ 
+ 
+ @triton.jit
+@@ -50,3 +59,21 @@
+         raise ValueError("Unsupported HY4 NVFP4 cache write layout")
+     _write[(n,)](latent, rope, loc, cache.view(torch.uint8), latent.stride(0),
+                  rope.stride(0), dcp_size, dcp_rank)
++
++
++def pack_prefill_rows(latent, rope):
++    n = latent.shape[0]
++    packed = torch.empty((n + 1, ROW_BYTES), device=latent.device, dtype=torch.uint8)
++    slots = torch.arange(1, n + 1, device=latent.device, dtype=torch.int32)
++    store_rows(packed, slots, latent, rope, dcp_size=1, dcp_rank=0)
++    return packed[1:]
++
++
++def store_packed_prefill_rows(cache, loc, packed):
++    if (packed.shape != (loc.numel(), ROW_BYTES) or packed.dtype != torch.uint8
++            or not packed.is_contiguous() or cache.shape[-1] != ROW_BYTES
++            or not cache.is_contiguous() or not loc.is_contiguous()
++            or loc.dtype not in (torch.int32, torch.int64)):
++        raise ValueError('Invalid HY4 Prefill packed KV store layout')
++    if loc.numel():
++        _scatter_packed[(loc.numel(),)](packed, loc, cache.view(torch.uint8))

@@ -1,0 +1,59 @@
+--- a/kernels/ops/attention/step5/cute/qknorm_dispatch.py
++++ b/kernels/ops/attention/step5/cute/qknorm_dispatch.py
+@@ -13,19 +13,23 @@
+     rotary_width: int,
+     device_key: tuple[str, int, tuple[int, int]],
+     logical_q_heads: int = 8,
++    logical_kv_heads: int = 1,
+     store_cache: bool = False,
+     gate: bool = False,
+ ):
+     device_type, _, capability = device_key
+-    if device_type != "cuda" or capability[0] not in (9, 10):
+-        raise ValueError("Step5 Q/K norm port supports Hopper and Blackwell")
++    if device_type != "cuda" or capability[0] not in (9, 10, 12):
++        raise ValueError("Step5 Q/K norm requires SM90, SM10x, or SM12x")
+     if rotary_width not in (64, 192):
+         raise ValueError("Step5 main RoPE widths are 64 (DSA) and 192 (SWA)")
+ 
+-    if logical_q_heads not in (8, 16):
+-        raise ValueError("Step5 main Q heads must be 8 or 16")
++    if logical_q_heads not in (8, 16, 32, 48, 64):
++        raise ValueError("Step5 main Q heads must be a multiple of 8 up to 64")
++    if logical_kv_heads not in (1, 2, 3, 4):
++        raise ValueError("Step5 main KV heads must be between 1 and 4")
+     q_width = logical_q_heads * 192
+-    qkv_width = q_width + 384
++    kv_width = logical_kv_heads * 192
++    qkv_width = q_width + 2 * kv_width
+     input_width = qkv_width + logical_q_heads if gate else qkv_width
+ 
+     def matrix(width, stride=None):
+@@ -59,7 +63,7 @@
+             qkv_width,
+             192,
+             logical_q_heads,
+-            1,
++            logical_kv_heads,
+             rotary_width // 2,
+             input_size=input_width,
+         ),
+@@ -70,15 +74,15 @@
+         matrix(rotary_width // 2, rotary_width),
+         positions,
+         matrix(q_width),
+-        matrix(192),
+-        matrix(192),
++        matrix(kv_width),
++        matrix(kv_width),
+         matrix(logical_q_heads) if gate else None,
+         k_cache,
+         v_cache,
+         loc,
+         Int32(192),
+         Int32(logical_q_heads),
+-        Int32(1),
++        Int32(logical_kv_heads),
+         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+         Float32(1e-5),
+         Float32(1),

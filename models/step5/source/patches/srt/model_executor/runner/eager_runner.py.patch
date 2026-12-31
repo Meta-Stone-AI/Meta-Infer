@@ -1,0 +1,117 @@
+--- a/srt/model_executor/runner/eager_runner.py
++++ b/srt/model_executor/runner/eager_runner.py
+@@ -345,6 +345,66 @@
+                 )
+         return ret
+ 
++
++    def _step5_cp_tail(self, result, batch, stream):
++        """Gather normalized rows needed by the next-token head.
++
++        Preserve the entire pre-norm history in global order for MTP chaining.
++        The exact residual dtype returned by the model crosses the wire. Only
++        expand to the public FP32 representation after gathering.
++        """
++        x, before = result
++        meta = batch.attn_cp_metadata
++        order = getattr(meta, "gather_row_order", None)
++        lengths = getattr(meta, "per_rank_logical_token", None) or getattr(
++            meta, "per_rank_actual_token", None
++        )
++        if order is None or not lengths or min(lengths) < 1:
++            return None
++        if x.ndim != 2 or x.shape[-1] != 4096 or len(lengths) != 4:
++            return None
++        capture = batch.capture_hidden_mode
++        if capture.need_capture() and (not capture.is_full() or before is None):
++            return None
++        if before is not None and before.dtype not in (torch.bfloat16, torch.float32):
++            return None
++        group = get_parallel().attn_cp_group
++        lens = batch.extend_seq_lens
++        n = lens.numel()
++        # The order is indexed by global token, points into the padded
++        # rank-major all-gather and handles unequal per-rank row counts.
++        last = torch.cumsum(lens, dim=0) - 1
++        offsets = order.index_select(0, last)
++        stride = max(lengths)
++        local_ids = offsets.remainder(stride).clamp_max_(x.shape[0] - 1)
++        local = x.index_select(0, local_ids)
++        merged = x.new_empty((4 * n, x.shape[1]))
++        group.all_gather_into_tensor(merged, local)
++        owner = torch.div(offsets, stride, rounding_mode="floor")
++        selected = merged.index_select(0, owner * n + torch.arange(n, device=x.device))
++        history = (
++            cp_gather_after_forward(before, batch, stream).float()
++            if before is not None else None
++        )
++
++        # First nontrivial batches exercise the original gather on the same
++        # CUDA stream before switching to just the fast path.
++        checks = getattr(self, "_step5_cp_tail_checks", 0)
++        if checks < 2 and order.numel() > 32:
++            full = cp_gather_after_forward(x, batch, stream)
++            if not torch.equal(selected, full.index_select(0, last)):
++                raise RuntimeError("Step5 CP normalized tail mismatch")
++            if before is not None:
++                ref = cp_gather_after_forward(before.float(), batch, stream)
++                if not torch.equal(history, ref):
++                    raise RuntimeError("Step5 CP pre-norm history mismatch")
++            logger.info(
++                "Step5 CP tail checked tokens=%d rows=%d history=%s",
++                order.numel(), n, before.dtype if before is not None else "none",
++            )
++            self._step5_cp_tail_checks = checks + 1
++        return selected, history
++
+     def _execute_extend_cp(
+         self, forward_batch: ForwardBatch, kwargs: dict
+     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
+@@ -378,6 +438,26 @@
+             model_kwargs = {}
+             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
+                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
++
++        # Limit this contract to Step5 CP4 causal EXTEND on the final stage.
++        cp_tail = (
++            type(model).__name__ in ("Step5ForCausalLM", "Step5ForConditionalGeneration", "Step5MTP")
++            and type(model.model).__name__ in ("Step5Model", "Step5DraftModel")
++            and get_parallel().attn_cp_size == 4
++            and getattr(getattr(model, "pp_group", None), "is_last_rank", True)
++            and forward_batch.forward_mode == ForwardMode.EXTEND
++            and not forward_batch.return_logprob
++            and not getattr(model, "capture_aux_hidden_states", False)
++            and not forward_batch.attn_tp_sequence_sharded
++            and forward_batch.multi_item_delimiter_indices is None
++            and forward_batch.token_indices_to_pool is None
++            and forward_batch.extend_seq_lens is not None
++            and forward_batch.extend_seq_lens.numel() > 0
++            and getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
++            and min(forward_batch.extend_seq_lens_cpu) > 0
++        )
++        if cp_tail:
++            model_kwargs["step5_defer_capture_fp32"] = True
+ 
+         if _mi_hy4:
+             with cp_shard_model_inputs(
+@@ -431,6 +511,20 @@
+             hidden_states, aux_hidden_states = hidden_states
+ 
+         stream = torch.cuda.current_stream()
++        if cp_tail:
++            reduced = self._step5_cp_tail(hidden_states, forward_batch, stream)
++            if reduced is not None:
++                selected, history = reduced
++                return model.logits_processor(
++                    forward_batch.input_ids,
++                    selected,
++                    model.lm_head,
++                    forward_batch,
++                    hidden_states_before_norm=history,
++                    step5_cp_last_rows=True,
++                )
++            x, before = hidden_states
++            hidden_states = (x, None if before is None else before.float())
+         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+         # DSpark aux tensors ride the same CP token split; gather them the same way.
+         if aux_hidden_states is not None:

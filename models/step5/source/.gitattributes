@@ -1,0 +1,3 @@
+patches/** -text -whitespace
+python/** -text -whitespace
+expert-location.json -text -whitespace

@@ -1,0 +1,308 @@
+--- a/logits_processor.py
++++ b/logits_processor.py
+@@ -63,6 +63,10 @@
+ from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
++from sglang.srt.model_executor.forward_context import (
++    get_forward_context,
++    has_forward_context,
++)
+ from sglang.srt.runtime_context import (
+     LoRABatchLayout,
+     get_exec,
+@@ -301,6 +305,7 @@
+ 
+     # Scheduler-local output copied alongside the ordinary generation result.
+     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
++    _draft_top1_ids: Optional[torch.Tensor] = None
+ 
+     def own_customized_info(self) -> None:
+         """Copy this forward's typed customized_info rows to the host.
+@@ -763,7 +768,21 @@
+                 )
+             # Compute logits for both input and sampled tokens.
+             beam_normalizer = None
+-            if self.beam_trie_output_head is None:
++            draft_top1_mode = (
++                get_forward_context().draft_top1_only
++                if sample_indices is None and has_forward_context() else ""
++            )
++            if draft_top1_mode and self.beam_trie_output_head is None:
++                logits = self._get_logits(pruned_states, lm_head, logits_metadata, _draft_top1_mode=draft_top1_mode)
++                if isinstance(logits, _DraftTop1Choice):
++                    return LogitsProcessorOutput(
++                        next_token_logits=None,
++                        hidden_states=hidden_states_to_store,
++                        last_hidden_states=last_hidden_states_to_store,
++                        mm_input_embeds=logits_metadata.mm_input_embeds,
++                        _draft_top1_ids=logits.indices,
++                    )
++            elif self.beam_trie_output_head is None:
+                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+             else:
+                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
+@@ -1160,7 +1179,9 @@
+         logits_metadata: LogitsMetadata,
+         embedding_bias: Optional[torch.Tensor] = None,
+         use_logits_buffer: bool = True,
+-    ) -> torch.Tensor:
++        *,
++        _draft_top1_mode: str = "",
++    ) -> Union[torch.Tensor, "_DraftTop1Choice"]:
+         """Get logits from hidden_states.
+ 
+         If sampled_logits_only is True, it means hidden_states only contain the
+@@ -1236,7 +1257,41 @@
+             _trace_e2e_logits(
+                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
+             )
+-            if self.use_attn_tp_group:
++            if (
++                _draft_top1_mode and not self.use_attn_tp_group
++                and ((_draft_top1_mode == "propose" and logits_metadata.forward_mode.is_decode())
++                     or (_draft_top1_mode == "extend" and logits_metadata.forward_mode.is_draft_extend_v2()
++                         and logits_metadata.draft_extend_select_index is not None))
++                and type(self._logits_gatherer) is triton_symm_mem_ag.MultimemAllGatherer
++                and not self.do_tensor_parallel_all_gather_dp_attn
++                and not self.use_tp_lm_head_all_to_all
++                and not logits_metadata.extend_return_logprob
++                and not self.return_full_logits
++                and self.logit_scale is None
++                and self.final_logit_softcapping is None
++                and get_parallel().tp_size == 4
++                and self.vocab_size == 154880
++                and getattr(lm_head, "org_vocab_size", None) == 154880
++                and getattr(lm_head, "num_embeddings_padded", None) == 154880
++                and getattr(lm_head, "num_added_embeddings", None) == 0
++                and logits.is_cuda and logits.dtype == torch.bfloat16
++                and logits.ndim == 2 and logits.shape[1] == 38720
++                and 0 < logits.shape[0] == get_forward_context().draft_graph_rows
++                and logits.is_contiguous()
++            ):
++                return _draft_top1_choose(self, logits, _draft_top1_mode)
++            elif (_NVFP4_L and not torch.compiler.is_compiling() and not self.do_tensor_parallel_all_gather_dp_attn
++                and not self.use_attn_tp_group and get_parallel().tp_size==4
++                and logits.ndim==2 and logits.shape[1]==38720 and 1<=logits.shape[0]<=192
++                and logits.dtype==torch.bfloat16 and logits.is_contiguous()):
++                m=logits.shape[0]
++                tp=get_parallel().tp_group
++                logits = _nvfp4_vocab_gather(logits, tp)
++                key=(m,torch.cuda.is_current_stream_capturing())
++                if key not in _nvfp4_log_seen:
++                    _nvfp4_log_seen.add(key)
++                    print(f'[NVFP4] rank={torch.distributed.get_rank()} role=logits rows={m} capture={int(key[1])}',flush=True)
++            elif self.use_attn_tp_group:
+                 logits = self._gather_attn_tp_logits(logits)
+             elif self._can_use_tp_lm_head_all_to_all(
+                 logits, local_hidden_states, lm_head, logits_metadata
+@@ -1927,3 +1982,209 @@
+ _metainfer_sys.path.insert(0,"/opt/meta-infer/glm_flash")
+ from reduced_greedy_head import install_logits
+ install_logits(LogitsProcessor)
++
++
++# Draft Top-1 is only reached by EAGLE greedy draft captures, never by target or sampling.
++import os as _draft_top1_os
++import triton
++import triton.language as tl
++
++_DRAFT_TOP1_COMPARE = _draft_top1_os.environ.get("METAINFER_GLM_FLASH_ENABLE_DRAFT_COMPARISON") == "1"
++_DRAFT_TOP1_SEEN = set()
++_DRAFT_TOP1_CHECKS = {}
++_DRAFT_TOP1_LAST = {}
++
++
++@dataclasses.dataclass
++class _DraftTop1Choice:
++    indices: torch.Tensor
++
++
++@triton.jit
++def _draft_top1_pack_shard(x, packets, SHARD: tl.constexpr, BLOCKS: tl.constexpr,
++                    RANK: tl.constexpr, EXTEND: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    lane = tl.arange(0, BLOCK)
++    col = split * BLOCK + lane
++    v = tl.load(x + row * SHARD + col, mask=col < SHARD, other=-float("inf")).to(tl.float32)
++    # Draft ignores NaNs using its stock sentinel. torch.argmax in extend
++    # chooses the first NaN, even ahead of +inf.
++    clean = tl.where(v == v, v, -1e30)
++    winner = tl.argmax(clean, axis=0, tie_break_left=True)
++    if EXTEND:
++        nan_idx = tl.min(tl.where(v != v, lane, BLOCK), axis=0)
++        winner = tl.where(nan_idx < BLOCK, nan_idx, winner)
++    token = split * BLOCK + winner
++    score = tl.load(x + row * SHARD + token).to(tl.float32)
++    if not EXTEND:
++        score = tl.where(score == score, score, -1e30)
++    dst = 2 * (row * BLOCKS + split)
++    tl.store(packets + dst, score.to(tl.int32, bitcast=True))
++    tl.store(packets + dst + 1, RANK * SHARD + token)
++
++
++@triton.jit
++def _draft_top1_merge_shards(gathered, out, ROWS: tl.constexpr, BLOCKS: tl.constexpr,
++                      EXTEND: tl.constexpr, TOTAL: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    pos = tl.arange(0, BLOCK)
++    addr = 2 * (((pos // BLOCKS) * ROWS + row) * BLOCKS + pos % BLOCKS)
++    bits = tl.load(gathered + addr, mask=pos < TOTAL, other=0)
++    score = tl.where(pos < TOTAL, bits.to(tl.float32, bitcast=True), -float("inf"))
++    cleaned = tl.where(score == score, score, -1e30)
++    winner = tl.argmax(cleaned, axis=0, tie_break_left=True)
++    if EXTEND:
++        nan_idx = tl.min(tl.where(score != score, pos, BLOCK), axis=0)
++        winner = tl.where(nan_idx < BLOCK, nan_idx, winner)
++    index = 2 * (((winner // BLOCKS) * ROWS + row) * BLOCKS + winner % BLOCKS)
++    token = tl.load(gathered + index + 1)
++    tl.store(out + row, token.to(tl.int64))
++
++
++def _draft_top1_reduce(x, group, extend):
++    rows, shard = x.shape
++    assert group.world_size == 4 and 0 <= group.rank_in_group < 4
++    assert rows > 0 and shard == 38720
++    assert x.is_contiguous() and x.dtype == torch.bfloat16 and x.is_cuda
++    blocks = triton.cdiv(shard, 4096)
++    packets = x.new_empty((rows * blocks, 2), dtype=torch.int32)
++    received = x.new_empty((4 * rows * blocks, 2), dtype=torch.int32)
++    indices = x.new_empty((rows, 1), dtype=torch.int64)
++    _draft_top1_pack_shard[(rows, blocks)](
++        x, packets, shard, blocks, group.rank_in_group, extend, 4096, num_warps=4
++    )
++    group.all_gather_into_tensor(received, packets)
++    _draft_top1_merge_shards[(rows,)](
++        received, indices, rows, blocks, extend, 4 * blocks,
++        triton.next_power_of_2(4 * blocks), num_warps=1
++    )
++    return indices
++
++
++def _draft_top1_choose(processor, x, mode):
++    from sglang.srt.distributed.parallel_state import get_tp_group
++    group = get_tp_group()
++    assert mode in ("propose", "extend")
++    rows = x.shape[0]
++    key = (mode, group.rank_in_group, rows)
++    capturing = torch.cuda.is_current_stream_capturing()
++    if capturing and key not in _DRAFT_TOP1_SEEN:
++        _DRAFT_TOP1_SEEN.add(key)
++        print(f"[draft-rank-top1] phase={mode} rank={key[1]} rows={rows} bytes={80 * rows} shadow={int(_DRAFT_TOP1_COMPARE)}", flush=True)
++    ids = _draft_top1_reduce(x, group, mode == "extend")
++    if _DRAFT_TOP1_COMPARE:
++        # Retain counters outside graph memory. A captured replay only updates
++        # the counters and never performs a host/device synchronization.
++        if key not in _DRAFT_TOP1_CHECKS:
++            assert not capturing, "shadow counters need an eager warmup"
++            _DRAFT_TOP1_CHECKS[key] = x.new_zeros((2,), dtype=torch.int64)
++        reference = processor._logits_gatherer(x).float()
++        if mode == "extend":
++            expected = reference.argmax(-1, keepdim=True)
++        else:
++            from sglang.kernels.ops.speculative.topk1 import draft_topk1_argmax_only
++            _, expected = draft_topk1_argmax_only(reference)
++        assert ids.shape == expected.shape and ids.dtype == expected.dtype
++        if capturing:
++            counts = _DRAFT_TOP1_CHECKS[key]
++            counts[0].add_(rows)
++            counts[1].add_((ids != expected).sum())
++        else:
++            assert torch.equal(ids, expected), key
++    return _DraftTop1Choice(indices=ids)
++
++
++def _draft_top1_observe():
++    if not _DRAFT_TOP1_COMPARE or torch.cuda.is_current_stream_capturing():
++        return
++    for key, tensor in _DRAFT_TOP1_CHECKS.items():
++        mode, rank, rows = key
++        checked, different = tensor.tolist()
++        if checked and (different or checked >= _DRAFT_TOP1_LAST.get(key, -16 * rows) + 16 * rows):
++            print(f"[draft-rank-compare] phase={mode} rank={rank} rows={rows} checked={checked} different={different}", flush=True)
++            _DRAFT_TOP1_LAST[key] = checked
++        assert not different, (key, checked, different)
++
++import os as _nvfp4_os
++_NVFP4_L=_nvfp4_os.getenv("METAINFER_GLM_FLASH_ENABLE_NVFP4_LOGITS")=="1"
++_nvfp4_log_seen=set()
++"""TP4 only. NVFP4 deficits from each tile's exact maximum keep greedy choices."""
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit
++def _lpack(X,P,S,F,W:tl.constexpr,N:tl.constexpr,T:tl.constexpr):
++    row=tl.program_id(0)
++    b=tl.program_id(1)
++    col=b*T+tl.arange(0,T)
++    # Logit gaps are nonnegative. Reserve exact negative E2M1 codes for
++    # -inf, +inf and NaN, matching vocab.cu without a rank-local branch.
++    valid = col < W
++    x = tl.load(X + row * W + col, mask=valid, other=0.).to(tl.float32)
++    finite = valid & (tl.abs(x) < float("inf"))
++    mx = tl.max(tl.where(finite, x, -float("inf")), 0)
++    mx = tl.where(mx == -float("inf"), 0., mx)
++    gap = tl.where(finite, mx - x, 0.)
++    tag = tl.where(x == -float("inf"), -1., tl.where(x == float("inf"), -2., -3.))
++    gap=tl.reshape(gap,(T//16,16))
++    a=tl.max(gap,1)
++    g=tl.maximum(tl.max(a,0)*(1./2688.),1.e-25)
++    sf=tl.minimum(a/(6.*g),448.).to(tl.float8e4nv)
++    inv=tl.where(sf.to(tl.float32)>0.,1./(g*sf.to(tl.float32)),0.)
++    z=tl.where(gap>0,tl.maximum(gap*inv[:,None],.5),0.)
++    z = tl.where(valid & ~finite, tag, tl.reshape(z, (T,)))
++    lo,hi=tl.split(tl.reshape(z,(T//2,2)))
++    q=tl.inline_asm_elementwise(
++      "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; mov.b16 $0, {t, 0}; }",
++      constraints="=h,f,f",args=[lo,hi],dtype=tl.uint16,is_pure=True,pack=1)
++    ix=b*(T//2)+tl.arange(0,T//2)
++    ic=b*(T//16)+tl.arange(0,T//16)
++    tl.store(P+row*N+ix,q.to(tl.uint8),mask=ix<W//2)
++    tl.store(S+row*N+W//2+ic,sf,mask=ic<W//16)
++    tl.store(F+row*(N//4)+W*9//64+2*b,mx)
++    tl.store(F+row*(N//4)+W*9//64+2*b+1,g)
++
++@triton.jit
++def _lread(P,S,F,O,M,W:tl.constexpr,N:tl.constexpr,T:tl.constexpr):
++    row=tl.program_id(0)
++    b=tl.program_id(1)
++    offset=row*(N//4)+W*9//64+2*b
++    mx=tl.load(F+offset)
++    g=tl.load(F+offset+1)
++    ix=b*(T//2)+tl.arange(0,T//2)
++    q=tl.load(P+row*N+ix,mask=ix<W//2,other=0).to(tl.uint16)
++    lo,hi=tl.inline_asm_elementwise(
++        "{ .reg .b8 a,b; .reg .b32 cd; mov.b16 {a,b}, $2; cvt.rn.f16x2.e2m1x2 cd,a; mov.b32 {$0,$1}, cd; }",
++        constraints="=h,=h,h",args=[q],dtype=(tl.uint16,tl.uint16),is_pure=True,pack=1)
++    f=tl.reshape(tl.join(lo,hi),(T,)).to(tl.float16,bitcast=True).to(tl.float32)
++    j=b*T+tl.arange(0,T)
++    sf=tl.load(S+row*N+W//2+j//16,mask=j<W,other=0.).to(tl.float32)
++    gap=tl.where(f>0.,tl.maximum(f*sf*g,tl.maximum(tl.abs(mx)*.0078125,1.e-20)),0.)
++    value = tl.where(f == -1., -float("inf"), mx - gap)
++    value = tl.where(f == -2., float("inf"), value)
++    value = tl.where(f == -3., float("nan"), value)
++    tl.store(O+((row%M)*4+row//M)*W+j,value.to(tl.bfloat16),mask=j<W)
++
++def _nvfp4_vocab_gather(logits, tp):
++    if logits.shape[0] <= 8:
++        from sglang.srt.layers.layer_boundary.ops import _tp4_call
++
++        out = logits.new_empty((logits.shape[0], 154880))
++        return _tp4_call("vocab", logits, tp.device_group, out)
++    return logits_ag(logits, tp.all_gather_into_tensor)
++
++
++def logits_ag(x,gather):
++    m,w=x.shape
++    assert w==38720 and x.is_contiguous() and x.dtype==torch.bfloat16
++    n=22388 # 19360 payload, 2420 E4M3, 76 pairs of floats
++    q=x.new_empty((m,n),dtype=torch.uint8)
++    recv=q.new_empty((4*m,n))
++    _lpack[(m,76)](x,q,q.view(torch.float8_e4m3fn),q.view(torch.float32),w,n,512)
++    gather(recv,q)
++    out=x.new_empty((m,w*4))
++    _lread[(4*m,76)](recv,recv.view(torch.float8_e4m3fn),recv.view(torch.float32),out,m,w,n,512)
++    return out
++

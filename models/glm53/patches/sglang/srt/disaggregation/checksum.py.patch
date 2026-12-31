@@ -1,0 +1,104 @@
+--- a/srt/disaggregation/checksum.py
++++ b/srt/disaggregation/checksum.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from typing import List, Optional, Sequence, Union
+ 
+@@ -193,3 +194,95 @@
+             all_ptrs += self._state_data_ptrs
+             all_lens += self._state_item_lens
+         return adler32_strided_checksum(all_ptrs, all_lens, all_indices)
++if not _mi_hy4:
++    """Read-only capture of initialized PD bytes for dedicated 2049-token probes."""
++    import hashlib
++    import json
++    import logging
++    import os
++    from pathlib import Path
++
++    import torch
++    from sglang.srt.runtime_context import get_parallel
++
++    _DCP_HANDOFF_ENABLED = os.environ.get('METAINFER_GLM53_ENABLE_DCP_HANDOFF_OBSERVER') == '1'
++    _DCP_HANDOFF_LOG = logging.getLogger(__name__)
++
++
++    def observe_dcp_handoff(scheduler, req, role):
++        if not _DCP_HANDOFF_ENABLED or len(req.origin_input_ids) != 2049:
++            return
++        parallel = get_parallel()
++        if role == 'P' and parallel.attn_cp_rank != 0:
++            return
++        assert role in ('P', 'D')
++        dcp_size = int(os.environ.get('METAINFER_GLM53_DCP_HANDOFF_SHARDS', '8'))
++        assert dcp_size in (4, 8)
++        dcp_rank = parallel.attn_dcp_rank if role == 'D' else None
++        if role == 'D':
++            assert parallel.attn_dcp_size == dcp_size
++        ids = scheduler.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :2048].long()
++        assert ids.numel() == 2048
++        if ids.is_cuda:
++            torch.cuda.synchronize(ids.device)
++        queue = (scheduler.disagg_prefill_bootstrap_queue if role == 'P'
++                 else scheduler.disagg_decode_prealloc_queue)
++        target = scheduler.token_to_kv_pool_allocator.get_kvcache()
++        draft = queue.draft_token_to_kv_pool
++        if role == 'D':
++            assert draft is not None
++        directory = Path(os.environ.get('METAINFER_GLM53_DCP_HANDOFF_DIR', '/var/log/meta-infer/dcp-handoff-a0'))
++        directory.mkdir(parents=True, exist_ok=True)
++        stem = f'{req.bootstrap_room}-{role}-pp{parallel.pp_rank}-tp{parallel.tp_rank}'
++        payload_path = directory / (stem + '.bin')
++        records = []
++        positions = torch.arange(2048, device=ids.device)
++        with payload_path.open('xb') as handle:
++
++            def capture(kind, layer, shard, buffer, rows):
++                assert rows.numel() > 0 and int(rows.min()) >= 0 and int(rows.max()) < buffer.shape[0]
++                raw = buffer.view(torch.uint8).index_select(0, rows).contiguous().cpu().numpy().tobytes()
++                offset = handle.tell()
++                handle.write(raw)
++                records.append({'kind': kind, 'layer': layer, 'shard': shard,
++                                'rows': rows.numel(), 'offset': offset, 'bytes': len(raw),
++                                'sha256': hashlib.sha256(raw).hexdigest()})
++
++            for index, buffer in enumerate(target.kv_buffer):
++                layer = target.model_layer_ids[index]
++                if role == 'P':
++                    for shard in range(dcp_size):
++                        capture('target_main', layer, shard, buffer, ids[positions % dcp_size == shard])
++                else:
++                    mask = ids % dcp_size == dcp_rank
++                    assert torch.equal(mask, positions % dcp_size == dcp_rank)
++                    capture('target_main', layer, dcp_rank, buffer, ids[mask] // dcp_size)
++
++            for kind, pool in [('target_index', target), ('draft_index', draft)]:
++                if pool is None:
++                    continue
++                assert pool.index_page_size == 64 and pool.index_kpool == 1
++                page_ids = ids[::64] // 64
++                assert torch.equal(ids.reshape(-1, 64)[:, 1:] - ids.reshape(-1, 64)[:, :-1],
++                                   torch.ones((32, 63), dtype=ids.dtype, device=ids.device))
++                for index, buffer in enumerate(pool.index_k_with_scale_buffer):
++                    if pool.skip_topk_layers[index]:
++                        assert buffer.numel() == 0
++                        continue
++                    view = pool.index_key_cache._kernel_view(buffer)
++                    layer = pool.model_layer_ids[index] if kind == 'target_index' else index
++                    capture(kind, layer, None, view, page_ids)
++            if draft is not None:
++                for index, buffer in enumerate(draft.kv_buffer):
++                    capture('draft_main', index, None, buffer, ids)
++        result = {'role': role, 'room': req.bootstrap_room, 'pp': parallel.pp_rank,
++                  'tp': parallel.tp_rank, 'cp': parallel.attn_cp_rank, 'dp': parallel.attn_dp_rank,
++                  'dcp': dcp_size, 'dcp_rank': dcp_rank, 'tokens': 2048,
++                  'decode_prefix_tokens': int(req.disagg_decode_prefix_len) if role == 'P' else None,
++                  'payload': str(payload_path), 'records': records,
++                  'payload_sha256': hashlib.sha256(payload_path.read_bytes()).hexdigest()}
++        manifest_path = directory / (stem + '.json')
++        manifest_path.open('x').write(json.dumps(result, sort_keys=True) + '\n')
++        _DCP_HANDOFF_LOG.info('DCP_PD_HANDOFF %s', json.dumps({'role': role, 'room': req.bootstrap_room,
++                             'pp': parallel.pp_rank, 'tp': parallel.tp_rank,
++                             'manifest': str(manifest_path), 'buffers': len(records)}, sort_keys=True))

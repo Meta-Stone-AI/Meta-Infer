@@ -1,0 +1,159 @@
+--- a/pcie_complete_hook.py
++++ b/pcie_complete_hook.py
+@@ -1,4 +1,4 @@
+-"""Select measured PCIe tactics for the supported CUDA graph shapes."""
++"""TP4 exact MRR NVFP4 collectives with measured BF16 fallback."""
+ import importlib.abc
+ import json
+ import os
+@@ -11,21 +11,76 @@
+     cls=module.PcieIpcCommunicator
+     if getattr(cls,'_metainfer_measured_pcie',False):return
+     import torch
++    global dist
++    import torch.distributed as dist
+     from flashinfer.comm.pcie_ipc_policy import IpcLaunchConfig
+     evidence=Path(os.environ['METAINFER_GLM_FLASH_SM12X_LOG_DIR'])
+-    records=json.loads(Path('/opt/meta-infer/glm_flash/sm12x/pcie_complete_configs.json').read_text())
++    cfg_path=Path(os.environ.get('METAINFER_GLM_FLASH_PCIE_CONFIG_PATH','/opt/meta-infer/glm_flash/sm12x/pcie_complete_configs.json'))
++    records=json.loads(cfg_path.read_text())
++    expected_max_numel=int(records.get('max_numel',64*4096))
+     configs={int(x['M']):IpcLaunchConfig(**x['config']) for x in records['rows']}
+     old_should=cls.should_pcie_ipc_ar
+     seen=set()
++    native_seen=set()
++    nvfp4_min=int(os.getenv("METAINFER_GLM_FLASH_NVFP4_ALL_REDUCE_MIN_ROWS","16"))
++    nvfp4_enabled=os.getenv("METAINFER_GLM_FLASH_ENABLE_NVFP4_ALL_REDUCE")=="1"
++    from sglang.srt.runtime_context import get_schedule, get_spec
++    from functools import lru_cache
++
++    @lru_cache(maxsize=1)
++    def shape_plan():
++        cap = get_schedule().max_running_requests
++        width = get_spec().speculative_num_draft_tokens or 1
++        if not cap or cap <= 0:
++            raise ValueError("Expected a resolved MRR before PCIe setup")
++        return cap, width, frozenset(m for b in range(1,cap+1) for m in (b,b*width))
++
++    def nvfp4_ok(self, inp):
++        return (nvfp4_enabled and self._world_size == 4 and inp.dtype == torch.bfloat16
++                and inp.shape[0] >= nvfp4_min and inp.is_contiguous()
++                and inp.data_ptr() % 16 == 0 and inp.shape[0] in shape_plan()[2])
++
+     def should(self,inp):
+-        return (inp.ndim==2 and inp.shape[1]==4096 and inp.shape[0] in configs
++        return (inp.ndim==2 and inp.shape[1]==4096
++                and (nvfp4_ok(self,inp) or inp.shape[0] in configs)
+                 and old_should(self,inp))
++
++    phases = set()
++    def record_phase(rank, m):
++        if not torch.cuda.is_current_stream_capturing():
++            return
++        # Only evaluated during capture. Distinguish VERIFY from EXTEND at the same M.
++        frame = sys._getframe(1)
++        while frame:
++            obj = frame.f_locals.get("self")
++            phase = {"DecodeCudaGraphRunner":"verify",
++                     "EAGLEDraftCudaGraphRunner":"draft",
++                     "EAGLEDraftExtendCudaGraphRunner":"extend"}.get(type(obj).__name__)
++            if phase:
++                if (phase,m) not in phases:
++                    phases.add((phase,m))
++                    print(f"[mrr-ar] rank={rank} phase={phase} rows={m}",flush=True)
++                return
++            frame = frame.f_back
+     def reduce(self,inp):
+-        assert self.max_numel==64*4096,'Measured tactic workspace geometry differs'
++        assert self.max_numel==expected_max_numel,f'Workspace {self.max_numel} != {expected_max_numel}'
+         assert self._workspace.profile==records['profile'],'PCIe topology differs from qualification'
+         stream=torch.cuda.current_stream()
+         if self._bound_stream is None or stream!=self._bound_stream:
+             self._workspace.rebind_stream();self._bound_stream=stream
++        m=inp.shape[0]
++        if nvfp4_ok(self,inp):
++            if not hasattr(self,'_nvfp4_native'):
++                if torch.cuda.is_current_stream_capturing():
++                    raise RuntimeError('NVFP4 requires eager communicator warmup')
++                self._nvfp4_native=NativeAr(inp,self._group)
++            record_phase(self._nvfp4_native.rank,m)
++            out=self._nvfp4_native.all_rows(inp)
++            key=(m,torch.cuda.is_current_stream_capturing())
++            if key not in native_seen:
++                native_seen.add(key)
++                print(f'[NVFP4] rank={self._nvfp4_native.rank} role=ar rows={m} capture={int(key[1])}',flush=True)
++            return out
+         out=self._workspace.all_reduce(inp,config=configs[inp.shape[0]])
+         key=(inp.device.index,int(inp.shape[0]))
+         if key not in seen and not torch.cuda.is_current_stream_capturing():
+@@ -60,3 +115,70 @@
+     if os.environ.get('METAINFER_GLM_FLASH_ENABLE_TUNED_PCIE')=='1':
+         if TARGET in sys.modules:patch(sys.modules[TARGET])
+         elif not any(getattr(f,'_metainfer_pcie_finder',False) for f in sys.meta_path):sys.meta_path.insert(0,Finder())
++
++import ctypes as _nvct
++class NativeAr:
++    # One independent cudaMalloc for this process. No exposure of allocator pool segments.
++    # Keep allocation and imported pointers alive until worker teardown.
++    def __init__(self,x,group):
++        import torch
++        ct=_nvct
++        self.group=group
++        self.rank=dist.get_rank(group)
++        assert dist.get_world_size(group)==4 and dist.get_world_size()==4
++        assert x.device.index==torch.cuda.current_device() and not torch.cuda.is_current_stream_capturing()
++        self.device=x.device
++        self.step=0
++        stride=128*40960
++        dr=ct.CDLL('libcuda.so.1')
++        def ok(code):
++            if code:raise RuntimeError(f'NVFP4 IPC allocation or mapping failed with CUDA code {code}')
++        class Handle(ct.Structure):
++            _fields_=[('data',ct.c_ubyte*64)]
++        ptr=ct.c_uint64()
++        ok(dr.cuMemAlloc_v2(ct.byref(ptr),ct.c_size_t(stride)))
++        ok(dr.cuMemsetD32_v2(ct.c_uint64(ptr.value),ct.c_uint(0),ct.c_size_t(stride//4)))
++        ok(dr.cuCtxSynchronize())
++        key=Handle()
++        ok(dr.cuIpcGetMemHandle(ct.byref(key),ptr))
++        token=torch.tensor(list(key.data),dtype=torch.uint8,device=x.device)
++        allkeys=torch.empty((256,),dtype=torch.uint8,device=x.device)
++        dist.all_gather_into_tensor(allkeys,token,group=group)
++        ranks=allkeys.view(4,64).cpu().tolist()
++        opened=[]
++        importer=getattr(dr,'cuIpcOpenMemHandle_v2',None) or dr.cuIpcOpenMemHandle
++        for r,h in enumerate(ranks):
++            if r==self.rank:opened.append(ptr.value)
++            else:
++                peer=ct.c_uint64()
++                ok(importer(ct.byref(peer),Handle.from_buffer_copy(bytes(h)),ct.c_uint(1)))
++                opened.append(peer.value)
++        assert len(set(opened))==4 and all(p%128==0 for p in opened)
++        self.ptrs=opened
++        self.lib=ct.CDLL(os.getenv('METAINFER_GLM_FLASH_NVFP4_LIBRARY_PATH',str(Path(__file__).resolve().with_name('nvfp4_collectives.so'))))
++        self.fn=self.lib.metainfer_nvfp4_all_reduce
++        self.fn.argtypes=[ct.c_void_p]*6+[ct.c_int]*4+[ct.c_void_p]
++        self.fn.restype=ct.c_int
++        self.serial_stream=None
++    def all_rows(self,x):
++        # metainfer_nvfp4_all_reduce has at most 128 CTAs. A 512-thread CTA needs two full rows.
++        # Split nonrepresentable sizes along rows, keeping all ranks in order.
++        m = x.shape[0]
++        if m <= 128 or (m <= 256 and m % 2 == 0):
++            threads = 128 if m < 32 else 256 if m <= 128 else 512
++            return self.run(x,threads,int(m>=32))
++        return torch_cat_rows(self,x)
++
++    def run(self,x,threads,two):
++        import torch
++        assert x.ndim==2 and x.shape[1]==4096 and x.is_contiguous() and x.dtype==torch.bfloat16
++        assert x.device==self.device and x.data_ptr()%16==0
++        stream=torch.cuda.current_stream().cuda_stream
++        y=torch.empty_like(x)
++        code=self.fn(x.data_ptr(),y.data_ptr(),*self.ptrs,self.rank,x.shape[0],threads,two,stream)
++        if code:raise RuntimeError(f'NVFP4 IPC kernel error {code}')
++        return y
++
++def torch_cat_rows(ar,x):
++    import torch
++    return torch.cat([ar.all_rows(part) for part in x.split(256 if x.shape[0]>256 else 128)])

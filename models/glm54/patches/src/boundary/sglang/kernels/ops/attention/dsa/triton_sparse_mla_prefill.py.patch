@@ -1,0 +1,472 @@
+--- a/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
++++ b/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
+@@ -58,6 +58,7 @@
+     idx_ptr,
+     len_ptr,
+     o_ptr,
++    lse_ptr,
+     sm_scale,
+     topk,
+     H: tl.constexpr,
+@@ -66,6 +67,7 @@
+     D_V: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     IDX64: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
+ ):
+     t = tl.program_id(0)
+     # Token offsets in int64: at h=128 the q offset t*H*D_QK passes 2^31 from
+@@ -122,6 +124,107 @@
+         acc.to(o_ptr.dtype.element_ty),
+         mask=hmask[:, None],
+     )
++    if RETURN_LSE:
++        # Natural-log softmax normalizer for GLM Loop's two-bank merge.
++        tl.store(lse_ptr + t64 * H + h, m_i + tl.log(l_safe), mask=hmask)
++
++
++@triton.jit
++def _glm54_h16b(
++    q_ptr,
++    kv_ptr,
++    idx_ptr,
++    len_ptr,
++    o_ptr,
++    lse_ptr,
++    sm_scale,
++    topk,
++    MODE: tl.constexpr,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    D_QK: tl.constexpr,
++    D_V: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    IDX64: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
++):
++    t = tl.program_id(0)
++    # Token offsets in int64: at h=128 the q offset t*H*D_QK passes 2^31 from
++    # t=29128 and the output offset from t=32768, wrapping to another token.
++    t64 = t.to(tl.int64)
++    D_TAIL: tl.constexpr = D_QK - D_V
++
++    h = tl.arange(0, BLOCK_H)
++    hmask = h < H
++    dv = tl.arange(0, D_V)
++    dt = tl.arange(0, D_TAIL)
++
++    qb = q_ptr + t64 * H * D_QK
++    q_main = tl.load(qb + h[:, None] * D_QK + dv[None, :], mask=hmask[:, None], other=0.0)
++    q_tail = tl.load(qb + h[:, None] * D_QK + (D_V + dt)[None, :], mask=hmask[:, None], other=0.0)
++
++    m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
++    l_i = tl.zeros([BLOCK_H], tl.float32)
++    acc = tl.zeros([BLOCK_H, D_V], tl.float32)
++
++    n = tl.arange(0, BLOCK_N)
++    k_len = tl.load(len_ptr + t)
++    if MODE == 4:
++        stop = k_len
++    else:
++        stop = 2048
++    for k0 in tl.range(0, stop, BLOCK_N):
++        idx = tl.load(idx_ptr + t * 2048 + k0 + n)
++        valid = (idx >= 0) & ((k0 + n) < k_len)
++        if IDX64:
++            row = tl.where(valid, idx, 0).to(tl.int64)
++        else:
++            row = tl.where(valid, idx, 0)
++        kb = kv_ptr + row[:, None] * D_QK
++        if MODE == 1:
++            kv_main = tl.load(kb + dv[None, :], mask=valid[:, None], other=0.0, cache_modifier=".cg")
++            kv_tail = tl.load(kb + (D_V + dt)[None, :], mask=valid[:, None], other=0.0, cache_modifier=".cg")
++        elif MODE == 2:
++            kv_main = tl.load(kb + dv[None, :], mask=valid[:, None], other=0.0, eviction_policy="evict_last")
++            kv_tail = tl.load(
++                kb + (D_V + dt)[None, :], mask=valid[:, None], other=0.0, eviction_policy="evict_last"
++            )
++        elif MODE == 3:
++            kv_main = tl.load(kb + dv[None, :])
++            kv_tail = tl.load(kb + (D_V + dt)[None, :])
++            kv_main = tl.where(valid[:, None], kv_main, 0.0).to(q_main.dtype)
++            kv_tail = tl.where(valid[:, None], kv_tail, 0.0).to(q_tail.dtype)
++        else:
++            kv_main = tl.load(kb + dv[None, :], mask=valid[:, None], other=0.0)
++            kv_tail = tl.load(kb + (D_V + dt)[None, :], mask=valid[:, None], other=0.0)
++        qk = tl.dot(q_main, tl.trans(kv_main))
++        qk = tl.dot(q_tail, tl.trans(kv_tail), qk) * sm_scale
++        qk = tl.where(valid[None, :], qk, -float("inf"))
++
++        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
++        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
++        alpha = tl.exp(m_i - m_safe)
++        p = tl.exp(qk - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(kv_main.dtype), kv_main)
++        m_i = m_new
++
++    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
++    acc = acc * (1.0 / l_safe[:, None])
++    tl.store(
++        o_ptr + t64 * H * D_V + h[:, None] * D_V + dv[None, :],
++        acc.to(o_ptr.dtype.element_ty),
++        mask=hmask[:, None],
++    )
++    if RETURN_LSE:
++        # Natural-log softmax normalizer for GLM Loop's two-bank merge.
++        tl.store(lse_ptr + t64 * H + h, m_i + tl.log(l_safe), mask=hmask)
++
++
++import os as _glm54_os
++
++_GLM54_H16B = _glm54_os.getenv("METAINFER_GLM54_SPARSE_MLA_HEAD16_MODE", "off")
++_GLM54_H16B_SEEN = set()
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -404,6 +507,85 @@
+     return cands
+ 
+ 
++import os as _glm54_os
++
++_GLM54_CTRL = _glm54_os.getenv("METAINFER_GLM54_SPARSE_MLA_RESIDUAL_MODE", "off")
++_GLM54_CORR = int(_glm54_os.getenv("METAINFER_GLM54_SPARSE_MLA_CORRECTION", "0"))
++_GLM54_TILES = tuple(
++    int(v) for v in _glm54_os.getenv("METAINFER_GLM54_SPARSE_MLA_TILE_CONFIG", "16,32,2,4").split(",")
++)
++_GLM54_LIMIT = float(_glm54_os.getenv("METAINFER_GLM54_SPARSE_MLA_MAX_RELATIVE_ERROR", ".045"))
++_GLM54_OBS = {}
++
++# HCAE: boundary only. Neither switch changes the sample stride or error budget.
++_GLM54_CAL_DEVICE = _glm54_os.getenv("METAINFER_GLM54_ENABLE_DEVICE_CALIBRATION", "0") == "1"
++_GLM54_CAL_EXTEND = _glm54_os.getenv("METAINFER_GLM54_ENABLE_LONG_CONTEXT_CALIBRATION", "0") == "1"
++_GLM54_DEVICE_CHECKED = {}
++
++
++def _glm54_f32_floor(x):
++    # Old .tolist() compares the float32 error to a Python binary64 threshold.
++    # The next higher float32 must not accidentally get accepted on device.
++    import struct
++
++    if not 0.0 < x < 1.0:
++        return None
++    packed = struct.pack("f", x)
++    fx = struct.unpack("f", packed)[0]
++    if fx > x:
++        packed = struct.pack("I", struct.unpack("I", packed)[0] - 1)
++    return struct.unpack("f", packed)[0]
++
++
++@triton.jit
++def _glm54_sample_fallback(Q, K, I, L, O, scale, topk, Error, LIMIT: tl.constexpr, BN: tl.constexpr):
++    # Same stream as the FP32 norm. Failed (including NaN) samples overwrite
++    # the entire trial with the unmodified base path before its first reader.
++    r = tl.load(Error)
++    if r <= LIMIT:
++        return
++    _sparse_mla_prefill_kernel(Q, K, I, L, O, O, scale, topk, 16, 16, 576, 512, BN, False, False)
++
++
++def _glm54_device_check(q, kv, idx, lens, out, scale, ratio):
++    limit = _glm54_f32_floor(_GLM54_LIMIT)
++    fit = _FIT_TILE.get(("base", 16, 0, q.device.index))
++    if limit is None or fit is None or ratio.dtype != torch.float32 or ratio.numel() != 1:
++        return False
++    bn, ns = fit
++    warps = _config()[1]
++    key = (q.device.index, fit, warps, kv.shape[0] > 262144, lens.dtype, type(scale), limit)
++    state = _GLM54_DEVICE_CHECKED.get(key)
++    if state is False:
++        return False
++
++    def launch(target, test):
++        return _glm54_sample_fallback[(target.shape[0],)](
++            q, kv, idx, lens, target, scale, 2048, test, limit, bn, num_warps=warps, num_stages=ns
++        )
++
++    try:
++        if state is None:
++            # Exercise both paths and compare the actual model's fallback bitwise.
++            n = 128
++            ref = sparse_mla_prefill(q[:n], kv, idx[:n], scale, topk_length=lens[:n], config=_config())
++            trial = torch.full_like(ref, 42.0)
++            launch(trial, ratio.new_full((), limit))
++            ok = bool((trial == 42.0).all())
++            launch(trial, ratio.new_full((), float("nan")))
++            ok = ok and torch.equal(trial.view(torch.int16), ref.view(torch.int16))
++            _GLM54_DEVICE_CHECKED[key] = ok
++            logger.warning("GLM54_DEVICE_CAL S=%d T=%d tile=%s exact=%d", len(kv), len(q), fit, int(ok))
++            if not ok:
++                return False
++        launch(out, ratio)
++        return True
++    except (triton.runtime.errors.OutOfResources, triton.compiler.errors.CompilationError) as exc:
++        _GLM54_DEVICE_CHECKED[key] = False
++        logger.warning("GLM54_DEVICE_CAL using host decision: %s", exc)
++        return False
++
++
+ def sparse_mla_prefill(
+     q,
+     kv,
+@@ -417,6 +599,7 @@
+     config=None,
+     union_config=None,
+     int64_indexing=None,
++    return_lse=False,
+ ):
+     """Fused sparse-MLA prefill. Returns ``out`` ``[T, H, d_v]`` bf16.
+ 
+@@ -438,6 +621,8 @@
+         config / union_config: optional tile overrides
+             ``(BLOCK_N, num_warps, num_stages)``. Defaults are the per-arch
+             tuned entries in ``_PINNED``.
++        return_lse: also return the natural-log softmax normalizer ``[T, H]``.
++            The LSE-capable path always uses the per-token kernel.
+     """
+     if kv.dim() == 3:  # [S, 1, D] -> [S, D]
+         assert kv.shape[1] == 1
+@@ -458,21 +643,207 @@
+         )
+     if out is None:
+         out = torch.empty(T, h, d_v, dtype=torch.bfloat16, device=q.device)
+-
+-    if union in (2, 4) and _union_path(
+-        q=q,
+-        kv=kv,
+-        indices=indices,
+-        sm_scale=sm_scale,
+-        d_v=d_v,
+-        out=out,
+-        G=union,
+-        union_config=union_config,
++    lse = torch.empty(T, h, dtype=torch.float32, device=q.device) if return_lse else None
++
++    if (
++        not return_lse
++        and union in (2, 4)
++        and _union_path(
++            q=q,
++            kv=kv,
++            indices=indices,
++            sm_scale=sm_scale,
++            d_v=d_v,
++            out=out,
++            G=union,
++            union_config=union_config,
++        )
+     ):
+         return out
+ 
+     if topk_length is None:
+         topk_length = _topk_length(indices, topk)
++
++    # Preserve the prefix LSE and -inf convention for GLM loop attention.
++    if (
++        _GLM54_CTRL in ("observe", "audit", "sample", "use")
++        and not union
++        and config is None
++        and int64_indexing is None
++        and q.is_cuda
++        and current_arch().cuda.capability == (12, 0)
++        and (h == 16 and not return_lse and 1536 <= T <= 8192 or h == 64 and 384 <= T <= 1024)
++        and topk == 2048
++        and d_qk == 576
++        and d_v == 512
++        and q.dtype == kv.dtype == out.dtype == torch.bfloat16
++        and out.is_contiguous()
++        and kv.ndim == 2
++        and kv.size(1) == 576
++        and kv.data_ptr() % 16 == 0
++        and (
++            15360 <= kv.size(0) <= 262144
++            or (
++                _GLM54_CAL_EXTEND
++                and _GLM54_CTRL == "sample"
++                and h == 16
++                and not return_lse
++                and 6144 <= T <= 8192
++                and 262144 < kv.size(0) <= 524288
++            )
++        )
++        and indices.dtype == torch.int32
++        and indices.shape == (T, 2048)
++        and topk_length.shape == (T,)
++        and topk_length.is_contiguous()
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        from metainfer_glm54.sparse_mla_residual import run
++
++        key = (T == 8192 or T == 1024, kv.size(0) > 65536, return_lse)
++        if kv.size(0) > 262144:
++            key = key + ("wide",)  # preserve original rotation and logs in short batches
++        seen = _GLM54_OBS.get(key, 0)
++        _GLM54_OBS[key] = seen + 1
++        if _GLM54_CTRL != "observe" or seen < 56:
++            trial_lse = lse if return_lse else None
++            run(
++                q,
++                kv,
++                indices,
++                topk_length,
++                out,
++                sm_scale,
++                *_GLM54_TILES,
++                dynamic=True,
++                lse=trial_lse,
++                corr=_GLM54_CORR,
++            )
++            if _GLM54_CTRL in ("observe", "audit", "sample"):
++                sub = 32 if h == 16 else 8
++                # The check uses the very same sparse positions and baseline tile configuration.
++                # Sample evenly across tokens; all heads per selected token are compared.
++                pick = slice(seen % sub, None, sub)
++                ref = sparse_mla_prefill(
++                    q[pick],
++                    kv,
++                    indices[pick],
++                    sm_scale,
++                    topk_length=topk_length[pick].contiguous(),
++                    config=_config(),
++                    return_lse=return_lse,
++                )
++                if return_lse:
++                    ref, rz = ref
++                    ze = (torch.where(rz == lse[pick], 0.0, rz - lse[pick])).abs().amax()
++                else:
++                    ze = ref.new_zeros((), dtype=torch.float32)
++                norm = ref.float().norm().clamp_min(1.0e-8)
++                ratio = (ref.float() - out[pick].float()).norm() / norm
++                # Keep every original host log and all samples. Never defer a decision.
++                if (
++                    _GLM54_CAL_DEVICE
++                    and _GLM54_CTRL == "sample"
++                    and h == 16
++                    and not return_lse
++                    and seen >= 128
++                    and seen % 512 != 0
++                    and T >= 3072
++                    and kv.size(0) > 65536
++                    and _glm54_device_check(q, kv, indices, topk_length, out, sm_scale, ratio)
++                ):
++                    return out
++                rel, delta_z = torch.stack([ratio, ze]).tolist()
++                safe = rel <= _GLM54_LIMIT and delta_z <= 0.5
++                if seen < 56 or seen % 512 == 0 or not safe and seen < 128:
++                    logger.warning(
++                        "GLM54_CAL T=%d S=%d H=%d lse=%d idx=%d rel=%.7g z=%.7g passed=%d",
++                        T,
++                        kv.size(0),
++                        h,
++                        int(return_lse),
++                        seen,
++                        rel,
++                        delta_z,
++                        int(safe),
++                    )
++                if not safe or _GLM54_CTRL == "observe":
++                    return sparse_mla_prefill(
++                        q,
++                        kv,
++                        indices,
++                        sm_scale,
++                        topk_length=topk_length,
++                        out=out,
++                        config=_config(),
++                        return_lse=return_lse,
++                    )
++            return (out, lse) if return_lse else out
++
++    # Use identical BF16 arithmetic and a fixed 2048-slot index load.
++    # Limit to the Eager TP4 stage. Preserve the native path for overrides.
++    if (
++        _GLM54_H16B in ("check", "on", "audit")
++        and not return_lse
++        and not union
++        and config is None
++        and int64_indexing is None
++        and 1024 <= T <= 8192
++        and h == 16
++        and topk == 2048
++        and d_qk == 576
++        and d_v == 512
++        and q.dtype == kv.dtype == out.dtype == torch.bfloat16
++        and q.is_cuda
++        and current_arch().cuda.capability == (12, 0)
++        and indices.dtype == torch.int32
++        and indices.shape == (T, 2048)
++        and topk_length.shape == (T,)
++        and topk_length.is_contiguous()
++        and kv.ndim == 2
++        and kv.shape[1] == 576
++        and 65536 <= kv.shape[0] <= 131072
++        and kv.data_ptr() % 16 == 0
++        and out.is_contiguous()
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        key = (q.device.index, T, kv.shape[0] == 131072)
++        check = _GLM54_H16B == "audit" or (_GLM54_H16B == "check" and key not in _GLM54_H16B_SEEN)
++        trial = torch.empty_like(out) if check else out
++        try:
++            _glm54_h16b[(T,)](
++                q,
++                kv,
++                indices,
++                topk_length,
++                trial,
++                trial,
++                sm_scale,
++                2048,
++                2,
++                16,
++                16,
++                576,
++                512,
++                64,
++                False,
++                False,
++                num_warps=4,
++                num_stages=2,
++            )
++        except triton.runtime.errors.OutOfResources:
++            pass
++        else:
++            if check:
++                sparse_mla_prefill(
++                    q, kv, indices, sm_scale, topk_length=topk_length, out=out, config=_config()
++                )
++                if not torch.equal(trial.view(torch.int16), out.view(torch.int16)):
++                    raise RuntimeError("GLM54 H16B bit mismatch")
++            if key not in _GLM54_H16B_SEEN:
++                logger.warning("GLM54 H16B mode=%s T=%d S=%d checked=%d", _GLM54_H16B, T, kv.shape[0], check)
++                _GLM54_H16B_SEEN.add(key)
++            return out
+ 
+     bn, warps, stages = config or _config()
+     # int32 gather addressing keeps the gather loop on IMAD; int64 only when the
+@@ -492,6 +863,7 @@
+                 indices,
+                 topk_length,
+                 out,
++                lse if return_lse else out,
+                 sm_scale,
+                 topk,
+                 H=h,
+@@ -502,6 +874,7 @@
+                 num_warps=warps,
+                 num_stages=ns_try,
+                 IDX64=idx64,
++                RETURN_LSE=return_lse,
+             )
+         except triton.runtime.errors.OutOfResources:
+             # A larger head count (BLOCK_H) or a smaller smem budget can push the
+@@ -509,7 +882,7 @@
+             # Step down the K tile / pipeline depth instead of failing the request.
+             continue
+         _FIT_TILE[("base", h, 0, q.device.index)] = (bn_try, ns_try)
+-        return out
++        return (out, lse) if return_lse else out
+     raise triton.runtime.errors.OutOfResources(
+         0, 0, "shared memory: no fallback config fits this device/shape"
+     )

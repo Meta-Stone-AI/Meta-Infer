@@ -1,0 +1,89 @@
+--- a/cute_dsl/fp4_common.py
++++ b/cute_dsl/fp4_common.py
+@@ -18,6 +18,7 @@
+ This module contains shared PTX intrinsics, helper functions, and reduction
+ utilities used by both rmsnorm_fp4quant.py and add_rmsnorm_fp4quant.py.
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import functools
+ import math
+@@ -2682,32 +2683,59 @@
+ # =============================================================================
+ 
+ 
+-@cute.jit
+-def quantize_block_fp4(
+-    values: cute.Tensor,
+-    max_abs: Float32,
+-    global_scale_val: Float32,
+-) -> Tuple[Uint64, Uint8]:
+-    """Quantize 16 float32 values to packed FP4 + e4m3 scale byte.
++if _mi_hy4:
++    @cute.jit
++    def quantize_block_fp4(
++        values: cute.Tensor,
++        max_abs: Float32,
++        global_scale_val: Float32,
++    ) -> Tuple[Uint64, Uint8]:
++        """Quantize 16 float32 values to packed FP4 + e4m3 scale byte.
+ 
+     Given 16 values and their pre-computed max_abs, derives the NVFP4 block
+     scale, quantizes to FP4, and packs into a uint64.  Returns
+     (packed_fp4_u64, scale_byte).
+     """
+-    scale_float = max_abs / (Float32(FLOAT4_E2M1_MAX) * global_scale_val)
+-    scale_float = fmin_f32(scale_float, Float32(FLOAT8_E4M3_MAX))
+-    scale_u32 = cvt_f32_to_e4m3(scale_float)
+-    scale_byte = Uint8(scale_u32 & Uint32(0xFF))
+-    quantized_scale = fp8_e4m3_to_f32(scale_u32)
+-    packed64 = Uint64(0)
+-    if quantized_scale != Float32(0.0) and global_scale_val != Float32(0.0):
+-        # 1/(qs*gs): precise counterpart of the fast path's rcp(qs)*rcp(gs).
+-        packed64 = quantize_and_pack_16(
+-            values, Float32(1.0) / (quantized_scale * global_scale_val)
+-        )
+-    return packed64, scale_byte
++        scale_float = max_abs / (Float32(FLOAT4_E2M1_MAX) * global_scale_val)
++        scale_float = fmin_f32(scale_float, Float32(FLOAT8_E4M3_MAX))
++        scale_u32 = cvt_f32_to_e4m3(scale_float)
++        scale_byte = Uint8(scale_u32 & Uint32(0xFF))
++        quantized_scale = fp8_e4m3_to_f32(scale_u32)
++        packed64 = Uint64(0)
++        if quantized_scale != Float32(0.0) and global_scale_val != Float32(0.0):
++            # 1/(qs*gs): precise counterpart of the fast path's rcp(qs)*rcp(gs).
++            packed64 = quantize_and_pack_16(
++                values, Float32(1.0) / (quantized_scale * global_scale_val)
++            )
++        return packed64, scale_byte
++else:
++    @cute.jit
++    def quantize_block_fp4(
++        values: cute.Tensor,
++        max_abs: Float32,
++        global_scale_val: Float32,
++    ) -> Tuple[Uint64, Uint8]:
++        """Quantize 16 float32 values to packed FP4 + e4m3 scale byte.
+ 
++    Given 16 values and their pre-computed max_abs, derives the NVFP4 block
++    scale, quantizes to FP4, and packs into a uint64.  Returns
++    (packed_fp4_u64, scale_byte).
++    """
++        # Native CUTLASS receives SFScaleVal = 1 / checkpoint input scale.
++        # Match its FP32 reciprocal sequence, including approximate outputScale.
++        sf_scale_val = Float32(1.0) / global_scale_val
++        scale_float = sf_scale_val * (max_abs * rcp_approx_ftz(Float32(FLOAT4_E2M1_MAX)))
++        scale_float = fmin_f32(scale_float, Float32(FLOAT8_E4M3_MAX))
++        scale_u32 = cvt_f32_to_e4m3(scale_float)
++        scale_byte = Uint8(scale_u32 & Uint32(0xFF))
++        packed64 = Uint64(0)
++        if max_abs != Float32(0.0):
++            packed64 = quantize_and_pack_16(
++                values, nvfp4_compute_output_scale(scale_u32, sf_scale_val)
++            )
++        return packed64, scale_byte
+ 
++
+ @cute.jit
+ def quantize_block_fp4_fast(
+     values: cute.Tensor,

@@ -1,0 +1,12 @@
+--- a/srt/arg_groups/speculative_hook.py
++++ b/srt/arg_groups/speculative_hook.py
+@@ -1566,7 +1566,8 @@
+                         "DeepSeek MTP does not require setting speculative_draft_model_path."
+                     )
+     else:
+-        if model_arch in [
++        from mi_runtime import MODEL
++        if (MODEL == "step5" and model_arch in ("Step5ForCausalLM", "Step5ForConditionalGeneration")) or model_arch in [
+             "DeepseekV32ForCausalLM",
+             "DeepseekV3ForCausalLM",
+             "DeepseekV4ForCausalLM",

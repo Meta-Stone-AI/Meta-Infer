@@ -1,0 +1,191 @@
+--- a/reduced_greedy_head.py
++++ b/reduced_greedy_head.py
+@@ -29,50 +29,144 @@
+  scatter_candidates[(m,)](g,y,m,v)
+  return y
+ 
++VOCAB_SIZE = 154880
++TP_SIZE = 8
++LOCAL_VOCAB_SIZE = VOCAB_SIZE // TP_SIZE
++EOS_TOKEN_IDS = frozenset({154820, 154827, 154829})
++
++
+ def install_logits(cls):
+- import os,json,pathlib
+- if os.environ.get('METAINFER_GLM_FLASH_ENABLE_REDUCED_GREEDY_HEAD')!='1':return
+- from sglang.srt.distributed.parallel_state import get_tp_group
+- orig=cls.__init__;ordinal=[0]
+- def init(self,*args,**kw):
+-  orig(self,*args,**kw)
+-  assert self.vocab_size==154880 and self.do_tensor_parallel_all_gather
+-  assert not self.use_attn_tp_group and not self.do_tensor_parallel_all_gather_dp_attn
+-  original=self._logits_gatherer;component=ordinal[0];ordinal[0]+=1;count=[0]
+-  def gather(x):
+-   group=get_tp_group();assert group.world_size==8
+-   assert x.dim()==2 and x.shape[1]==19360 and x.dtype==torch.bfloat16 and x.is_contiguous()
+-   if x.shape[0]==0:return original(x)
+-   y=reduced(x,lambda o,i:group.all_gather_into_tensor(o,i),group.rank_in_group)
+-   if not torch.cuda.is_current_stream_capturing() and count[0]<2 and pathlib.Path('/var/log/meta-infer/reduced-check-arm').exists():
+-    ref=original(x).float().clone()
+-    assert torch.isfinite(ref).all(), 'nonfinite full logits'
+-    assert torch.equal(y.argmax(-1),ref.argmax(-1)), 'greedy mismatch'
+-    yy=y.clone()
+-    for e in [154820,154827,154829]:yy[:,e]=-float('inf');ref[:,e]=-float('inf')
+-    assert torch.equal(yy.argmax(-1),ref.argmax(-1)), 'EOS-masked greedy mismatch'
+-    count[0]+=1
+-    dest=pathlib.Path('/var/log/meta-infer/reduced-head');dest.mkdir(exist_ok=True)
+-    (dest/('rank%d-component%d.json'%(group.rank_in_group,component))).write_text(json.dumps(dict(checks=count[0],shape=list(x.shape),argmax_equal=True,eos_masked_argmax_equal=True)))
+-   return y
+-  self._logits_gatherer=gather
+- cls.__init__=init
++    import json
++    import os
++    from functools import wraps
++    from pathlib import Path
++
++    if os.environ.get("METAINFER_GLM_FLASH_ENABLE_REDUCED_GREEDY_HEAD") != "1":
++        return
++    from sglang.srt.distributed.parallel_state import get_tp_group
++
++    original_init = cls.__init__
++    ordinal = 0
++    evidence = Path("/var/log/meta-infer")
++
++    @wraps(original_init)
++    def init(self, *args, **kwargs):
++        nonlocal ordinal
++        original_init(self, *args, **kwargs)
++        if self.vocab_size != VOCAB_SIZE or not self.do_tensor_parallel_all_gather:
++            raise RuntimeError("Reduced greedy requires vocab size 154880 and TP logits all-gather")
++        if self.use_attn_tp_group or self.do_tensor_parallel_all_gather_dp_attn:
++            raise RuntimeError("Reduced greedy requires ordinary TP logits all-gather")
++        if get_tp_group().world_size != TP_SIZE:
++            raise RuntimeError("Reduced greedy requires TP world size 8")
++
++        original_gather = self._logits_gatherer
++        component = ordinal
++        ordinal += 1
++        checks = 0
++
++        def gather(logits):
++            nonlocal checks
++            group = get_tp_group()
++            if group.world_size != TP_SIZE:
++                raise RuntimeError("Reduced greedy requires TP world size 8")
++            if (
++                logits.dim() != 2
++                or logits.shape[1] != LOCAL_VOCAB_SIZE
++                or logits.dtype != torch.bfloat16
++                or not logits.is_contiguous()
++            ):
++                raise RuntimeError("Reduced greedy requires contiguous BF16 logits shaped [rows, 19360]")
++            if logits.shape[0] == 0:
++                return original_gather(logits)
++            result = reduced(logits, group.all_gather_into_tensor, group.rank_in_group)
++            if (
++                checks < 2
++                and not torch.cuda.is_current_stream_capturing()
++                and (evidence / "reduced-check-arm").exists()
++            ):
++                reference = original_gather(logits).float().clone()
++                if not torch.isfinite(reference).all():
++                    raise RuntimeError("Reduced greedy received nonfinite reference logits")
++                if not torch.equal(result.argmax(-1), reference.argmax(-1)):
++                    raise RuntimeError("Reduced greedy argmax mismatch")
++                masked = result.clone()
++                for token in EOS_TOKEN_IDS:
++                    masked[:, token] = -float("inf")
++                    reference[:, token] = -float("inf")
++                if not torch.equal(masked.argmax(-1), reference.argmax(-1)):
++                    raise RuntimeError("Reduced greedy EOS-masked argmax mismatch")
++                checks += 1
++                output = evidence / "reduced-head"
++                output.mkdir(exist_ok=True)
++                (output / f"rank{group.rank_in_group}-component{component}.json").write_text(
++                    json.dumps(
++                        dict(
++                            checks=checks,
++                            shape=list(logits.shape),
++                            argmax_equal=True,
++                            eos_masked_argmax_equal=True,
++                        )
++                    )
++                )
++            return result
++
++        self._logits_gatherer = gather
++
++    cls.__init__ = init
++
+ 
+ def install_request_guard(cls):
+- import os
+- if os.environ.get('METAINFER_GLM_FLASH_ENABLE_REDUCED_GREEDY_HEAD')!='1':return
+- original=cls._validate_one_request
+- def validate(self,obj,input_ids):
+-  eos=set(self.model_config.hf_eos_token_id or set()) | set(self.tokenizer.additional_stop_token_ids or set())
+-  if self.tokenizer.eos_token_id is not None:eos.add(self.tokenizer.eos_token_id)
+-  if eos!={154820,154827,154829}:raise ValueError("Reduced prototype EOS set mismatch")
+-  p=obj.sampling_params
+-  if not isinstance(p,dict):raise ValueError('Reduced greedy prototype requires explicit native sampling parameters')
+-  good=(p.get('temperature',1.)==0 or p.get('top_k')==1)
+-  # Native all-greedy branches skip top-p/min-p filtering. Model defaults may set top_p=.95.
+-  good=good and p.get('frequency_penalty',0.)==0. and p.get('presence_penalty',0.)==0. and p.get('repetition_penalty',1.)==1.
+-  good=good and not any(p.get(k) for k in ['logit_bias','json_schema','regex','ebnf','structural_tag','watermark','custom_params','stop_token_ids','beam_width'])
+-  good=good and not any(getattr(obj,k,None) for k in ['return_logprob','token_ids_logprob','custom_logit_processor','lora_path'])
+-  if not good:raise ValueError('Reduced greedy prototype supports only greedy generation without penalties, bias, grammar, logprobs, custom stop-token IDs or LoRA')
+-  return original(self,obj,input_ids)
+- cls._validate_one_request=validate
++    import os
++    from functools import wraps
++
++    if os.environ.get("METAINFER_GLM_FLASH_ENABLE_REDUCED_GREEDY_HEAD") != "1":
++        return
++    original_init = cls.init_tokenizer_and_processor
++    original_validate = cls._validate_one_request
++
++    @wraps(original_init)
++    def init_tokenizer_and_processor(self):
++        original_init(self)
++        if self.tokenizer is None:
++            raise RuntimeError("Reduced greedy requires an initialized tokenizer")
++        eos = set(self.model_config.hf_eos_token_id or ())
++        eos.update(self.tokenizer.additional_stop_token_ids or ())
++        if self.tokenizer.eos_token_id is not None:
++            eos.add(self.tokenizer.eos_token_id)
++        if eos != EOS_TOKEN_IDS:
++            raise RuntimeError("Reduced greedy requires EOS IDs 154820, 154827 and 154829")
++
++    @wraps(original_validate)
++    def validate(self, obj, input_ids):
++        params = obj.sampling_params
++        if not isinstance(params, dict):
++            raise ValueError("Reduced greedy requires explicit native sampling parameters")
++        # Native all-greedy branches skip top-p/min-p filtering.
++        greedy = params.get("temperature", 1.0) == 0 or params.get("top_k") == 1
++        no_penalties = (
++            params.get("frequency_penalty", 0.0) == 0
++            and params.get("presence_penalty", 0.0) == 0
++            and params.get("repetition_penalty", 1.0) == 1
++        )
++        sampling_features = (
++            "logit_bias", "json_schema", "regex", "ebnf", "structural_tag",
++            "watermark", "custom_params", "stop_token_ids", "beam_width",
++        )
++        request_features = (
++            "return_logprob", "token_ids_logprob", "custom_logit_processor", "lora_path",
++        )
++        if (
++            not greedy
++            or not no_penalties
++            or any(params.get(key) for key in sampling_features)
++            or any(getattr(obj, key, None) for key in request_features)
++        ):
++            raise ValueError(
++                "Reduced greedy requires greedy generation without penalties, bias, "
++                "grammar, logprobs, custom stop-token IDs or LoRA"
++            )
++        return original_validate(self, obj, input_ids)
++
++    cls.init_tokenizer_and_processor = init_tokenizer_and_processor
++    cls._validate_one_request = validate

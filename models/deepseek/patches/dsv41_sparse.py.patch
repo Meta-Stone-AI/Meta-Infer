@@ -1,0 +1,18 @@
+--- a/srt/layers/attention/dsv4/dsv41_sparse.py
++++ b/srt/layers/attention/dsv4/dsv41_sparse.py
+@@ -79,7 +79,15 @@
+     if forward_batch.forward_mode.is_decode():
+         return req
+     if forward_batch.forward_mode.is_target_verify():
++        # v1 owns the padded layout on ForwardBatch. Only use the
++        # proposal's row map when no padded layout has been attached.
+         layout = forward_batch.ragged_verify_layout
++        if layout is None and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is not None:
++            from sglang.srt import dsv41_ragged_verify
++
++            mapped = dsv41_ragged_verify.mapping(forward_batch, num_tokens)
++            if mapped is not None:
++                return req.index_select(0, mapped[0])
+         if layout is not None:
+             # Tokens past qo_indptr[-1] take pool slot 0, like the padded rows of
+             # a dense verify graph.

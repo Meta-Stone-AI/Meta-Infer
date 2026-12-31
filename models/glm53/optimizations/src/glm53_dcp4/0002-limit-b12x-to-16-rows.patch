@@ -1,0 +1,20 @@
+--- /sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/glm53_b12x_decode.py
++++ /sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/glm53_b12x_decode.py
+@@ -21,7 +21,7 @@
+         and x_sf is None
+         and x.dtype == torch.bfloat16
+         and x.ndim == 2 and x.shape[1] == 6144
+-        and 1 <= x.shape[0] <= 32
++        and 1 <= x.shape[0] <= 16
+         and runner_config.moe_tp_size == 8
+         and runner_config.moe_ep_size == 1
+         and runner_config.activation == 'silu'
+@@ -83,7 +83,7 @@
+         _CONTEXTS[key] = context
+         _STATS['contexts'] += 1
+         if _STATS['contexts'] == 1:
+-            _LOG.warning('GLM53 B12x decode enabled: TP8, BF16 input, rows1..32, separate8/32 shared workspaces; native CUTLASS fallback for other shapes')
++            _LOG.warning('GLM53 B12x decode enabled: TP8, BF16 input, rows1..16, separate8/32 shared workspaces; native CUTLASS fallback for other shapes')
+ 
+     result = context['wrapper'].run(
+         x=x, token_selected_experts=topk_ids.to(torch.int32),

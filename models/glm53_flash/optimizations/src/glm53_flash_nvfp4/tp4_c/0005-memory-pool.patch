@@ -1,0 +1,80 @@
+--- a/memory_pool.py
++++ b/memory_pool.py
+@@ -4904,16 +4904,18 @@
+         self.qk_rope_head_dim = qk_rope_head_dim
+         self.use_dsa = use_dsa
+         self.dcp_replicated = dcp_replicated
++        self.dsa_kv_cache_store_nvfp4 = use_dsa and override_kv_cache_dim == 320
+         self.dsa_kv_cache_store_fp8 = (
+             use_dsa
+             and dtype == torch.float8_e4m3fn
++            and not self.dsa_kv_cache_store_nvfp4
+             and override_kv_cache_dim is not None
+         )
+         # When override_kv_cache_dim is provided with dsa model, we assume the
+         # override kv cache dim is correct and use it directly.
+         self.kv_cache_dim = (
+             override_kv_cache_dim
+-            if self.dsa_kv_cache_store_fp8
++            if self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_nvfp4
+             else (kv_lora_rank + qk_rope_head_dim)
+         )
+ 
+@@ -4922,6 +4924,10 @@
+         )
+         self.kv_scale_buffer = None
+ 
++        if self.dsa_kv_cache_store_nvfp4:
++            assert self.store_dtype == torch.uint8 and self.kv_lora_rank == 512
++            assert self.qk_rope_head_dim == 0
++            logger.info("GLM-5.3-Flash NVFP4 MLA KV active: %d bytes/row", self.kv_cache_dim)
+         self._create_buffers()
+ 
+         self.data_ptrs = torch.tensor(
+@@ -5019,6 +5025,8 @@
+         if self.layer_transfer_counter is not None:
+             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+ 
++        if self.dsa_kv_cache_store_nvfp4:
++            return self.kv_buffer[layer_id - self.start_layer]
+         if self.store_dtype != self.dtype:
+             return self.kv_buffer[layer_id - self.start_layer].view(self.dtype)
+ 
+@@ -5096,6 +5104,11 @@
+             "door means an attention backend took a write path that never "
+             "declared which loc space it emits."
+         )
++        if self.dsa_kv_cache_store_nvfp4:
++            from sglang.kernels.ops.kvcache.glm_flash_fp4 import store_rows
++
++            store_rows(self.kv_buffer[layer_id - self.start_layer], loc, cache_k)
++            return
+         if cache_k.dtype != self.dtype:
+             cache_k = cache_k.to(self.dtype)
+ 
+@@ -5117,6 +5130,13 @@
+             self.write_loc_is_dcp_resolved
+             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
+         ), "the DSA write paths have no resolved-loc variant"
++        if self.dsa_kv_cache_store_nvfp4:
++            from sglang.kernels.ops.kvcache.glm_flash_fp4 import store_rows
++
++            assert self._write_loc_dcp_span == 1
++            assert cache_k_rope is None or cache_k_rope.numel() == 0
++            store_rows(dst_buffer, loc, cache_k_nope)
++            return
+         if (
+             _is_hip
+             and self.use_dsa
+@@ -5236,6 +5256,11 @@
+             dtype=dst_dtype,
+             device=kv_buffer.device,
+         )
++        if self.dsa_kv_cache_store_nvfp4:
++            from sglang.kernels.ops.kvcache.glm_flash_fp4 import gather_rows
++
++            gather_rows(kv_buffer, loc, cache_k_nope)
++            return cache_k_nope, None
+         if self.qk_rope_head_dim == 0:
+             cache_k_rope = None
+         else:

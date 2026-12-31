@@ -1,0 +1,12 @@
+--- a/kernels/ops/activation/silu_clamp_and_mul.py
++++ b/kernels/ops/activation/silu_clamp_and_mul.py
+@@ -8,7 +8,8 @@
+ from typing import TYPE_CHECKING, Optional
+ 
+ from sglang.kernels.fused_op import BaseFusedOp
+-from sglang.kernels.spec import CapabilityRequirement, FormatSignature, KernelBackend
++from sglang.kernels.spec import CapabilityRequirement, KernelBackend
++from sglang.kernels.step5_format import FormatSignature
+ 
+ if TYPE_CHECKING:
+     import torch

@@ -1,0 +1,178 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/prefill.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/prefill.py
+@@ -21,6 +21,7 @@
+
+ import hashlib
+ import logging
++import os
+ import time
+ from array import array
+ from collections import deque
+@@ -1082,6 +1083,68 @@
+             raise RuntimeError("Prefill result copy must be submitted before polling")
+         return state == 2
+
++    def _hy4_pp_early_last_kv_enabled(self: Scheduler) -> bool:
++        allowed = (
++            os.getenv("METAINFER_HY4_ENABLE_PP_EARLY_LAST_KV") == "1"
++            and self.disagg_prefill_bootstrap_queue.transfer_backend == TransferBackend.MOONCAKE
++            and self.spec_algorithm.is_none()
++            and self.kv_checksum_computer is None
++            and not self.enable_staging
++            and get_disagg().disaggregation_decode_allocation_policy == "early"
++        )
++        if allowed:
++            logger.info(
++                "HY4 PP early last KV enabled pp_rank=%d", get_parallel().pp_rank
++            )
++        return allowed
++
++    def _hy4_pp_capture_last_kv(self: Scheduler, batch: ScheduleBatch):
++        if not batch.forward_mode.is_extend() or not batch.contains_last_prefill_chunk:
++            return ()
++        return [
++            (req, req.extend_end)
++            for req in batch.reqs
++            if req is not batch.chunked_req
++            and req.extend_end == len(req.origin_input_ids)
++            and req.extend_end > req.start_send_idx
++            and not req.pending_bootstrap
++            and not req.return_logprob
++            and not req.return_sampling_mask
++            and req.grammar is None
++            and req.discard_output_reason is None
++            and not req.finished()
++            and not is_health_check_req(req)
++        ]
++
++    def _hy4_pp_submit_last_kv(self: Scheduler, final_kv, forward_done) -> None:
++        # Begin at the same schedule step on all PP ranks so that the radix
++        # checkpoints publish in the same order. The launch-time boundary is
++        # recorded before scheduling can advance the request's extend cursor.
++        self.schedule_stream.wait_event(forward_done)
++        later_stage = not self.pp_group.is_first_rank
++        for req, boundary in final_kv:
++            if (
++                req.extend_end != boundary or req.output_ids or req.finished()
++                or req.pending_bootstrap or req.discard_output_reason is not None
++            ):
++                continue
++            self.checkpoint_disagg_prefill(req)
++            if later_stage:
++                sender = req.disagg_kv_sender
++                assert sender._early_send_wait_event is None
++                sender._early_send_wait_event = forward_done
++                self._send_kv_chunk(
++                    req, last_chunk=True, end_idx=boundary, pp_later_stage=True
++                )
++                sender._early_send_wait_event = None
++            self._hy4_pp_last_kv_checkpointed.add(req.rid)
++            if not getattr(self, "_hy4_pp_last_kv_logged", False):
++                logger.info(
++                    "HY4 PP early last KV active pp_rank=%d early_transfer=%s tokens=%d",
++                    get_parallel().pp_rank, later_stage, boundary,
++                )
++                self._hy4_pp_last_kv_logged = True
++
+     def process_batch_result_disagg_prefill(
+         self: Scheduler,
+         batch: ScheduleBatch,
+@@ -1159,6 +1222,10 @@
+             zip(batch.reqs, next_token_ids, strict=True)
+         ):
+             if req is not batch.chunked_req:
++                early = getattr(self, "_hy4_pp_last_kv_checkpointed", None)
++                checkpointed_early = early is not None and req.rid in early
++                if checkpointed_early:
++                    early.remove(req.rid)
+                 req.time_stats.set_prefill_finished_time()
+
+                 # Its KV never landed: abort instead of sending it to decode.
+@@ -1220,7 +1287,8 @@
+                 self.batch_result_processor._maybe_collect_customized_info(
+                     i, req, logits_output
+                 )
+-                self.checkpoint_disagg_prefill(req)
++                if not checkpointed_early:
++                    self.checkpoint_disagg_prefill(req)
+                 move(
+                     [req],
+                     self.disagg_prefill_transfer_queue,
+@@ -1262,7 +1330,9 @@
+                     == "prefill_complete"
+                 ):
+                     req.disagg_kv_sender.mark_prefill_complete()
+-                if not req.pending_bootstrap:
++                if not req.pending_bootstrap and not (
++                    checkpointed_early and not self.pp_group.is_first_rank
++                ):
+                     self.send_kv_chunk(req, last_chunk=True)
+                 req.time_stats.set_prefill_transfer_queue_entry_time()
+
+@@ -1704,6 +1774,8 @@
+         req: Req,
+         last_chunk: bool = False,
+         end_idx: Optional[int] = None,
++        *,
++        pp_later_stage: bool = False,
+     ) -> None:
+         """
+         Send a prefilled chunk to the decode server
+@@ -1771,16 +1843,17 @@
+         ledger_state_indices: Optional[List] = None
+         state_types = ()
+         if last_chunk:
+-            try:
+-                self.disagg_metadata_buffers.set_buf(req)
+-            except CustomizedInfoError as exc:
+-                # customized_info may be unserializable or exceed the transfer buffer.
+-                req.customized_info = None
+-                prepare_abort(
+-                    req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+-                )
+-                req.disagg_kv_sender.abort()
+-                return
++            if not pp_later_stage:
++                try:
++                    self.disagg_metadata_buffers.set_buf(req)
++                except CustomizedInfoError as exc:
++                    # customized_info may be unserializable or exceed the transfer buffer.
++                    req.customized_info = None
++                    prepare_abort(
++                        req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                    )
++                    req.disagg_kv_sender.abort()
++                    return
+
+             # Most state payloads read token-pool rows and should match the KV
+             # range actually materialized on prefill. C128 state is request
+@@ -1990,19 +2063,17 @@
+                 state_types=state_types if segment_is_last else (),
+                 state_indices=ledger_state_indices if segment_is_last else None,
+             )
++            options = {}
+             if indices_event is not None:
+-                sender.send(
+-                    page_indices,
+-                    send_state_indices,
+-                    num_kv_tokens=seg_end - seg_start,
+-                    indices_event=indices_event,
+-                )
+-            else:
+-                sender.send(
+-                    page_indices,
+-                    send_state_indices,
+-                    num_kv_tokens=seg_end - seg_start,
+-                )
++                options["indices_event"] = indices_event
++            if pp_later_stage and segment_is_last:
++                options["omit_aux"] = True
++            sender.send(
++                page_indices,
++                send_state_indices,
++                num_kv_tokens=seg_end - seg_start,
++                **options,
++            )
+         req.start_send_idx = end_idx
+
+     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:

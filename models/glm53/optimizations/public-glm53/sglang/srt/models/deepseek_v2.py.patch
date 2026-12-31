@@ -1,0 +1,736 @@
+--- a/sglang/srt/models/deepseek_v2.py
++++ b/sglang/srt/models/deepseek_v2.py
+@@ -21,6 +21,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from contextlib import contextmanager, nullcontext
+ from functools import cached_property
+ from typing import (
+@@ -64,6 +65,7 @@
+ )
+ from sglang.srt.distributed import divide
+ from sglang.srt.environ import envs
++from sglang.srt.layers.moe import glm53_cp_fp4
+ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+ from sglang.srt.layers import deep_gemm_wrapper
+@@ -707,6 +709,7 @@
+         self.alt_stream = alt_stream
+         self.routed_quant_stream = routed_quant_stream
+         self.is_nextn = is_nextn
++        self._glm53_cp_fp4 = glm53_cp_fp4.enabled(config, is_nextn=is_nextn)
+         self.is_deepseek_v4 = is_deepseek_v4
+         n_hash_layers = getattr(config, "num_hash_layers", 0)
+         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
+@@ -883,12 +886,25 @@
+                 or get_moe_a2a_backend().is_deepep_v2()
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
++                or self._glm53_cp_fp4
+             )
++            # Optional online W8A8 for the shared expert (the last bf16 GEMM
++            # group in a 196K P prefill: ~26 ms of a 205 ms stage step). Same
++            # mechanism as METAINFER_GLM53_ENABLE_PREFILL_ATTN_ONLINE_FP8 - checkpoint
++            # stays BF16, weights quantized at load, dynamic per-token scales.
++            # In a 196K prefill test, latency fell from 8.05 to 7.83 s. The same
++            # change on the 3 dense FFN layers was neutral (small shapes are
++            # latency bound), so it is deliberately not applied there.
++            _shared_quant_config = quant_config
++            if os.environ.get("METAINFER_GLM53_ENABLE_SHARED_EXPERT_ONLINE_FP8") == "1":
++                _shared_quant_config = Fp8Config(
++                    is_checkpoint_fp8_serialized=False, activation_scheme="dynamic"
++                )
+             self.shared_experts = DeepseekV2MLP(
+                 hidden_size=config.hidden_size,
+                 intermediate_size=intermediate_size,
+                 hidden_act=config.hidden_act,
+-                quant_config=quant_config,
++                quant_config=_shared_quant_config,
+                 reduce_results=False,
+                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                 prefix=add_prefix("shared_experts", prefix),
+@@ -1058,6 +1074,9 @@
+         pieces with the selected finalize kernel, for
+         a boundary that owns reduction and the replicated shared add."""
+         from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
++
++        if self._glm53_cp_fp4:
++            return glm53_cp_fp4.forward(self, hidden_states, forward_batch, gemm_output_zero_allocator)
+ 
+         if should_use_mega_moe(self, hidden_states):
+             return forward_mega_moe(
+@@ -2154,7 +2173,7 @@
+             self.num_heads * self.v_head_dim,
+             self.hidden_size,
+             bias=False,
+-            quant_config=quant_config,
++            quant_config=self._get_online_prefill_o_proj_quant_config(quant_config),
+             reduce_results=reduce_results,
+             prefix=add_prefix("o_proj", prefix),
+             parallel_group="attn_tp",
+@@ -2570,7 +2589,16 @@
+         return q.view(-1, self.num_local_heads, self.qk_head_dim)
+ 
+     @staticmethod
++    def _get_online_prefill_o_proj_quant_config(quant_config):
++        if os.environ.get("METAINFER_GLM53_ENABLE_PREFILL_ATTN_ONLINE_FP8") == "1":
++            # P-only online W8A8: checkpoint stays BF16, no training/calibration.
++            return Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
++        return quant_config
++
++    @staticmethod
+     def _get_q_b_proj_quant_config(quant_config):
++        if os.environ.get("METAINFER_GLM53_ENABLE_PREFILL_ATTN_ONLINE_FP8") == "1":
++            return Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
+         if envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.get():
+             # refer to real DeepSeek V3 quant config
+             return Fp8Config(
+@@ -2711,6 +2739,12 @@
+                     config, layer_id + 1, is_nextn=False
+                 ),
+                 output_transform=output,
++                row_transport=(
++                    glm53_cp_fp4.row_transport()
++                    if cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
++                    and glm53_cp_fp4.enabled(config, is_nextn=is_nextn)
++                    else None
++                ),
+             ),
+         )
+ 
+@@ -2849,13 +2883,18 @@
+         else:
+             _mlp_ctx = nullcontext()
+ 
++        cp_fp4_transport = getattr(self.mlp, "_glm53_cp_fp4", False)
+         with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
+             hidden_states = self.mlp(
+                 hidden_states,
+                 forward_batch,
+                 gemm_output_zero_allocator,
+             )
+-        hidden_states = ffn_exit.finish(hidden_states)
++            if cp_fp4_transport:
++                # TransportExit owns its invocation until context exit.
++                hidden_states = ffn_exit.finish(hidden_states)
++        if not cp_fp4_transport:
++            hidden_states = ffn_exit.finish(hidden_states)
+ 
+         return (hidden_states, topk_indices)
+ 
+@@ -3310,6 +3349,14 @@
+ 
+         q_lora_rank = config.q_lora_rank if hasattr(config, "q_lora_rank") else None
+         get_attn_tp_context().init_context(q_lora_rank, is_deepseek_dsa(config))
++
++    def wants_prefill_autotune(self) -> bool:
++        return bool(glm53_cp_fp4.prefill_autotune_layers(self.model))
++
++    def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
++        return glm53_cp_fp4.autotune_prefill_kernels(
++            self.model, num_tokens, dtype=dtype
++        )
+ 
+     @property
+     def routed_experts_weights_of_layer(self):
+@@ -3592,3 +3639,598 @@
+ 
+ 
+ EntryClass = [DeepseekV2ForCausalLM, DeepseekV3ForCausalLM, DeepseekV32ForCausalLM]
++
++
++# ===================== MetaInfer 分块流水 v4（报告 §23；默认关闭）=====================
++import os as _metainfer_os
++
++
++def _metainfer_int_env(name, dflt):
++    try:
++        return int(_metainfer_os.environ.get(name, str(dflt)) or str(dflt))
++    except Exception:
++        return dflt
++
++
++def _metainfer_bool_env(name, dflt):
++    return _metainfer_os.environ.get(name, dflt) not in ("", "0", "false", "False")
++
++
++_METAINFER_CHUNK_MIN = _metainfer_int_env("METAINFER_GLM53_MOE_CHUNK_MIN_TOKENS", 1408)
++_METAINFER_CHUNK_HIDDEN = 6144
++_METAINFER_MODE_FILE = _metainfer_os.environ.get("METAINFER_GLM53_MOE_CHUNK_CONFIG_FILE", "/metainfer/mode.json")
++_METAINFER_MODE_TTL = 1.0
++# ⚠️ 热路径（每层每 rank 都会读）**绝不做文件系统调用**：模式文件由一个后台守护线程每 1 s
++# 读一次并放进这个内存槽。原因是 9-21 深夜的 a3 臂：K=1（补丁本该完全不生效）时服务器在
++# 首个大步 prefill 上挂死（scheduler watchdog 300 s → crash dump → exit），
++# 而当时唯一在热路径上新增的系统调用就是这个绑定挂载上的 open()。宁可多一个线程。
++_METAINFER_MODE_SLOT = [None]
++
++
++def _metainfer_mode_reader():
++    import json as _json
++    import time as _time
++
++    while True:
++        try:
++            with open(_METAINFER_MODE_FILE) as fh:
++                obj = _json.load(fh)
++            if isinstance(obj, dict):
++                _METAINFER_MODE_SLOT[0] = obj
++        except Exception:
++            pass
++        _time.sleep(_METAINFER_MODE_TTL)
++
++
++def _metainfer_flags():
++    """运行时可切换的模式（**不用重启容器**就能做 A/B/A/B），热路径零系统调用。
++
++    默认值来自环境变量；`METAINFER_GLM53_MOE_CHUNK_CONFIG_FILE`（默认 /metainfer/mode.json）由守护线程轮询覆盖。
++    键：K（分块数）、split（注意力 AR 行切片）、timing（层内计时）、timing_layers（计时层号）、
++        ar_side（MoE AR 是否走侧流）。
++    """
++    _metainfer_start_reader()
++    f = {
++        "K": _metainfer_int_env("METAINFER_GLM53_MOE_NUM_CHUNKS", 0),
++        "split": int(_metainfer_bool_env("METAINFER_GLM53_ENABLE_ATTN_ALL_REDUCE_SPLIT", "0")),
++        "timing": int(_metainfer_bool_env("METAINFER_GLM53_ENABLE_MOE_CHUNK_TIMING", "0")),
++        "timing_layers": [3, 4],
++        "ar_side": int(_metainfer_bool_env("METAINFER_GLM53_ENABLE_MOE_ALL_REDUCE_SIDE_STREAM", "1")),
++    }
++    obj = _METAINFER_MODE_SLOT[0]
++    if isinstance(obj, dict):
++        for k in ("K", "split", "timing", "ar_side"):
++            if k in obj:
++                try:
++                    f[k] = int(obj[k])
++                except Exception:
++                    pass
++        if isinstance(obj.get("timing_layers"), list):
++            try:
++                f["timing_layers"] = [int(x) for x in obj["timing_layers"]]
++            except Exception:
++                pass
++        if obj.get("tags"):
++            f["tags"] = str(obj["tags"])
++    return f
++
++
++def _metainfer_start_reader():
++    """导入时就起守护线程。**不能在 forward 里惰性起线程**：decode 的 CUDA graph 捕获期
++    会走到 prepare_mlp ⇒ 在捕获期创建 Python 线程可能破坏捕获。"""
++    global _METAINFER_MODE_THREAD
++    if _METAINFER_MODE_THREAD is not None:
++        return
++    try:
++        import threading as _th
++
++        _METAINFER_MODE_THREAD = _th.Thread(target=_metainfer_mode_reader, daemon=True)
++        _METAINFER_MODE_THREAD.start()
++    except Exception:
++        _METAINFER_MODE_THREAD = None
++
++
++_METAINFER_MODE_THREAD = None
++_metainfer_start_reader()
++
++
++def _metainfer_tag():
++    return _metainfer_flags().get("tags", "env")
++
++
++_METAINFER_SIDE = None
++_METAINFER_NEEDS_JOIN = False
++_metainfer_holder = [None]
++_METAINFER_SEEN = {}
++_METAINFER_NNTP_CACHE = {}
++
++
++def _metainfer_once(key, msg):
++    if key in _METAINFER_SEEN:
++        return
++    _METAINFER_SEEN[key] = True
++    try:
++        import logging as _lg
++
++        _lg.getLogger(__name__).warning("MetaInfer %s | %s" % (key, msg))
++    except Exception:
++        pass
++
++
++def _metainfer_side_stream():
++    """专用侧流：**唯一**一条承载集合通信的流（不复用 alt_stream）。"""
++    global _METAINFER_SIDE
++    if _METAINFER_SIDE is None:
++        import torch as _t
++
++        _METAINFER_SIDE = _t.cuda.Stream()
++    return _METAINFER_SIDE
++
++
++def _metainfer_join():
++    """主流等待侧流。`_METAINFER_NEEDS_JOIN` 一旦置位就不再清（侧流上可能有历史工作）。"""
++    global _METAINFER_NEEDS_JOIN
++    if not _METAINFER_NEEDS_JOIN:
++        return
++    import torch as _t
++
++    _t.cuda.current_stream().wait_stream(_metainfer_side_stream())
++
++
++def _metainfer_tinfo(layer):
++    """层内计时容器（prepare_mlp 段与 MoE 分块段**共用**，才能读出整条流水线）。"""
++    F = _metainfer_flags()
++    if not F["timing"] or layer.layer_id not in F["timing_layers"]:
++        return None
++    ti = getattr(layer, "_metainfer_tinfo", None)
++    if ti is None:
++        import torch as _t
++
++        ti = {"ev0": _t.cuda.Event(enable_timing=True), "main": [], "ar": [], "ar2": [], "wait0": None, "tag": _metainfer_tag()}
++        ti["ev0"].record(_t.cuda.current_stream())
++        layer._metainfer_tinfo = ti
++    return ti
++
++
++def _metainfer_span(ti, tag, stream, ev0):
++    if ti is None or ev0 is None:
++        return None
++    import torch as _t
++
++    ev1 = _t.cuda.Event(enable_timing=True)
++    ev1.record(stream)
++    ti.setdefault(tag, []).append((ev0, ev1))
++    return ev1
++
++
++def _metainfer_ev(ti, stream):
++    if ti is None:
++        return None
++    import torch as _t
++
++    ev = _t.cuda.Event(enable_timing=True)
++    ev.record(stream)
++    return ev
++
++
++# ---------------------------------------------------------------- 站点自证 + 闸门
++_SITE_LOGGED = False
++
++
++def _metainfer_site_log(layer, forward_batch):
++    """一次性把"注意力 AR 的真实站点"打出来（v3 认错站点 ⇒ 补丁从未命中）。"""
++    global _SITE_LOGGED
++    if _SITE_LOGGED:
++        return
++    _SITE_LOGGED = True
++    try:
++        F = _metainfer_flags()
++        comm = layer.layer_communicator
++        fn = comm._communicate_with_all_reduce_and_layer_norm_fn
++        base = getattr(fn, "func", fn)
++        kw = getattr(fn, "keywords", {}) or {}
++        ctx = comm._context
++        _metainfer_once(
++            "SITE",
++            "layer=%d ar_ln_fn=%s residual_mode=%s | attn_tp=%d attn_dp=%d tp=%d | "
++            "modes(attn=%s mlp=%s mid_res=%s out=%s) | mode=%s | K=%d attn_split=%d tag=%s"
++            % (
++                layer.layer_id,
++                getattr(base, "__name__", type(base).__name__),
++                str(kw.get("residual_input_mode")),
++                ctx.attn_tp_size,
++                ctx.attn_dp_size,
++                ctx.tp_size,
++                str(layer.layer_scatter_modes.attn_mode),
++                str(layer.layer_scatter_modes.mlp_mode),
++                str(layer.layer_scatter_modes.middle_residual_mode),
++                str(layer.layer_scatter_modes.layer_output_mode),
++                str(getattr(forward_batch, "forward_mode", None)),
++                F["K"],
++                F["split"],
++                _metainfer_tag(),
++            ),
++        )
++    except Exception as _e:
++        _metainfer_once("SITE_FAIL", "err=%s: %s" % (type(_e).__name__, str(_e)[:160]))
++
++
++def _metainfer_reject(reason, **kv):
++    _metainfer_once(
++        "ATTN_SPLIT rejected[%s]: %s" % (_metainfer_tag(), reason),
++        " ".join("%s=%r" % (k, v) for k, v in kv.items()),
++    )
++
++
++def _metainfer_attn_split_can(layer, hidden_states, residual, forward_batch):
++    """注意力 AR 行切片的前置条件；返回 (ok, reason, kv)。任一不满足即逐字回退。"""
++    F = _metainfer_flags()
++    if not F["split"]:
++        return False, "attn_split_off", {}
++    if F["K"] <= 1:
++        return False, "chunk_off", {}
++    import torch as _t
++
++    if _t.cuda.is_current_stream_capturing():
++        return False, "capturing", {}
++    fm = getattr(forward_batch, "forward_mode", None)
++    if fm is None or not fm.is_extend():
++        return False, "not_extend", {"mode": str(fm)}
++    if getattr(forward_batch, "can_run_tbo", False):
++        return False, "tbo", {}
++    if not (
++        isinstance(hidden_states, _t.Tensor)
++        and hidden_states.dim() == 2
++        and hidden_states.shape[-1] == _METAINFER_CHUNK_HIDDEN
++    ):
++        return False, "hidden_shape", {"shape": tuple(getattr(hidden_states, "shape", ()))}
++    if not (
++        isinstance(residual, _t.Tensor)
++        and residual.dim() == 2
++        and residual.shape[-1] == _METAINFER_CHUNK_HIDDEN
++    ):
++        return False, "residual_shape", {"shape": tuple(getattr(residual, "shape", ()))}
++    n = int(hidden_states.shape[0])
++    step = (n // F["K"]) // 256 * 256
++    if step < _METAINFER_CHUNK_MIN:
++        return False, "rows_too_few", {"rows": n, "step": step, "min": _METAINFER_CHUNK_MIN}
++    try:
++        from sglang.srt.layers.communicator import (
++            CommunicateWithAllReduceAndLayerNormFn as _ARLN,
++            ScatterMode,
++            apply_aiter_all_reduce_fusion,
++            apply_flashinfer_allreduce_fusion,
++            get_attn_tp_context,
++        )
++
++        comm = layer.layer_communicator
++        fn = comm._communicate_with_all_reduce_and_layer_norm_fn
++        base = getattr(fn, "func", fn)
++        if base is not _ARLN._gather_hidden_states_and_residual:
++            return False, "fn_not_gather", {
++                "fn": getattr(base, "__name__", type(base).__name__)
++            }
++        kw = getattr(fn, "keywords", {}) or {}
++        if kw.get("residual_input_mode") != ScatterMode.TP_ATTN_FULL:
++            return False, "residual_mode", {"mode": str(kw.get("residual_input_mode"))}
++        ctx = getattr(comm, "_context", None)
++        if ctx is None or ctx.attn_dp_size != 1:
++            return False, "attn_dp_size", {"v": getattr(ctx, "attn_dp_size", None)}
++        if ctx.attn_tp_size <= 1:
++            return False, "attn_tp_size", {"v": ctx.attn_tp_size}
++        if get_attn_tp_context().input_scattered:
++            return False, "input_scattered", {}
++        if apply_aiter_all_reduce_fusion(hidden_states) or apply_flashinfer_allreduce_fusion(n):
++            # 这两条会把 AR 与 LN 融进一个内核（sm90/sm100 或 AMD）：本机 sm120 上恒为 False，
++            # 一旦为真说明语义变了，直接回退，不能按"AR 然后 LN"来切。
++            return False, "ar_ln_fusion", {}
++    except Exception as _e:
++        return False, "probe_exc", {"err": "%s: %s" % (type(_e).__name__, str(_e)[:140])}
++    return True, "", {}
++
++
++def _metainfer_attn_ar_fn(forward_batch):
++    """站点 else 分支里那个 AR 函数（与 communicator 里的选择条件逐条对齐）。"""
++    from sglang.srt.distributed.communication_op import (
++        attention_tensor_model_parallel_all_reduce as _ar_all,
++        attention_tensor_model_parallel_quant_all_reduce as _ar_quant,
++    )
++
++    q = False
++    try:
++        from sglang.srt.runtime_context import get_exec
++
++        q = (
++            not forward_batch.forward_mode.is_decode_or_idle()
++            and get_exec().comm.enable_quant_communications
++        )
++    except Exception:
++        q = False
++    return (_ar_quant, "quant") if q else (_ar_all, "bf16")
++
++
++# ---------------------------------------------------------------- 锚点 D 的实现
++def _metainfer_prepare_mlp_dispatch(layer, hidden_states, residual, forward_batch):
++    """注意力后置 AR：按行切 K 片、**全部串行放同一条侧流**、逐片记 event。
++
++    ⚠️ 返回的是**占位值**（本层 attention 的原始输出，未 AR、未 LN）：真正的 LN 由消费点
++    （`_metainfer_settle_attn` 或分块循环）**逐块**做，块 i 只等第 i 片 —— 这样 ARa1..K-1 才真正
++    与"块 0 的 LN+MoE 算力"并发，而不是像 v3 那样把整个注意力 AR 暴露在主流上。
++    """
++    layer._metainfer_attn_chunks = None
++    _metainfer_site_log(layer, forward_batch)
++    ok, why, kv = _metainfer_attn_split_can(layer, hidden_states, residual, forward_batch)
++    if not ok:
++        _metainfer_reject(why, **kv)
++        return layer.layer_communicator.prepare_mlp(hidden_states, residual, forward_batch)
++    import torch as _t
++
++    n = int(hidden_states.shape[0])
++    k = _metainfer_flags()["K"]
++    step = (n // k) // 256 * 256
++    side = _metainfer_side_stream()
++    cur = _t.cuda.current_stream()
++    side.wait_stream(cur)
++    fn, fname = _metainfer_attn_ar_fn(forward_batch)
++    ti = _metainfer_tinfo(layer)
++    outs, evs = [], []
++    for i in range(k):
++        s = i * step
++        e = n if i == k - 1 else (i + 1) * step
++        with _t.cuda.stream(side):
++            _e0 = _metainfer_ev(ti, side)
++            o_i = fn(hidden_states[s:e])
++            _metainfer_span(ti, "ar2", side, _e0)
++        ev = _t.cuda.Event()
++        ev.record(side)
++        outs.append(o_i)
++        evs.append(ev)
++    layer._metainfer_attn_chunks = {
++        "outs": outs,
++        "evs": evs,
++        "residual": residual,
++        "k": k,
++        "step": step,
++        "n": n,
++    }
++    global _METAINFER_NEEDS_JOIN
++    _METAINFER_NEEDS_JOIN = True
++    _metainfer_once(
++        "ATTN_SPLIT active[%s]" % _metainfer_tag(),
++        "layer=%d K=%d rows=%d 每片=%d 行(%.1f MB) AR=%s"
++        % (layer.layer_id, k, n, step, step * _METAINFER_CHUNK_HIDDEN * 2 / 1e6, fname),
++    )
++    return hidden_states, residual
++
++
++def _metainfer_settle_attn(layer, hidden_states, residual, keep_chunks):
++    """把挂着的注意力 AR 切片收尾（逐片等待 + 逐片 LN）。
++
++    keep_chunks=True：原样返回占位值，留给分块循环逐块收尾（这是流水线路径）。
++    """
++    st = getattr(layer, "_metainfer_attn_chunks", None)
++    if st is None or keep_chunks:
++        return hidden_states, residual
++    layer._metainfer_attn_chunks = None
++    import torch as _t
++
++    cur = _t.cuda.current_stream()
++    hs, rs = [], []
++    for i, o_i in enumerate(st["outs"]):
++        s = i * st["step"]
++        e = st["n"] if i == st["k"] - 1 else (i + 1) * st["step"]
++        cur.wait_event(st["evs"][i])
++        h_i, r_i = layer.layer_communicator.post_attention_layernorm(
++            o_i, st["residual"][s:e]
++        )
++        hs.append(h_i)
++        rs.append(r_i)
++    h = _t.cat(hs, 0) if len(hs) > 1 else hs[0]
++    r = _t.cat(rs, 0) if len(rs) > 1 else rs[0]
++    return h, r
++
++
++def _metainfer_moe_diag(reason, **kv):
++    if _metainfer_flags()["timing"]:
++        _metainfer_once("MOE_DIAG " + reason, " ".join("%s=%r" % (k, v) for k, v in kv.items()))
++
++
++def _metainfer_chunk_can(layer, hidden_states, forward_batch):
++    """MoE 行分块的前置条件；任一不满足即逐字回退。"""
++    import torch as _t
++
++    if _metainfer_flags()["K"] <= 1:
++        return False
++    try:
++        if not isinstance(hidden_states, _t.Tensor) or hidden_states.dim() != 2:
++            return False
++        if hidden_states.shape[-1] != _METAINFER_CHUNK_HIDDEN:
++            return False
++        if _t.cuda.is_current_stream_capturing():
++            return False
++        if not forward_batch.forward_mode.is_extend():
++            return False
++        if getattr(forward_batch, "can_run_tbo", False):
++            return False
++        n = int(hidden_states.shape[0])
++        step = (n // _metainfer_flags()["K"]) // 256 * 256
++        if step < _METAINFER_CHUNK_MIN:
++            return False
++        if getattr(layer.mlp, "alt_stream", None) is None:
++            return False
++        from sglang.srt.layers.moe.utils import should_skip_post_experts_all_reduce
++
++        if should_skip_post_experts_all_reduce(is_tp_path=True):
++            return False
++        from sglang.srt.layers.communicator import CommunicateSummableTensorPairFn
++
++        if (
++            getattr(layer.layer_communicator, "_communicate_summable_tensor_pair_fn", None)
++            is not CommunicateSummableTensorPairFn._trivial
++        ):
++            return False
++        return True
++    except Exception:
++        import traceback as _tb
++
++        _metainfer_once("CHUNK_GUARD_FAIL", _tb.format_exc().replace(chr(10), " | ")[:400])
++        return False
++
++
++def _metainfer_ar_dispatch(hidden):
++    """MoE 后置 AR 的调度：放到侧流上（调用方负责 join）。返回 None = 交回原路径。"""
++    global _METAINFER_NEEDS_JOIN
++    import torch as _t
++
++    hd = _metainfer_holder[0]
++    stream = getattr(hd, "_metainfer_ar_stream", None) if hd is not None else None
++    if stream is None:
++        return None
++    if not (
++        isinstance(hidden, _t.Tensor)
++        and hidden.dim() == 2
++        and hidden.shape[-1] == _METAINFER_CHUNK_HIDDEN
++    ):
++        return None
++    if int(hidden.shape[0]) < _METAINFER_CHUNK_MIN:
++        # 低于 int8 内核的 16 MB 门限会掉到 NCCL bf16 路径（该路径用哪条流未验证）⇒ 不做。
++        _metainfer_moe_diag("ar_too_small", rows=int(hidden.shape[0]))
++        return None
++    side = _metainfer_side_stream()
++    cur = _t.cuda.current_stream()
++    side.wait_stream(cur)
++    from sglang.srt.distributed.communication_op import (
++        tensor_model_parallel_all_reduce,
++    )
++
++    with _t.cuda.stream(side):
++        out = tensor_model_parallel_all_reduce(hidden)
++    _METAINFER_NEEDS_JOIN = True
++    return out
++
++
++def _metainfer_chunk_fb(forward_batch, rows, total):
++    """浅拷贝 forward_batch，并把 num_token_non_padded 改成这一块的行数。
++
++    `forward_batch_info.py:556` 写明它是"本次调用实际参与计算的 token 数"；按块调用时必须改成
++    块行数，否则后端按整批处理块张量（实测代价：prefill 首位 logprob −0.0008 → −4.51）。
++    """
++    import copy as _copy
++
++    try:
++        fb = _copy.copy(forward_batch)
++        base = getattr(forward_batch, "num_token_non_padded", None)
++        if base is None:
++            return fb
++        key = (rows, total, id(base))
++        val = _METAINFER_NNTP_CACHE.get(key)
++        if val is None:
++            if hasattr(base, "clone"):
++                val = base.clone()
++                val.fill_(rows)
++            else:
++                val = rows
++            _METAINFER_NNTP_CACHE[key] = val
++        fb.num_token_non_padded = val
++        return fb
++    except Exception:
++        return forward_batch
++
++
++def _metainfer_chunk_forward(layer, hidden_states, residual, forward_batch, gemm_alloc):
++    """K 块 MoE；块 i 的后置 AR 走侧流（块 i+1 的算力与它并发）；注意力 AR 的块 i 在此处等+LN。"""
++    global _METAINFER_NEEDS_JOIN
++    import torch as _t
++
++    _metainfer_holder[0] = layer.mlp
++    F = _metainfer_flags()
++    n = int(hidden_states.shape[0])
++    k = F["K"]
++    step = (n // k) // 256 * 256
++    side = _metainfer_side_stream()
++    cur = _t.cuda.current_stream()
++    ti = _metainfer_tinfo(layer)
++
++    st = getattr(layer, "_metainfer_attn_chunks", None)
++    use_attn_chunks = bool(st) and len(st["outs"]) == k and st["step"] == step
++    if st is not None and not use_attn_chunks:
++        # 模式在层中途被切换（例如 K 从 2 改成 1）⇒ 先把注意力切片收尾，再用收尾后的张量，
++        # 否则会拿"未 AR、未 LN"的占位值去算 MoE（静默算错）。
++        hidden_states, residual = _metainfer_settle_attn(layer, hidden_states, residual, False)
++        st = None
++    elif st is not None:
++        layer._metainfer_attn_chunks = None
++
++    outs, ress = [], []
++    side.wait_stream(cur)
++    for i in range(k):
++        s = i * step
++        e = n if i == k - 1 else (i + 1) * step
++        if use_attn_chunks:
++            # 块 i **只等第 i 片注意力 AR**（LN 逐行独立 ⇒ 切片安全）
++            cur.wait_event(st["evs"][i])
++            if i == 0 and ti is not None:
++                ti["wait0"] = _metainfer_ev(ti, cur)
++            _h_i, _r_i = layer.layer_communicator.post_attention_layernorm(
++                st["outs"][i], st["residual"][s:e]
++            )
++        else:
++            _h_i = hidden_states[s:e]
++            _r_i = residual[s:e] if residual is not None else None
++        layer.mlp._metainfer_ar_stream = side if F["ar_side"] else None
++        _m0 = _metainfer_ev(ti, cur)
++        try:
++            outs.append(
++                layer.mlp(
++                    _h_i,
++                    _metainfer_chunk_fb(forward_batch, e - s, n),
++                    None,  # 不复用整批尺寸的 zero_allocator（池按整批分配）
++                )
++            )
++        finally:
++            layer.mlp._metainfer_ar_stream = None
++        _metainfer_span(ti, "main", cur, _m0)
++        if _r_i is not None:
++            ress.append(_r_i)
++    # 注意力 AR 已全部被上面的 LN 消费；这里 join 的是 MoE 各块的后置 AR，
++    # 消费者是**下一层的输入 LN**（锚点 C）/ 最后一层之后的最终 norm（锚点 F）。
++    cur.wait_stream(side)
++
++    if ti is not None:
++        ev1 = _t.cuda.Event(enable_timing=True)
++        ev1.record(cur)
++        _t.cuda.synchronize()
++        setattr(layer, "_metainfer_tinfo", None)
++        seg = ti["ev0"].elapsed_time(ev1)
++        tm = [a.elapsed_time(b) for a, b in ti.get("main", [])]
++        ta = [a.elapsed_time(b) for a, b in ti.get("ar", [])]
++        t2 = [a.elapsed_time(b) for a, b in ti.get("ar2", [])]
++        sm, sa, s2 = sum(tm), sum(ta), sum(t2)
++        w0 = ti["ev0"].elapsed_time(ti["wait0"]) if ti.get("wait0") is not None else -1.0
++        _metainfer_once(
++            "TIMING %s L%d" % (ti.get("tag", "?"), layer.layer_id),
++            "layer=%d K=%d rows=%d split=%s | 段=%.3f ms | main=%s(Σ%.3f) | MoE_AR=%s(Σ%.3f) | "
++            "attn_AR=%s(Σ%.3f) | 首片等待暴露=%.3f ms | hidden=%.3f ms (%.0f%% of AR)"
++            % (
++                layer.layer_id,
++                k,
++                n,
++                use_attn_chunks,
++                seg,
++                " ".join("%.3f" % x for x in tm),
++                sm,
++                " ".join("%.3f" % x for x in ta),
++                sa,
++                " ".join("%.3f" % x for x in t2),
++                s2,
++                w0,
++                sm + sa + s2 - seg,
++                100.0 * (sm + sa + s2 - seg) / (sa + s2) if (sa + s2) > 0 else 0.0,
++            ),
++        )
++
++    out_h = _t.cat(outs, dim=0) if len(outs) > 1 else outs[0]
++    out_r = None
++    if residual is not None:
++        out_r = _t.cat(ress, dim=0) if len(ress) > 1 else ress[0]
++    return out_h, out_r

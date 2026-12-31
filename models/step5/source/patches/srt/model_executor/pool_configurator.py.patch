@@ -1,0 +1,15 @@
+--- a/srt/model_executor/pool_configurator.py
++++ b/srt/model_executor/pool_configurator.py
+@@ -1891,6 +1891,12 @@
+ def create_memory_pool_configurator(
+     kvc: KVCacheConfigurator,
+ ) -> MemoryPoolConfigurator:
++    from mi_runtime import MODEL
++    if MODEL == "step5":
++        from sglang.srt.configs.step5 import get_step5_text_config
++        if get_step5_text_config(kvc.model_config.hf_config) is not None:
++            from sglang.srt.model_executor.step5_pool_configurator import Step5PoolConfigurator
++            return Step5PoolConfigurator(kvc)
+     if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
+         if kvc.model_config.mla_layer_ids:
+             from sglang.srt.mem_cache.ernie55_memory_pool import (

@@ -1,0 +1,14 @@
+--- a/srt/layers/quantization/modelopt_quant.py
++++ b/srt/layers/quantization/modelopt_quant.py
+@@ -3152,6 +3152,11 @@
+                 )
+                 if layer._cutedsl_wrapper is not None:
+                     refresh_cutedsl_standard_scales_for_weight_update(layer)
++            from mi_runtime import MODEL, ROLE
++            if (MODEL == "step5" and ROLE == "decode" and self.enable_flashinfer_cutlass_moe
++                    and layer.w13_weight.shape == (52, 3072, 2048)):
++                from sglang.srt.models import stream_moe
++                stream_moe.prepare(layer)
+ 
+     @property
+     def load_up_proj_weight_first(self) -> bool:

@@ -1,0 +1,125 @@
+--- a/sglang/srt/models/glm_loop.py
++++ b/sglang/srt/models/glm_loop.py
+@@ -37,6 +37,7 @@
+     GlmLoopTextConfig,
+     normalize_glm_loop_weight_name,
+     resolve_glm_loop_layout,
++    resolve_glm_loop_pipeline_cuts,
+ )
+ from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+@@ -55,6 +56,9 @@
+     Glm5NextDecoderLayer,
+     Glm5NextForConditionalGeneration,
+     Glm5NextModel,
++)
++from sglang.srt.models.glm54_online_fp8 import (
++    validate_model as validate_online_fp8_model,
+ )
+ from sglang.srt.runtime_context import get_parallel, get_platform
+ 
+@@ -588,6 +592,16 @@
+                 _mirror_changed_attributes(
+                     dst.quant_method, src.quant_method, method_state
+                 )
++                # CUTLASS derives these scale aliases after loading. Bind them
++                # explicitly after the generic mirror: later-cycle slots otherwise
++                # keep their pre-created None attributes in the GLM Loop image.
++                for derived_name in (
++                    "w13_blockscale_swizzled",
++                    "w2_blockscale_swizzled",
++                ):
++                    derived_value = getattr(src, derived_name, None)
++                    if derived_value is not None:
++                        setattr(dst, derived_name, derived_value)
+                 dispatcher = getattr(dst, "dispatcher", None)
+                 if dispatcher is not None:
+                     dispatcher.set_quant_config(src.dispatcher.quant_config)
+@@ -838,16 +852,17 @@
+         )
+ 
+     def pipeline_layer_range(self):
+-        if not get_parallel().pp_stage_tp_sizes:
++        parallel = get_parallel()
++        if not parallel.pp_stage_tp_sizes:
+             return None
+-        layout = self.loop_layout
+-        cuts = (
+-            0,
+-            layout.first_cycle_start,
+-            layout.first_coda_slot,
+-            layout.effective_layers,
+-        )
+-        stage = get_parallel().pp_rank
++        from sglang.srt.distributed.utils import get_pp_layer_partition
++
++        cuts = resolve_glm_loop_pipeline_cuts(
++            self.loop_layout,
++            parallel.pp_size,
++            get_pp_layer_partition(parallel.pp_size),
++        )
++        stage = parallel.pp_rank
+         return cuts[stage], cuts[stage + 1]
+ 
+     def receive_pipeline_input(self, proxy, forward_batch):
+@@ -939,13 +954,42 @@
+             attn = layer.self_attn
+             attn.loop_force_mla = True
+             attn.attn_mqa.loop_force_mla = True
++            dcp_attn = getattr(attn, "attn_mqa_for_dcp_decode", None)
++            if dcp_attn is not None:
++                dcp_attn.loop_force_mla = True
+             attn.loop_return_topk = cycle == 0
+             if cycle > 0:
+                 attn.attn_mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
+                 attn.attn_mqa.loop_window = self.config.loop_swa_window
+                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
++                if dcp_attn is not None:
++                    dcp_attn.loop_prefix_layer_id = layout.first_cycle_start + offset
++                    dcp_attn.loop_window = self.config.loop_swa_window
++                    dcp_attn.loop_current_bank = self.loop_state.current_bank
++        self._validate_dcp_loop_bindings()
+         if self._uses_index_share():
+             self._force_mla_on_every_slot()
++
++    def _validate_dcp_loop_bindings(self) -> None:
++        """The separate DCP RadixAttention must run the same two-bank loop path."""
++        layout = self.loop_layout
++        checked = 0
++        for slot, layer in enumerate(self.layers):
++            if not isinstance(layer, GlmLoopDecoderLayer):
++                continue
++            dcp_attn = getattr(layer.self_attn, "attn_mqa_for_dcp_decode", None)
++            if dcp_attn is None or not layout.is_loop_slot(slot):
++                continue
++            cycle = layout.cycle_index(slot)
++            assert dcp_attn.loop_force_mla
++            if cycle > 0:
++                offset = layout.loop_offset(slot)
++                assert dcp_attn.loop_prefix_layer_id == layout.first_cycle_start + offset
++                assert dcp_attn.loop_window == self.config.loop_swa_window
++                assert dcp_attn.loop_current_bank is self.loop_state.current_bank
++                checked += 1
++        if checked:
++            logger.info("Validated DCP dual-bank bindings on %d later-cycle slots", checked)
+ 
+     def _uses_index_share(self) -> bool:
+         """Whether a prelude, cycle-0 or coda slot reuses an anchor's Top-K.
+@@ -970,6 +1014,9 @@
+             if isinstance(layer, GlmLoopDecoderLayer):
+                 layer.self_attn.loop_force_mla = True
+                 layer.self_attn.attn_mqa.loop_force_mla = True
++                dcp_attn = getattr(layer.self_attn, "attn_mqa_for_dcp_decode", None)
++                if dcp_attn is not None:
++                    dcp_attn.loop_force_mla = True
+ 
+     def forward(
+         self,
+@@ -1067,6 +1114,7 @@
+                 is_nextn=False, weight_names=self._mla_weight_names
+             )
+         self.model.shared_slots.rebind()
++        validate_online_fp8_model(self.model)
+ 
+     def load_weights(
+         self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn: bool = False

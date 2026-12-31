@@ -1,0 +1,64 @@
+--- a/sglang/srt/distributed/device_communicators/pynccl.py
++++ b/sglang/srt/distributed/device_communicators/pynccl.py
+@@ -26,7 +26,15 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++# METAINFER_INT8_ALL_REDUCE_MIN_MIB sets the threshold for in-place SUM.
++# Smaller payloads stay on the NCCL path to avoid quantization and
++# synchronization overhead. Tune the threshold for the target workload
++# and interconnect.
++import os as _os
+ 
++_METAINFER_MIN_BYTES = int(_os.environ.get("METAINFER_INT8_ALL_REDUCE_MIN_MIB", "16")) * 1024 * 1024
++
++
+ class PyNcclCommunicator:
+     def __init__(
+         self,
+@@ -150,6 +158,14 @@
+     def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
+         if self.disabled:
+             return
++        # METAINFER_INPLACE_PYNC_HOOK: int8 quantized 2-stage AR for prefill-sized payloads.
++        # The kernel returns a fresh tensor, so copy back to keep the in-place contract.
++        # Size gate first: decode-sized ARs must not pay for the capture query.
++        if op == ReduceOp.SUM and tensor.numel() * tensor.element_size() >= _METAINFER_MIN_BYTES:
++            _out = self._metainfer_try_quant(tensor)
++            if _out is not None:
++                tensor.copy_(_out)
++                return
+         # nccl communicator created on a specific device
+         # will only work on tensors on the same device
+         # otherwise it will cause "illegal memory access"
+@@ -168,6 +184,18 @@
+             cudaStream_t(stream.cuda_stream),
+         )
+ 
++    def _metainfer_try_quant(self, in_tensor: torch.Tensor):
++        # METAINFER_PYNC_HOOK: int8 quantized 2-stage AR for prefill-sized payloads.
++        try:
++            from .custom_all_reduce import int8_all_reduce_global
++
++            return int8_all_reduce_global(in_tensor)
++        except Exception as e:  # noqa: BLE001
++            import logging
++
++            logging.getLogger(__name__).error("MetaInfer pynccl hook failed: %r" % (e,))
++            return None
++
+     def outplace_all_reduce(
+         self,
+         in_tensor: torch.Tensor,
+@@ -176,6 +204,11 @@
+     ) -> Optional[torch.Tensor]:
+         if self.disabled:
+             return None
++        # METAINFER_PYNC_HOOK
++        if out_tensor is None and op == ReduceOp.SUM:
++            _out = self._metainfer_try_quant(in_tensor)
++            if _out is not None:
++                return _out
+         assert in_tensor.device == self.device, (
+             f"this nccl communicator is created to work on {self.device}, "
+             f"but the input tensor is on {in_tensor.device}"

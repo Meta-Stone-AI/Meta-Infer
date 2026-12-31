@@ -1,0 +1,23 @@
+--- a/forward_context.py
++++ b/forward_context.py
+@@ -50,6 +50,20 @@
+     tbo_parent_token_range: Optional[tuple[int, int]] = None
+     # This DP rank's first parent row when the child's MoE sees gathered rows.
+     tbo_parent_dp_offset: Optional[int] = None
++    draft_last_select_index: Optional[torch.Tensor] = None
++    draft_top1_only: str = ''
++    # Padded request count, not token count. Zero outside eligible draft graphs.
++    draft_graph_rows: int = 0
++
++
++def draft_graph_rows(size, buckets):
++    """Only captured request counts within the scheduler limit are eligible."""
++    if size <= 0 or size not in buckets:
++        return 0
++    from sglang.srt.runtime_context import get_schedule
++
++    limit = get_schedule().max_running_requests
++    return size if limit is None or size <= limit else 0
+ 
+ 
+ _current: Optional[ForwardContext] = None

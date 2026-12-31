@@ -1,0 +1,312 @@
+--- a/kernels/ops/attention/flash_mla_sm120.py
++++ b/kernels/ops/attention/flash_mla_sm120.py
+@@ -12,6 +12,7 @@
+ stride (nope_dim + rope_dim*2) per token, and scales are stored in a
+ separate region at the end of each page.
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ import math
+@@ -226,6 +227,17 @@
+     extra_indices,
+     extra_topk_length,
+ ):
++    if not _mi_hy4:
++        import os as _os
++        if _os.environ.get("METAINFER_GLM53_ENABLE_SPARSE_MLA_PREFILL", "0") == "1":
++            try:
++                from sglang.kernels.ops.attention.sparse_mla_prefill_sm120 import sparse_mla_paged_attention as _local_prefill
++                _r = _local_prefill(q, k_cache, indices, topk_length, attn_sink, head_dim_v,
++                         softmax_scale, extra_k_cache, extra_indices, extra_topk_length)
++                if _r is not None:
++                    return _r
++            except Exception as _e:
++                print("[sparse_mla_prefill] fallback to flashinfer: %r" % (_e,), flush=True)
+     from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
+ 
+     q2 = q.squeeze(1) if q.ndim == 4 else q
+@@ -677,79 +689,213 @@
+     return (output.unsqueeze(1), None)
+ 
+ 
+-def _validate_flashinfer_sparse_mla_backend(
+-    *,
+-    model_arch: str,
+-    device_sm_major: int,
+-    kv_cache_dtype: torch.dtype,
+-    prefill_impl: str,
+-    decode_impl: str,
+-) -> bool:
+-    selected = {prefill_impl, decode_impl}
+-    uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
+-    is_glm_sm12_fp8 = (
+-        model_arch in _GLM_DSA_MODEL_ARCHS
+-        and device_sm_major == 12
+-        and kv_cache_dtype == torch.float8_e4m3fn
+-        and not _is_hip
+-    )
+-    if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
+-        raise ValueError(
+-            "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
+-            "on NVIDIA SM120/SM121; "
+-            f"got model_arch={model_arch!r}, sm_major={device_sm_major}, "
+-            f"kv_cache_dtype={kv_cache_dtype}, prefill_impl={prefill_impl!r}, "
+-            f"decode_impl={decode_impl!r}."
++if _mi_hy4:
++    def _validate_flashinfer_sparse_mla_backend(
++        *,
++        model_arch: str,
++        device_sm_major: int,
++        kv_cache_dtype: torch.dtype,
++        prefill_impl: str,
++        decode_impl: str,
++    ) -> bool:
++        selected = {prefill_impl, decode_impl}
++        uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
++        is_glm_sm12_fp8 = (
++            model_arch in _GLM_DSA_MODEL_ARCHS
++            and device_sm_major == 12
++            and kv_cache_dtype == torch.float8_e4m3fn
++            and not _is_hip
+         )
+-    if is_glm_sm12_fp8:
+-        # flashinfer_sparse_mla stays the auto-selected default on this
+-        # platform; triton_sparse_mla is a validated alternative prefill
+-        # implementation that the user may select explicitly.
+-        unsupported = selected - {"flashinfer_sparse_mla", "triton_sparse_mla"}
+-        if unsupported:
++        if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
+             raise ValueError(
+-                "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
+-                "only flashinfer_sparse_mla (default) or triton_sparse_mla "
+-                f"(prefill), but got {sorted(unsupported)}."
++                "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
++                "on NVIDIA SM120/SM121; "
++                f"got model_arch={model_arch!r}, sm_major={device_sm_major}, "
++                f"kv_cache_dtype={kv_cache_dtype}, prefill_impl={prefill_impl!r}, "
++                f"decode_impl={decode_impl!r}."
+             )
+-    return uses_flashinfer_sparse_mla
++        if is_glm_sm12_fp8:
++            # flashinfer_sparse_mla stays the auto-selected default on this
++            # platform; triton_sparse_mla is a validated alternative prefill
++            # implementation that the user may select explicitly.
++            unsupported = selected - {"flashinfer_sparse_mla", "triton_sparse_mla"}
++            if unsupported:
++                raise ValueError(
++                    "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
++                    "only flashinfer_sparse_mla (default) or triton_sparse_mla "
++                    f"(prefill), but got {sorted(unsupported)}."
++                )
++        return uses_flashinfer_sparse_mla
++else:
++    def _validate_flashinfer_sparse_mla_backend(
++        *,
++        model_arch: str,
++        device_sm_major: int,
++        kv_cache_dtype: torch.dtype,
++        prefill_impl: str,
++        decode_impl: str,
++    ) -> bool:
++        selected = {prefill_impl, decode_impl}
++        uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
++        is_glm_sm12_fp8 = (
++            model_arch in _GLM_DSA_MODEL_ARCHS
++            and device_sm_major == 12
++            and kv_cache_dtype in (torch.float8_e4m3fn, torch.uint8)
++            and not _is_hip
++        )
++        if kv_cache_dtype == torch.uint8 and selected != {"flashinfer_sparse_mla"}:
++            raise ValueError("packed GLM FP4 requires flashinfer_sparse_mla for both phases")
++        if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
++            raise ValueError(
++                "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
++                "on NVIDIA SM120/SM121; "
++                f"got model_arch={model_arch!r}, sm_major={device_sm_major}, "
++                f"kv_cache_dtype={kv_cache_dtype}, prefill_impl={prefill_impl!r}, "
++                f"decode_impl={decode_impl!r}."
++            )
++        if is_glm_sm12_fp8:
++            # flashinfer_sparse_mla stays the auto-selected default on this
++            # platform; triton_sparse_mla is a validated alternative prefill
++            # implementation that the user may select explicitly.
++            unsupported = selected - {"flashinfer_sparse_mla", "triton_sparse_mla"}
++            if unsupported:
++                raise ValueError(
++                    "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
++                    "only flashinfer_sparse_mla (default) or triton_sparse_mla "
++                    f"(prefill), but got {sorted(unsupported)}."
++                )
++        return uses_flashinfer_sparse_mla
+ 
+ 
+-def flashinfer_sparse_mla_forward(
+-    q: torch.Tensor,
+-    kv_cache: torch.Tensor,
+-    indices: torch.Tensor,
+-    seq_lens: torch.Tensor,
+-    workspace_buffer: torch.Tensor,
+-    *,
+-    page_size: int,
+-    kv_cache_dim: int,
+-    qk_nope_head_dim: int,
+-    kv_lora_rank: int,
+-    qk_rope_head_dim: int,
+-    sm_scale: float,
+-    skip_softmax_threshold_scale_factor: float | None,
+-) -> torch.Tensor:
+-    """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
+-    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
++if _mi_hy4:
++    def flashinfer_sparse_mla_forward(
++        q: torch.Tensor,
++        kv_cache: torch.Tensor,
++        indices: torch.Tensor,
++        seq_lens: torch.Tensor,
++        workspace_buffer: torch.Tensor,
++        *,
++        page_size: int,
++        kv_cache_dim: int,
++        qk_nope_head_dim: int,
++        kv_lora_rank: int,
++        qk_rope_head_dim: int,
++        sm_scale: float,
++        skip_softmax_threshold_scale_factor: float | None,
++    ) -> torch.Tensor:
++        """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
++        from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+ 
+-    topk = indices.shape[1]
+-    result = trtllm_batch_decode_with_kv_cache_mla(
+-        query=q.unsqueeze(1),
+-        kv_cache=kv_cache.view(torch.uint8)
+-        .view(-1, page_size, kv_cache_dim)
+-        .unsqueeze(1),
+-        workspace_buffer=workspace_buffer,
+-        qk_nope_head_dim=qk_nope_head_dim,
+-        kv_lora_rank=kv_lora_rank,
+-        qk_rope_head_dim=qk_rope_head_dim,
+-        block_tables=indices.unsqueeze(1),
+-        seq_lens=seq_lens,
+-        max_seq_len=topk,
+-        sparse_mla_top_k=topk,
+-        bmm1_scale=float(sm_scale),
+-        bmm2_scale=1.0,
+-        kv_scale_format="arbitrary_fp32",
+-        skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+-    )
+-    return result.squeeze(1)
++        topk = indices.shape[1]
++        result = trtllm_batch_decode_with_kv_cache_mla(
++            query=q.unsqueeze(1),
++            kv_cache=kv_cache.view(torch.uint8)
++            .view(-1, page_size, kv_cache_dim)
++            .unsqueeze(1),
++            workspace_buffer=workspace_buffer,
++            qk_nope_head_dim=qk_nope_head_dim,
++            kv_lora_rank=kv_lora_rank,
++            qk_rope_head_dim=qk_rope_head_dim,
++            block_tables=indices.unsqueeze(1),
++            seq_lens=seq_lens,
++            max_seq_len=topk,
++            sparse_mla_top_k=topk,
++            bmm1_scale=float(sm_scale),
++            bmm2_scale=1.0,
++            kv_scale_format="arbitrary_fp32",
++            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
++        )
++        return result.squeeze(1)
++else:
++    def flashinfer_sparse_mla_forward(
++        q: torch.Tensor,
++        kv_cache: torch.Tensor,
++        indices: torch.Tensor,
++        seq_lens: torch.Tensor,
++        workspace_buffer: torch.Tensor,
++        *,
++        page_size: int,
++        kv_cache_dim: int,
++        qk_nope_head_dim: int,
++        kv_lora_rank: int,
++        qk_rope_head_dim: int,
++        sm_scale: float,
++        skip_softmax_threshold_scale_factor: float | None,
++        return_lse: bool = False,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
++        import os as _os
++        if not return_lse and _os.environ.get("METAINFER_GLM53_ENABLE_SPARSE_MLA_PREFILL", "0") == "1":
++            try:
++                from sglang.kernels.ops.attention.sparse_mla_prefill_sm120 import sparse_mla_prefill as _local_prefill
++                _r = _local_prefill(q=q, kv_cache=kv_cache, indices=indices, seq_lens=seq_lens,
++                         page_size=page_size, kv_cache_dim=kv_cache_dim,
++                         qk_nope_head_dim=qk_nope_head_dim, kv_lora_rank=kv_lora_rank,
++                         qk_rope_head_dim=qk_rope_head_dim, sm_scale=sm_scale,
++                         skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor)
++                if _r is not None:
++                    return _r
++            except Exception as _e:
++                print("[sparse_mla_prefill-B] fallback to flashinfer: %r" % (_e,), flush=True)
++        from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
++
++        topk = indices.shape[1]
++        # Speculative decode flattens q to (bs * q_len_per_req, H, D) while
++        # seq_lens stays per-request (bs,). FlashInfer derives batch_size from
++        # query.shape[0], so a flat query with q_len>1 fails its shape check
++        # ("must be shaped (bs,), (flat,), or (bs, q_len)"). Reshape to
++        # (bs, q_len, H, D) so the kernel sees batch_size=bs - which also makes
++        # the (bs,) seq_lens hit the same None-normalization branch the plain
++        # decode path always takes.
++        bs = seq_lens.numel() if seq_lens.dim() >= 1 else 1
++        if bs > 0 and q.shape[0] == bs:
++            # Plain decode: one token per request.
++            query_arg = q.unsqueeze(1)
++            block_tables_arg = indices.unsqueeze(1)
++        elif bs > 0 and q.shape[0] > bs and q.shape[0] % bs == 0:
++            # Speculative decode: uniform q_len tokens per request.
++            q_len = q.shape[0] // bs
++            query_arg = q.view(bs, q_len, q.shape[1], q.shape[2])
++            block_tables_arg = indices.view(bs, q_len, topk)
++        else:
++            # EAGLE mixed draft batches (decode rows + draft-extend rows for a
++            # request that arrived mid-cycle): q rows are per-token with a
++            # non-uniform per-request split. FlashInfer's normalizer discards
++            # per-request seq_lens anyway (the (bs,) branch returns None - the
++            # kernel is block-table driven), so pass None explicitly and keep
++            # one row per token.
++            query_arg = q.unsqueeze(1)
++            block_tables_arg = indices.unsqueeze(1)
++            seq_lens = None
++        lse_kwargs = {}
++        if return_lse:
++            # DSA's existing MLA DCP merger consumes base-2 LSE.
++            lse_kwargs = dict(return_lse=True, return_lse_base="base2")
++            # SM120 consumes active top-k lengths through per-token seq_lens.
++            seq_lens = seq_lens.reshape(query_arg.shape[0], query_arg.shape[1])
++        result = trtllm_batch_decode_with_kv_cache_mla(
++            query=query_arg,
++            kv_cache=kv_cache.view(torch.uint8)
++            .view(-1, page_size, kv_cache_dim)
++            .unsqueeze(1),
++            workspace_buffer=workspace_buffer,
++            qk_nope_head_dim=qk_nope_head_dim,
++            kv_lora_rank=kv_lora_rank,
++            qk_rope_head_dim=qk_rope_head_dim,
++            block_tables=block_tables_arg,
++            seq_lens=seq_lens,
++            max_seq_len=topk,
++            sparse_mla_top_k=topk,
++            bmm1_scale=float(sm_scale),
++            bmm2_scale=1.0,
++            kv_scale_format="arbitrary_fp32",
++            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
++            **lse_kwargs,
++        )
++        if return_lse:
++            out, lse = result
++            out = out.reshape(-1, q.shape[-2], kv_lora_rank)
++            return out, lse.reshape(out.shape[0], out.shape[1])
++        if query_arg.dim() == 4 and query_arg.shape[1] > 1:
++            return result.reshape(-1, result.shape[-2], result.shape[-1])
++        return result.squeeze(1)

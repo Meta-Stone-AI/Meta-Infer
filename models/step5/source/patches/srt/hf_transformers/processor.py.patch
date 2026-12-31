@@ -1,0 +1,15 @@
+--- a/srt/hf_transformers/processor.py
++++ b/srt/hf_transformers/processor.py
+@@ -443,6 +443,12 @@
+             processor.tokenizer = tokenizer
+ 
+     _install_tokenizer_warnings_filter(tokenizer)
++    from mi_runtime import MODEL as _mi_model
++    if _mi_model == "step5":
++        # Step5 declares LlamaTokenizerFast but uses a ByteLevel tokenizer.
++        # AutoProcessor bypasses the text-only loader on the serving path.
++        from sglang.srt.hf_transformers.tokenizer import _fix_v5_tokenizer_components
++        _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
+     _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision)
+ 
+     if tokenizer.chat_template is None:

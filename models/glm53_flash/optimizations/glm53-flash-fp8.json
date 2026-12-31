@@ -1,0 +1,110 @@
+{
+  "/opt/meta-infer/glm_flash/sm12x/b12x_shared_decode_hook.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/b12x_shared_decode_hook.py",
+      "method": "overlay",
+      "source_sha256": "fe3ecc42912c3ff97430eb6f0a8c7111b700d1fc6082b752307846a02a5914d5",
+      "base_sha256": null,
+      "output_sha256": "fe3ecc42912c3ff97430eb6f0a8c7111b700d1fc6082b752307846a02a5914d5"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/b12x_shared_mxfp4_op.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/b12x_shared_mxfp4_op.py",
+      "method": "overlay",
+      "source_sha256": "7d7bdcf5c85d4f23f61ec7757c293c96e475aaff28c0e2aa2e482b5fb9bd4951",
+      "base_sha256": null,
+      "output_sha256": "7d7bdcf5c85d4f23f61ec7757c293c96e475aaff28c0e2aa2e482b5fb9bd4951"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/pcie_complete_configs.json": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/pcie_complete_configs.json",
+      "method": "overlay",
+      "source_sha256": "4421aaa861c97af432578eb59870e7ee3fe6b59a4a929480b29ea613baeab883",
+      "base_sha256": null,
+      "output_sha256": "4421aaa861c97af432578eb59870e7ee3fe6b59a4a929480b29ea613baeab883"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/pcie_complete_hook.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/pcie_complete_hook.py",
+      "method": "overlay",
+      "source_sha256": "e7cb80a5f309902f5197f91af16e82f6e036b38840f55481e07d584277f0f4a6",
+      "base_sha256": null,
+      "output_sha256": "e7cb80a5f309902f5197f91af16e82f6e036b38840f55481e07d584277f0f4a6"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/sm12x_moe_op.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/sm12x_moe_op.py",
+      "method": "overlay",
+      "source_sha256": "53a944a5f9fe31a1a599a19340c6bf1349eb702d3b6caea04af7307b169533b2",
+      "base_sha256": null,
+      "output_sha256": "53a944a5f9fe31a1a599a19340c6bf1349eb702d3b6caea04af7307b169533b2"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/kda_owner_hook.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/kda_owner_hook.py",
+      "method": "overlay",
+      "source_sha256": "124acc0ea9f2d9cbdceeabb870261de1fdc999bc7f2033151780a54d135e9999",
+      "base_sha256": null,
+      "output_sha256": "124acc0ea9f2d9cbdceeabb870261de1fdc999bc7f2033151780a54d135e9999"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/kda_owner_kernels.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/kda_owner_kernels.py",
+      "method": "overlay",
+      "source_sha256": "4c6f21cf380f5d2e76fefc6be29eb61cd4a8fa7b92606a00b4e1aeec6e8dfc31",
+      "base_sha256": null,
+      "output_sha256": "4c6f21cf380f5d2e76fefc6be29eb61cd4a8fa7b92606a00b4e1aeec6e8dfc31"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/weight_tma.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/weight_tma_hook.py",
+      "method": "overlay",
+      "source_sha256": "ecadf47a32e8d5ff649f63fa9713315e221deb2c3b918e891be1e850c2f13885",
+      "base_sha256": null,
+      "output_sha256": "ecadf47a32e8d5ff649f63fa9713315e221deb2c3b918e891be1e850c2f13885"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/zz_metainfer_measured_pcie.pth": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/pcie_complete.pth",
+      "method": "overlay",
+      "source_sha256": "bcaa61ffb83d1c3c8c68d8ace0b976864491dc76c4dd58e0fbab1632c0af2ed6",
+      "base_sha256": null,
+      "output_sha256": "bcaa61ffb83d1c3c8c68d8ace0b976864491dc76c4dd58e0fbab1632c0af2ed6"
+    }
+  ],
+  "/opt/sglang/lib/python3.12/site-packages/zz_metainfer_sm12x.pth": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/b12x_shared_decode.pth",
+      "method": "overlay",
+      "source_sha256": "0a996a153d758959124d59fe3d5c18f0e5177a6e710f1e7a526e34aae8d5cdae",
+      "base_sha256": null,
+      "output_sha256": "0a996a153d758959124d59fe3d5c18f0e5177a6e710f1e7a526e34aae8d5cdae"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layer_boundary/ops.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/kda_owner_ops.py",
+      "method": "overlay",
+      "source_sha256": "d89a4e3c4f82fc3200aca1fa0a9af3a5daf9cd6df3a24a39ad7cf4ae254045c1",
+      "base_sha256": "7cfebd26331b11e346053d2b3d05bcecbf71a156137c0307bdb181c8dcace248",
+      "output_sha256": "d89a4e3c4f82fc3200aca1fa0a9af3a5daf9cd6df3a24a39ad7cf4ae254045c1"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py": [
+    {
+      "source": "src/glm53_flash_fp8/frozen/fused_moe.py",
+      "method": "overlay",
+      "source_sha256": "4198a7f65d22468025fdb880d62f6a0ade99bdf63229b95c29f5169d33441cd4",
+      "base_sha256": "54f69f48fcf67526b5579c70dd69be562ea5beb5159361550c60b04c5f3a6c34",
+      "output_sha256": "4198a7f65d22468025fdb880d62f6a0ade99bdf63229b95c29f5169d33441cd4"
+    }
+  ]
+}

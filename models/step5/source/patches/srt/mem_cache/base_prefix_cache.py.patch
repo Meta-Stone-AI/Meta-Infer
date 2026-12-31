@@ -1,0 +1,11 @@
+--- a/srt/mem_cache/base_prefix_cache.py
++++ b/srt/mem_cache/base_prefix_cache.py
+@@ -80,6 +80,8 @@
+     # matched state, and the slot is bound with the request's row.
+     defer_cow_slot: bool = False
+     req: Optional[Req] = None
++    # A decode worker receiving a fresh window may reuse FULL KV alone.
++    require_swa: bool = True
+ 
+ 
+ @dataclasses.dataclass

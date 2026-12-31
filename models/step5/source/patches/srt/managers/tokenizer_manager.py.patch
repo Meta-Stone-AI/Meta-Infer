@@ -1,0 +1,32 @@
+--- a/srt/managers/tokenizer_manager.py
++++ b/srt/managers/tokenizer_manager.py
+@@ -3173,15 +3173,17 @@
+         # due to the CPython limitation.
+         if threading.current_thread() is threading.main_thread():
+             signal_handler = self.signal_handler_class(self)
+-            loop.add_signal_handler(signal.SIGTERM, signal_handler.sigterm_handler)
++            if getattr(self, "_step5_drain", None) is None:
++                loop.add_signal_handler(signal.SIGTERM, signal_handler.sigterm_handler)
+             # Update the signal handler for the process. It overrides the sigquit handler in the launch phase.
+             loop.add_signal_handler(
+                 signal.SIGQUIT, signal_handler.running_phase_sigquit_handler
+             )
+ 
+-        self.asyncio_tasks.add(
+-            loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
+-        )
++        if getattr(self, "_step5_drain", None) is None:
++            self.asyncio_tasks.add(
++                loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
++            )
+ 
+     async def handle_loop(self):
+         """The event loop that handles requests"""
+@@ -4204,6 +4206,7 @@
+             completion_tokens=recv_obj.completion_tokens[i],
+             verify_ct=recv_obj.spec_verify_ct[i],
+             num_correct_drafts=recv_obj.spec_num_correct_drafts[i],
++            extra_proposals=row("spec_extra_proposals") or 0,
+             num_cap_tokens=row("spec_num_cap_tokens"),
+             num_block_accept_tokens=row("spec_num_block_accept_tokens"),
+             correct_drafts_histogram=row("spec_correct_drafts_histogram"),

@@ -1,0 +1,740 @@
+{
+  "/hy4-align/control/arm": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "e9f811ab73399fdd487947669d761e9b10e21dc851e0b098e579c2e6f1b148b7",
+      "source": "flags/hy4-align/control/arm",
+      "source_sha256": "e9f811ab73399fdd487947669d761e9b10e21dc851e0b098e579c2e6f1b148b7"
+    }
+  ],
+  "/opt/meta-infer/controls/hy4/fused_prefill_indexer.enabled": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "source": "flags/fused_prefill_indexer.enabled",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/__init__.py": [
+    {
+      "base_sha256": "99f069e9014a014e90a6b4a02091e9579c9842f21f60f25f3054e384147b8836",
+      "method": "patch",
+      "output_sha256": "5c62447b1be6cec72ddbdbaf2e62409887d6010dc1cad121369c9c1a7c1de65a",
+      "source": "sglang/__init__.py.patch",
+      "source_sha256": "960a11be1128ecd6900d95b1971993fb30214b1776da3571ccf15007fa9929a7"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/__init__.py": [
+    {
+      "base_sha256": "6157a27e0fc4245dcc92b03c70443c8c67af5ab123347f4f6ffaaae20a591bc8",
+      "method": "patch",
+      "output_sha256": "e97224c8e18bececf427398df60618a642408c1bca0ec07387b36d4e0b3fb557",
+      "source": "sglang/kernels/ops/attention/__init__.py.patch",
+      "source_sha256": "7dd112f1d16276dfbe4f2663c0cf6be8a0d177cdbd73b186716e29d9920c6d70"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dfly.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "d9e0431437ac08baa513054764a38e6da54a1cfe2711eba3407b68f930f8091a",
+      "source": "sglang/kernels/ops/attention/dfly.py",
+      "source_sha256": "d9e0431437ac08baa513054764a38e6da54a1cfe2711eba3407b68f930f8091a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "38f4ae7c88512a0107d53bac5f069a09bc6423dd8ef137a4b4411a2523cbb50d",
+      "source": "sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py",
+      "source_sha256": "38f4ae7c88512a0107d53bac5f069a09bc6423dd8ef137a4b4411a2523cbb50d"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/hy4_native_nvfp4.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "18433a343bc7fbc6635cee880f077507360747bcd7eecb355316d3ddd76407a3",
+      "source": "sglang/kernels/ops/attention/dsa/hy4_native_nvfp4.py",
+      "source_sha256": "18433a343bc7fbc6635cee880f077507360747bcd7eecb355316d3ddd76407a3"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/metadata.py": [
+    {
+      "base_sha256": "0aa6bb82b0190b2cb0e4330fbfda88dcb7f3611828d9192b9147ae832202078b",
+      "method": "patch",
+      "output_sha256": "6f1ed073d6674349b32910ed35b1f82df12f718111dfccad115034e4c06f969b",
+      "source": "sglang/kernels/ops/attention/dsa/metadata.py.patch",
+      "source_sha256": "c8b522e4f4b6241ff55733e67138f40b07fc49db6dc4e8ef0627a8d395dba66a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py": [
+    {
+      "base_sha256": "e1338bc057e7da2f909ead3d7d987749e4a49bec2f2d02d4214ce315bfc91ce9",
+      "method": "patch",
+      "output_sha256": "365d8c545fdf04a8698fdb66cce4452a57871a65a1fedbfacd2e55e36e306ec8",
+      "source": "sglang/kernels/ops/attention/dsa/triton_sparse_mla.py.patch",
+      "source_sha256": "152c7b1e5d43f6b970fb306129f0b71fcb24ec3e7425e1331f7e51eee83f2eb2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py": [
+    {
+      "base_sha256": "e626e37d63b202738d8e87b6a7abc7d9bc2558699e0d73d0b73d7c0c985629d3",
+      "method": "patch",
+      "output_sha256": "9057d0c5992593239c2dccb7b9a7660d86ab98b3e9b2bb41237dbc9ad50a00c8",
+      "source": "sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py.patch",
+      "source_sha256": "9d27a5d0579fc0610850c3a84f39995c926cff36134a6426c7721bbcc112db93"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "16a5e80ffadd51e96fd2b47d779ba0b92be9958d23cf88574cf908870f819f6f",
+      "source": "sglang/kernels/ops/embeddings/hy4_flash_engram.py",
+      "source_sha256": "16a5e80ffadd51e96fd2b47d779ba0b92be9958d23cf88574cf908870f819f6f"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=1536,K=12288,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2",
+      "source": "sglang/kernels/ops/gemm/configs/N=1536,K=12288,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=2048,K=2048,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2",
+      "source": "sglang/kernels/ops/gemm/configs/N=2048,K=2048,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=2048,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2",
+      "source": "sglang/kernels/ops/gemm/configs/N=2048,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=2624,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2",
+      "source": "sglang/kernels/ops/gemm/configs/N=2624,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "f00970160a020297430f15caf8bfcc214869e1888df678076d82a8c943b0f3f2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=4608,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b",
+      "source": "sglang/kernels/ops/gemm/configs/N=4608,K=6144,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=6144,K=2048,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b",
+      "source": "sglang/kernels/ops/gemm/configs/N=6144,K=2048,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=6144,K=2304,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b",
+      "source": "sglang/kernels/ops/gemm/configs/N=6144,K=2304,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/configs/N=6144,K=768,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b",
+      "source": "sglang/kernels/ops/gemm/configs/N=6144,K=768,device_name=NVIDIA_RTX_6000D,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "source_sha256": "9d24e8db1f8b2da1352a943cf75948bed4af0ed38f9c80a4e3f8d336a2b9384b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/gemm/fp8_kernel.py": [
+    {
+      "base_sha256": "a43d60ae70ea038fa02f7f7c50828110d231ed06aa88d81c4b6e01dc93bbf21d",
+      "method": "patch",
+      "output_sha256": "a6c14a3ac2f6b21c6a53ba08312bfd75a3223c4e875bffa56d342aa438cad47a",
+      "source": "sglang/kernels/ops/gemm/fp8_kernel.py.patch",
+      "source_sha256": "666258c3914d46e0073ff31f332bfa399889a7f1d98014e3ec9cfbbb3725dae5"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/layernorm/hy4_ihc.py": [
+    {
+      "base_sha256": "25eb00c57739c1a5a6ecfda783264a97f8b75a2d8eb0feb4258df9e0562dcb78",
+      "method": "patch",
+      "output_sha256": "b65fc48748eb192a186617b8939cf107199aa8c507dc776b5918680ddd2ba0a7",
+      "source": "sglang/kernels/ops/layernorm/hy4_ihc.py.patch",
+      "source_sha256": "aeee5d273497348d8347932ab67e661344107d7580ecf95db1e54146637ca724"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/speculative/__init__.py": [
+    {
+      "base_sha256": "31eb6f8d5879a61519310d0add49497a9211270beb6de96f09393f147dfee538",
+      "method": "patch",
+      "output_sha256": "9580f3f7a754700ae18064f119e3d40baaf51cda034a3255f67e65cabf297fcf",
+      "source": "sglang/kernels/ops/speculative/__init__.py.patch",
+      "source_sha256": "1144d5c83c4dccdad9a96a4cba15d27aad722c71ee7a7dbe628984e0bbcdcd6c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py": [
+    {
+      "base_sha256": "5b4a51003c4d66f159c615127611c2b27dbbe2a771b401642e5fc8d852b1bd50",
+      "method": "patch",
+      "output_sha256": "d6b23da226cecdd1bf1f0421517037b6e2fbc685ac550a680b2485f44ed19e00",
+      "source": "sglang/srt/arg_groups/field_order.py.patch",
+      "source_sha256": "a08544787d00196ebb5895e2581aeb82b5b6e5c3ab16854c4db834a1ba62aa99"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/schedule.py": [
+    {
+      "base_sha256": "8df7a2eef7b834687fbcbfcd8ba240405a5d8610e3b2ffe587b37824df53d607",
+      "method": "patch",
+      "output_sha256": "0904a958dad91473857ac560e0de2b92be3cbd143fbce8ed13dc6844f7b0d0a4",
+      "source": "sglang/srt/arg_groups/fields/schedule.py.patch",
+      "source_sha256": "fa70e7fd25aa4a0f7ce26299df6ac6dd4abb80514c4de0d1610039c15be727dc"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py": [
+    {
+      "base_sha256": "33a0280c8bc33908fdc4a1827b36892f97042506a9181332e224bf4102953fea",
+      "method": "patch",
+      "output_sha256": "2b4ed2110f4acafdd532d31d7109c26e0c123128de4e07da0cb7476e44b0856d",
+      "source": "sglang/srt/arg_groups/fields/spec.py.patch",
+      "source_sha256": "0f3e962ef888f0cf014f0e98fab8787e8229f4fccefbc2d4bb4a664db990b72c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py": [
+    {
+      "base_sha256": "2644b7465e054760df49dc3b4832cae2a7fa64fdd26af7b3004a234477c8f680",
+      "method": "patch",
+      "output_sha256": "a21147aaca980c34165489de0a9101096efb56bfca31a15bbff1ec3136804a3c",
+      "source": "sglang/srt/arg_groups/memory_hook.py.patch",
+      "source_sha256": "1f30807c3c0a7ac899b682cb7b687d9532e4180d681485784d49f293b86da732"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/model_hook.py": [
+    {
+      "base_sha256": "cf9d304f34b8766b51f7914cff29cd7f8a6a66fc71cb13b56e5a52451e12ad4b",
+      "method": "patch",
+      "output_sha256": "8c1dcfe6b300ebc27ca735660e622c9e462cacf053d5bc2e847820993cad5301",
+      "source": "sglang/srt/arg_groups/model_hook.py.patch",
+      "source_sha256": "ce7c3dc5752ea9c2f66838ceaecf9692ed54825ad37ba074b29da967b4b20af6"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py": [
+    {
+      "base_sha256": "4f5f689b2021f5d0812bcdd1b92643e57c738d4d6d1f41762e0fafaf7622e7dd",
+      "method": "patch",
+      "output_sha256": "7f200d5aa87678acff44e79845150a1ff4444152507dd8965c76323eef328667",
+      "source": "sglang/srt/arg_groups/speculative_hook.py.patch",
+      "source_sha256": "eb6f6f61d89ff1fe0775f9007c2433a09a4ff13568de7bc0a4f7b9408b05ecb1"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/all_configs.py": [
+    {
+      "base_sha256": "b78315375129b07734cf6b3c7c3500e52e9ec930a0d263013709e1a9e45abb2b",
+      "method": "patch",
+      "output_sha256": "dfe8129d343fcfcc8b1f917f5935662bd0f96c1444e7416caf89bda4af76d61b",
+      "source": "sglang/srt/configs/all_configs.py.patch",
+      "source_sha256": "5df45767c69fb575f99cd83cfa278e70b72e9713771e552dd19fb27fcff2bd52"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/hy_v4.py": [
+    {
+      "base_sha256": "1cc6cbf37e8017a66c3137223f9fe6bae52fc63031171e59c99162ced534d347",
+      "method": "patch",
+      "output_sha256": "33dab8bb735b5cc4c74d27e8dc3f799ee76f102ef93052d4b62dadce831630eb",
+      "source": "sglang/srt/configs/hy_v4.py.patch",
+      "source_sha256": "076e7a06f20c9164ab5a4c2b8c9ac7b43bc605cb727a16e8aca35b6f314c3240"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/hy_v4_dfly.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "05cbb76e804d1dfae9f5446e6efefd731d576109d9eb7d14df5e9bd5b82a8382",
+      "source": "sglang/srt/configs/hy_v4_dfly.py",
+      "source_sha256": "05cbb76e804d1dfae9f5446e6efefd731d576109d9eb7d14df5e9bd5b82a8382"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/hy_v4_flash.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "0448a4146d122979c06345f156c27feb1174bacb51b78044eee670329e65645b",
+      "source": "sglang/srt/configs/hy_v4_flash.py",
+      "source_sha256": "0448a4146d122979c06345f156c27feb1174bacb51b78044eee670329e65645b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/hy_v4_nvfp4.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "79224a8e4a1dab521e0d26fba069951eaa40caacc432b57db07825492603bc21",
+      "source": "sglang/srt/configs/hy_v4_nvfp4.py",
+      "source_sha256": "79224a8e4a1dab521e0d26fba069951eaa40caacc432b57db07825492603bc21"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/hy_v4_vl_processing.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "d90a6c9b9184c098a16d0985d9ad141d12e6fe8df8a43de8d2564ddefae5938a",
+      "source": "sglang/srt/configs/hy_v4_vl_processing.py",
+      "source_sha256": "d90a6c9b9184c098a16d0985d9ad141d12e6fe8df8a43de8d2564ddefae5938a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/configs/model_config.py": [
+    {
+      "base_sha256": "a7b329d0b3ac0794d194c43018e7c69a085a8280c7d5bd5ce4e4d7cb69a11849",
+      "method": "patch",
+      "output_sha256": "48eb53c6ec1b0f3677f5f33c62f6fcf23f74f598229af58d51e5293c67a53b3b",
+      "source": "sglang/srt/configs/model_config.py.patch",
+      "source_sha256": "873ed83496f5897e8b2b3d8b084aae3bee44369cad263fef53ee527d6e97671a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_base.py": [
+    {
+      "base_sha256": "eb7ef942cfed4115dff281609e0b9d87659256b962d897f1e8b4b3e60363f1a1",
+      "method": "patch",
+      "output_sha256": "f6f2e0c432f52b707604c4bdae32995380585ea0bdce542347335706f6a6f591",
+      "source": "sglang/srt/entrypoints/openai/serving_base.py.patch",
+      "source_sha256": "dabee1a537fee73ccf8b80a9d212789fe7f39f28cd2c41b0b3434b45d07ca519"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_completions.py": [
+    {
+      "base_sha256": "0466af3209d6cc68f6b0afdb87515dbc4e5262274ab36752e9ff2b1b5f56c3aa",
+      "method": "patch",
+      "output_sha256": "de598838b51ea8fbc156bd6a12db796ae09b96f7d5e4202fc6143bc77c3fd320",
+      "source": "sglang/srt/entrypoints/openai/serving_completions.py.patch",
+      "source_sha256": "c40551c9c4bfc76b287f01aa2b7890ffefc7c0bffcdafd3ced803d0c542c4135"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/function_call/hunyuan_detector.py": [
+    {
+      "base_sha256": "cbb9ababcb41cbcda770d2c00d83a7c0d49b19480597311f6101cafce23a3173",
+      "method": "patch",
+      "output_sha256": "9fbfeb765668eefcd7cc0561f16836bc9db0108ae9d789b27949f856cb8cb03a",
+      "source": "sglang/srt/function_call/hunyuan_detector.py.patch",
+      "source_sha256": "e7b8739a819786d81ee620f069ac2ccb788ca1005968a8faa08e57db4590f49a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/hf_transformers/common.py": [
+    {
+      "base_sha256": "ac0a1332f0ae7c6f0a1fc91f9f9f2b2e9efe241ccbde74bfac9ff9c530e2617a",
+      "method": "patch",
+      "output_sha256": "2a61011c7f1f3d89bc64628e69df9f17339dc73cdc7bd635c9e98cc2b4e563cd",
+      "source": "sglang/srt/hf_transformers/common.py.patch",
+      "source_sha256": "64c20d1560a23c4cdddbfd8745cc2e31c9a21fe3216912fbb49f43b576814c47"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dsa_dcp.py": [
+    {
+      "base_sha256": "443ad5c0d0d88b889ef559fb8c21ff6e0762bd2d30519036e474ec130b0053df",
+      "method": "patch",
+      "output_sha256": "c4fa6f1b6d83d391df243767698941c2aaed0ffbb232d21be367232ce4374a31",
+      "source": "sglang/srt/layers/attention/dsa/dsa_dcp.py.patch",
+      "source_sha256": "5529ec22425902d333b7e5f3eb07f1ccc563ba8ea6335c335d3cfc7909bf209c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/dsa/dsa_prefill_cuda_graph.py": [
+    {
+      "base_sha256": "1e6e802ad71c67b277c94c4c0656b54252da976da4eddff030921098de789178",
+      "method": "patch",
+      "output_sha256": "c3d0ba147a458fa0ff8681231bd168660f78baf67fe5862e7b10cdddf1a40ecb",
+      "source": "sglang/srt/layers/attention/dsa/dsa_prefill_cuda_graph.py.patch",
+      "source_sha256": "6fc728a22f90a8905779048fa647ae3659179124ead7f14d823c271d4c5a5ebd"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layer_boundary/prepare.py": [
+    {
+      "base_sha256": "1a6d490c8f57ed2b756539aac2abac0234a721b45a51754fc3ea035e06fa9171",
+      "method": "patch",
+      "output_sha256": "5526ef37ca6ef052bd68a91d348693a0c6ae80fbb62ef0eb7e597f9eef2d4716",
+      "source": "sglang/srt/layers/layer_boundary/prepare.py.patch",
+      "source_sha256": "15f9297463e9292b04927456bd30ce23e6caa70871a222e5e647511e3ebf3899"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layer_boundary/residual/ihc.py": [
+    {
+      "base_sha256": "b3745a894179e614cbce19dfaaab64d2e53e0e8a8dd312257f5574b1b3700999",
+      "method": "patch",
+      "output_sha256": "c23d58f2e21c0e987cbae08833cc682a093f43941cd37ba4cb5a7373050e807c",
+      "source": "sglang/srt/layers/layer_boundary/residual/ihc.py.patch",
+      "source_sha256": "b0d04d20af5d0fc45ba987341884b17c0eee3284a651306cc5de3483d4eb6a49"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layernorm.py": [
+    {
+      "base_sha256": "93633d640ee7d9adb0446a75d795e2892437dc50d7101e39e85eb7e7e6335882",
+      "method": "patch",
+      "output_sha256": "c72855f44c031a5ed3219ede530c35bf8dc8b8ec4729f66c2686058a961efa65",
+      "source": "sglang/srt/layers/layernorm.py.patch",
+      "source_sha256": "425110556fc9802dcf4156c12556a0fc8798458063445b8f4b344608d1dbb82f"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/linear.py": [
+    {
+      "base_sha256": "e925de23ce3d647988a4c4e2daade186b1c3e855d4ac45cfba94c627a4e8dab0",
+      "method": "patch",
+      "output_sha256": "ea99402dea60eaee13f820530724a93f96145a1058793a84acbfd1ad11a162cc",
+      "source": "sglang/srt/layers/linear.py.patch",
+      "source_sha256": "45cf52008ff361677bc7f4ace24aae72a392e6c4468f21993c1f7e1b2bb3fe49"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py": [
+    {
+      "base_sha256": "3de6d510f2c508b354bea66e13f5631a79df1eb38b69a5d6a6e8087bb75946f1",
+      "method": "patch",
+      "output_sha256": "a3099e05bd3fe825c8fe4bf0e25942d3e042ff6c981232fa6e2380e463df3c5c",
+      "source": "sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py.patch",
+      "source_sha256": "e4c67eb2d9e106ef91aa3bf553d0d89f0915fb5f19e17c3861e238ec42d40616"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py": [
+    {
+      "base_sha256": "42d55ee3f7385762c9ec2e23b4609fb15a46308ed9f6c9444a1c0af0d6b55988",
+      "method": "patch",
+      "output_sha256": "8d63f1294ff509334246185f4c24105289369a97c697baf10615e5caea01671b",
+      "source": "sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py.patch",
+      "source_sha256": "5338ec92c7aeb306c5700253fb97e631ff97a0b264f2535be0f578015cc54e34"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/quantization/compressed_tensors/schemes/hy4_b12x_decode.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "d140ff13601f922e6b6e51450438cc9a1bfa684f84736f84fd91a7a94804bd7c",
+      "source": "sglang/srt/layers/quantization/compressed_tensors/schemes/hy4_b12x_decode.py",
+      "source_sha256": "d140ff13601f922e6b6e51450438cc9a1bfa684f84736f84fd91a7a94804bd7c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/schedule_policy.py": [
+    {
+      "base_sha256": "749e44935560f934d47ef93b9c67f99e1243af4424e656d7851e8fc8597ec305",
+      "method": "patch",
+      "output_sha256": "57db258987194ad0974b71614fb00a6d814aaa521afb631c596b2f3079605cbd",
+      "source": "sglang/srt/managers/schedule_policy.py.patch",
+      "source_sha256": "26a146a23da7559cc734beb7b3d06c2440a2af0472e7abb89094bbda51254aab"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/uniboost_gamma_ada.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "597f8ffbd96ccf7361ee912629d47c168b392603741f529156f8f16cd402a3fd",
+      "source": "sglang/srt/managers/uniboost_gamma_ada.py",
+      "source_sha256": "597f8ffbd96ccf7361ee912629d47c168b392603741f529156f8f16cd402a3fd"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py": [
+    {
+      "base_sha256": "d8203b8dc9106e165175ffc9acc985ec684af83f9a361a222ba2044c89089d75",
+      "method": "patch",
+      "output_sha256": "34c7358114a41e0fd6132defd11517740162402c246c8c7be6ea660702d1cbde",
+      "source": "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py.patch",
+      "source_sha256": "953d3bbd18391f28f7b332a4c67cdf2c91bcdc57731c050eed9779d4f2645251"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/model_executor/runner/eager_runner.py": [
+    {
+      "base_sha256": "05164b5f15220a8c5e2937e3d13a939f72835e53982907fbe38e8f7fa3af6684",
+      "method": "patch",
+      "output_sha256": "e8bb412d772a4ccc04377b122c7e26b8bb5d81ef1876727751a8888408010cc5",
+      "source": "sglang/srt/model_executor/runner/eager_runner.py.patch",
+      "source_sha256": "e8bb140a9fd904073c9ae0e54be6474590a85b74e16740f450b7d78627ad3b19"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py": [
+    {
+      "base_sha256": "10495482896e6f1643d4fe1ba1815df94388d033642763f49204c5878daa1b8a",
+      "method": "patch",
+      "output_sha256": "fcf8743c87ba79e3a611c2715e05ee1e37ea2c1008fa25c8a6925a287ed32e93",
+      "source": "sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.patch",
+      "source_sha256": "ac79527aa06a4166c6ae1324dc9e7d4e02192e297cd571a6c332cbf96058ab61"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py": [
+    {
+      "base_sha256": "87f0b91dc51edd5651470957509debc804089fb56b88e2aa1ee7b55933dc70d1",
+      "method": "patch",
+      "output_sha256": "4f5dab98d7e170f85c9203dea67cdab4a2d7d9cff6242ae35506e14f083e20c3",
+      "source": "sglang/srt/models/deepseek_common/deepseek_weight_loader.py.patch",
+      "source_sha256": "784db2a5959fba222cc2b8a44c17d11df9de185848f4040675c4d1251d6b3733"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4.py": [
+    {
+      "base_sha256": "160368ec85ec80831d65192cec44d2f2cbe4c8a01b8fb58cea2fb9454a0d2331",
+      "method": "patch",
+      "output_sha256": "806a614ec80602ed94ba95010744ffaee94264500eabfe0499804082dcc16743",
+      "source": "sglang/srt/models/hunyuan_v4.py.patch",
+      "source_sha256": "071e2cb4c6990327054629df469b00f7b957f346c60dd8efed0f43661baa926b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4_dfly.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "4bad13b57c1dbe06128db5794c5109381db450857d84307242fb93c13a1a4592",
+      "source": "sglang/srt/models/hunyuan_v4_dfly.py",
+      "source_sha256": "4bad13b57c1dbe06128db5794c5109381db450857d84307242fb93c13a1a4592"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4_flash.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "0b4df597ba664ea5501e1a2d0ecb7b70dc58a5e92a24395c199812ec53ef89df",
+      "source": "sglang/srt/models/hunyuan_v4_flash.py",
+      "source_sha256": "0b4df597ba664ea5501e1a2d0ecb7b70dc58a5e92a24395c199812ec53ef89df"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4_flash_dfly.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "52a8543d228b48b21b5fc914f3546acc2df03a6cf3a0f04d476919854eb0c4ed",
+      "source": "sglang/srt/models/hunyuan_v4_flash_dfly.py",
+      "source_sha256": "52a8543d228b48b21b5fc914f3546acc2df03a6cf3a0f04d476919854eb0c4ed"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4_nextn.py": [
+    {
+      "base_sha256": "0a78a73e8f4b77b582c19f7b436f37bd69068ce89f414bbe8c868dee7bfa8d15",
+      "method": "patch",
+      "output_sha256": "0133198908cdc2789f0503fb6e2943c2d777594b4156890ad47aa2006cd09fa7",
+      "source": "sglang/srt/models/hunyuan_v4_nextn.py.patch",
+      "source_sha256": "0998907321eecdcd25dec9cdc4a6cc46d3a8018cc90a344d2cb5783122ca5f01"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hunyuan_v4_vl.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "923cc23de9d9619fd6b9a4002b292c98646eab8d8b8f4e4ae355be3f1dbedf6f",
+      "source": "sglang/srt/models/hunyuan_v4_vl.py",
+      "source_sha256": "923cc23de9d9619fd6b9a4002b292c98646eab8d8b8f4e4ae355be3f1dbedf6f"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hy4_alignment_extra.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "dc43be66553f7cbff0ad930a4695e37b10a816118db3fe6e838fd1ba9f5e2c06",
+      "source": "sglang/srt/models/hy4_alignment_extra.py",
+      "source_sha256": "dc43be66553f7cbff0ad930a4695e37b10a816118db3fe6e838fd1ba9f5e2c06"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hy4_cp_packet_words.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "393bfd4aa5d0acce1621117d168f24f7500ba75a66917093cd6336c08adb9e36",
+      "source": "sglang/srt/models/hy4_cp_packet_words.py",
+      "source_sha256": "393bfd4aa5d0acce1621117d168f24f7500ba75a66917093cd6336c08adb9e36"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hy4_nvfp4_packed_cp.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "8a27444a0b76a1a7e0fddf9c89ca77baa3a3bf195eeb01027e545edf6d3e136f",
+      "source": "sglang/srt/models/hy4_nvfp4_packed_cp.py",
+      "source_sha256": "8a27444a0b76a1a7e0fddf9c89ca77baa3a3bf195eeb01027e545edf6d3e136f"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hy4_packed_cp_moe.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "914c8b0081de6d95fd6a7121723d39e9233cdf4c017df8d375f8f6fdb7ed3424",
+      "source": "sglang/srt/models/hy4_packed_cp_moe.py",
+      "source_sha256": "914c8b0081de6d95fd6a7121723d39e9233cdf4c017df8d375f8f6fdb7ed3424"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/hy4_prefill_alignment.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "2d5f499c118892d605338ddc6a54c7d82d00b6c0c8f14de622cdf92316e86b40",
+      "source": "sglang/srt/models/hy4_prefill_alignment.py",
+      "source_sha256": "2d5f499c118892d605338ddc6a54c7d82d00b6c0c8f14de622cdf92316e86b40"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/multimodal/processors/base_processor.py": [
+    {
+      "base_sha256": "b01bc1fddf5a296b556abb57c260c5aed06feb2ee2d2162b4658c6cb23b22bd3",
+      "method": "patch",
+      "output_sha256": "6c423f6fc7f95ce125c9ca6a7d358c9713af5b2d2f9016cfdcd31c9d06a0a784",
+      "source": "sglang/srt/multimodal/processors/base_processor.py.patch",
+      "source_sha256": "8b86cfb587ccfebe24d5a21ed6d95ce0c393e5dede7df9b69b807acfc20f13b8"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/multimodal/processors/hy_v4_flash.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "12298453454e8d09dde27978bd329a719ea1240ca33dd88384d108c722a00345",
+      "source": "sglang/srt/multimodal/processors/hy_v4_flash.py",
+      "source_sha256": "12298453454e8d09dde27978bd329a719ea1240ca33dd88384d108c722a00345"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/multimodal/processors/hy_v4_vl.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "7a21f37c5c68ffbd724278c1425d49258e2621861e5167640de70b7c9f713814",
+      "source": "sglang/srt/multimodal/processors/hy_v4_vl.py",
+      "source_sha256": "7a21f37c5c68ffbd724278c1425d49258e2621861e5167640de70b7c9f713814"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/parser/jinja_template_utils.py": [
+    {
+      "base_sha256": "5b83b9ee2ea817a859f7b5d644bf41a2eabc0564bc6b4740dace52adef29676a",
+      "method": "patch",
+      "output_sha256": "866dc30a78b3b79983d6c3e5eada4b54638ebb25851f6061e69cabd031828751",
+      "source": "sglang/srt/parser/jinja_template_utils.py.patch",
+      "source_sha256": "d6a3081752271f91473d61302673cf5cebc6a646be62be1439d65792a2ef9f4b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/server_args.py": [
+    {
+      "base_sha256": "c5203f2918ffc07554bf8f22f483e23f8bc788458fe2498f1d9d89738cca7619",
+      "method": "patch",
+      "output_sha256": "41b8a24807732cc3d40126ab4971247b4ce1c3f153cd6199b773705d6cdd3381",
+      "source": "sglang/srt/server_args.py.patch",
+      "source_sha256": "65d35adffb0a64e0d5180a547d17d2c265348c385d666592da0530d1b9dbccfb"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/base_spec_worker.py": [
+    {
+      "base_sha256": "fac5dd92a08897024e26ce402ecc2e3e12138443d0febb975cab749a7c7c70a1",
+      "method": "patch",
+      "output_sha256": "6363d3b5926f8baf1785f6fd7dae27be7dc83690ead0a2688d034be95eabe809",
+      "source": "sglang/srt/speculative/base_spec_worker.py.patch",
+      "source_sha256": "90d2aaf6c33fdb56abbb2ee1b1e6fa5f4ae19b3caeb6f6e11674e5892b08ec6b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dflash_utils.py": [
+    {
+      "base_sha256": "64431b11ccc4343af7fce03ec2528f7549240097b454ec4f9b460ba1d1b488d1",
+      "method": "patch",
+      "output_sha256": "e293941e2a9cc96d0b498e1ad1edd752ed884165b39da774beed48f14daf4dec",
+      "source": "sglang/srt/speculative/dflash_utils.py.patch",
+      "source_sha256": "3f2e43da422f9a06b55764c87cecbc5866bbd9a7716a25a9e2921801b7615a92"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dflash_worker_v2.py": [
+    {
+      "base_sha256": "07b2f8a369ee62f14b1b31123537fb4b1cead667c5c6b6dcbc801677431d99cf",
+      "method": "patch",
+      "output_sha256": "4ef038dae0696759f09a7c0e2961a46064280396e0dc76d1b68de14c6eabe412",
+      "source": "sglang/srt/speculative/dflash_worker_v2.py.patch",
+      "source_sha256": "079c8833d2e8056d243043007fdc3bc450e78bfc8da58f7275cc7106b00c4038"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dfly_flash_worker_v2.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "f13d7450cc129157378ace9b6ae93ce0db144938c6f211d972b18c9f0c3dbfe9",
+      "source": "sglang/srt/speculative/dfly_flash_worker_v2.py",
+      "source_sha256": "f13d7450cc129157378ace9b6ae93ce0db144938c6f211d972b18c9f0c3dbfe9"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dfly_utils.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "aace34077a939fdc18ed4828e07151f590155e33d196806525d6fea9150d6767",
+      "source": "sglang/srt/speculative/dfly_utils.py",
+      "source_sha256": "aace34077a939fdc18ed4828e07151f590155e33d196806525d6fea9150d6767"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dfly_validation.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "9fd31bf81bddb41dd5f9af99bbbd0db8167b2d5b095f601929c024d6a386acdd",
+      "source": "sglang/srt/speculative/dfly_validation.py",
+      "source_sha256": "9fd31bf81bddb41dd5f9af99bbbd0db8167b2d5b095f601929c024d6a386acdd"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/dfly_worker_v2.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "28111739c6a493daf0b009c80b3c069a271403284b01f8a9a96ecd9f1e9949b5",
+      "source": "sglang/srt/speculative/dfly_worker_v2.py",
+      "source_sha256": "28111739c6a493daf0b009c80b3c069a271403284b01f8a9a96ecd9f1e9949b5"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/spec_info.py": [
+    {
+      "base_sha256": "5c89628e74cf206c101ac66710a8b7aef09ff929ee4830c7780f2736bfec8177",
+      "method": "patch",
+      "output_sha256": "8b8c17b003afcc9a701aba56bc32195cca0bc7d3fea16018119c1ed292e5310b",
+      "source": "sglang/srt/speculative/spec_info.py.patch",
+      "source_sha256": "db162ee7aca82f6f9d2c714c6d0a8e77e5498a8f71a14ce35b400866c1bc929d"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/spec_registry.py": [
+    {
+      "base_sha256": "4cac5fb0ffde7dacbd1056093bc3ef56049a7bc2179699d50b5121aae7f68735",
+      "method": "patch",
+      "output_sha256": "753b02dc7118a12f2d8d6cb71180ba633037b2225359abd94d7a132ae9855f28",
+      "source": "sglang/srt/speculative/spec_registry.py.patch",
+      "source_sha256": "8d2004b93ee9da58815a73822bc98ffd36c7c0e9df0a32de653d92cffc4c6b34"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/spec_tp_sync.py": [
+    {
+      "base_sha256": "5949ac15df1fbbabdf2807989ddf68c63b101a2cd74a825c49e240d0d19cf31e",
+      "method": "patch",
+      "output_sha256": "f295848d6e0ca9db52ab6dbb4bf730c257f0ddbcbb856a2ac5fb94642836fc60",
+      "source": "sglang/srt/speculative/spec_tp_sync.py.patch",
+      "source_sha256": "3e72d1a41535cc07b153b57a45739ac15628f79df9ab64f0ba08535fcbd3d047"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/spec_utils.py": [
+    {
+      "base_sha256": "597ac375ea69ef5d932ad54262ce43608c709b066db5958a0cec600122ab9dae",
+      "method": "patch",
+      "output_sha256": "c81f519f5f6bfe2d55a5989665271533b3cd4f1063e0a460b891e97b016a47d9",
+      "source": "sglang/srt/speculative/spec_utils.py.patch",
+      "source_sha256": "ae7afa118867c9850876d1698ba9a31fcebdcd7679c20bf4215bb10c0f8ffa7a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/test/kernels/dfly.py": [
+    {
+      "base_sha256": null,
+      "method": "overlay",
+      "output_sha256": "3dce40217f89896fbdc8d4ab213b898982e50bab0b176d954c14cf6e5b5e2b25",
+      "source": "sglang/test/kernels/dfly.py",
+      "source_sha256": "3dce40217f89896fbdc8d4ab213b898982e50bab0b176d954c14cf6e5b5e2b25"
+    }
+  ]
+}

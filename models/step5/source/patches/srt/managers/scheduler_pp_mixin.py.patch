@@ -1,0 +1,346 @@
+--- a/srt/managers/scheduler_pp_mixin.py
++++ b/srt/managers/scheduler_pp_mixin.py
+@@ -2,6 +2,7 @@
+ from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
++import os
+ from collections import defaultdict, deque
+ from contextlib import nullcontext
+ from dataclasses import dataclass
+@@ -51,6 +52,22 @@
+ 
+ # Keeps verdicts apart from the untagged objects the stages exchange.
+ _RELEASE_VERDICT_TAG = 1
++
++_STEP5_SLOT = "__step5_local_output_slot"
++_STEP5_DRAFT_KEYS = frozenset({
++    "next_token_ids", "draft_topk_p", "draft_topk_index",
++    "draft_hidden_states", "draft_dsa_topk_indices",
++})
++
++
++class _Step5HostOutput(PPProxyTensors):
++    """Pinned prefill metadata. The producer owns it until its peer replies."""
++
++    def __init__(self, tensors, copy_done=None):
++        super().__init__(tensors)
++        self.copy_done = copy_done
++
++
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.io_struct import (
+@@ -662,6 +679,7 @@
+             send_transfer_work = []
+             send_release_work = []
+ 
++            proxy_link_ready = False
+             while True:
+                 server_is_idle = True
+                 for mb_id in range(self.pp_loop_size):
+@@ -728,6 +746,7 @@
+                             )
+                         )
+                     self._pp_commit_proxy_send_work()
++                    proxy_sent_early = False
+                     if cur_batch:
+                         if self.enable_staging:
+                             self.maybe_prefetch_staging_for_batch(cur_batch)
+@@ -738,6 +757,15 @@
+                             self.mb_metadata,
+                             self.last_rank_comm_queue,
+                         )
++                        if (
++                            self._step5_early_proxy
++                            and proxy_link_ready
++                            and cur_batch.forward_mode == ForwardMode.EXTEND
++                            and not cur_batch.return_logprob
++                            and not result.can_run_cuda_graph
++                        ):
++                            self._pp_send_proxy_to_next_stage(result)
++                            proxy_sent_early = True
+                     if get_parallel().pp_async_batch_depth == 0:
+                         next_pp_outputs, next_batch_result, d2h_event = (
+                             self._pp_commit_send_output_work_and_preprocess_output_tensors(
+@@ -754,6 +782,9 @@
+                     if tmbs[next_mb_id] is not None:
+                         next_release_rids = self._pp_recv_pyobj_from_prev_stage()
+                     self._pp_commit_comm_work(send_release_work)
++                    if proxy_sent_early:
++                        logger.info_once("Step5 PP sends prefill inputs before output processing")
++                        send_transfer_work = self._pp_send_prefill_inputs(recv_reqs, transferred_rids)
+                     # post-process the coming microbatch
+                     if self.mbs[next_mb_id] is not None:
+                         d2h_event.synchronize()
+@@ -765,14 +796,13 @@
+ 
+                     if tmbs[next_mb_id] is not None:
+                         self.process_disagg_prefill_transfer_queue(next_release_rids)
+-                    if not self.pp_group.is_last_rank:
+-                        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+-                        self._pp_send_capacity_digest()
+-                        send_transfer_work = self._pp_send_pyobj_to_next_stage(
+-                            transferred_rids, async_send=True
+-                        )
++                    if not self.pp_group.is_last_rank and not proxy_sent_early:
++                        send_transfer_work = self._pp_send_prefill_inputs(recv_reqs, transferred_rids)
+                         if cur_batch:
++                            # The first NCCL send may wait for peer setup. Let
++                            # the peer receive its control messages first.
+                             self._pp_send_proxy_to_next_stage(result)
++                            proxy_link_ready = True
+                     self._pp_answer_release_requests()
+ 
+                     self.pp_outputs = next_pp_outputs
+@@ -1036,8 +1066,12 @@
+         self.mb_metadata: List[Optional[PPBatchMetadata]] = [None] * self.pp_loop_size
+         self.pp_outputs: Optional[PPProxyTensors] = None
+         self.last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]] = deque()
++        from sglang.srt.environ import envs
++        from mi_runtime import MODEL, ROLE
++        # Keep topk_p, topk_index and hidden_states for the PD metadata channel.
+         self._pp_spec_relay = (
+-            pp_spec_stable_rows_enabled()
++            not (MODEL == "step5" and ROLE == "prefill" and envs.METAINFER_STEP5_ENABLE_HETEROGENEOUS_PD.get())
++            and pp_spec_stable_rows_enabled()
+             and get_parallel().pp_size > 1
+             and not self.spec_algorithm.is_none()
+         )
+@@ -1067,6 +1101,37 @@
+             logger.info(
+                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
+             )
++
++        from sglang.srt.runtime_context import get_model
++
++        self._step5_outputs = {}
++        self._step5_output_stream = None
++        if (
++            MODEL == "step5"
++            and ROLE == "prefill"
++            and envs.METAINFER_STEP5_ENABLE_HETEROGENEOUS_PD.get()
++            and get_model().kv_cache_dtype == "nvfp4"
++            and get_parallel().pp_size == 2
++            and get_parallel().tp_size == 4
++            and get_parallel().attn_cp_size == 4
++            and get_parallel().attn_tp_size == 1
++            and get_parallel().pp_async_batch_depth > 0
++            and self.pp_comm_stream is not None
++            and self.disagg_metadata_buffers.output_ids.device.type == "cpu"
++            and all(
++                os.getenv("METAINFER_STEP5_ENABLE_PP_" + flag) == "1"
++                for flag in ("HOST_OUTPUT_STREAM", "LOCAL_OUTPUT_ACK", "HOST_OUTPUT_REUSE")
++            )
++        ):
++            self._step5_output_stream = allocate_distinct_stream(
++                self.device_module,
++                (self.schedule_stream, self.forward_stream, self.copy_stream, self.pp_comm_stream),
++            )
++            logger.info("Step5 PP prefill host output relay enabled")
++        self._step5_early_proxy = (
++            self._step5_output_stream is not None
++            and os.getenv("METAINFER_STEP5_ENABLE_PP_EARLY_PROXY_SEND") == "1"
++        )
+ 
+         self._pp_tensor_dict_inbox: Dict[
+             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
+@@ -1271,6 +1336,11 @@
+         )
+         return next_pp_outputs, next_batch_result, d2h_event
+ 
++    def _pp_send_prefill_inputs(self: Scheduler, recv_reqs, transferred_rids):
++        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
++        self._pp_send_capacity_digest()
++        return self._pp_send_pyobj_to_next_stage(transferred_rids, async_send=True)
++
+     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
+         work = self._pp_send_pyobj_to_next_stage(
+             strip_mm_features_for_pp_relay(recv_reqs), async_send=True
+@@ -1398,7 +1468,31 @@
+         ):
+             tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
+             tensor_dict["draft_topk_index"] = draft_input.topk_index.contiguous()
+-            tensor_dict["draft_hidden_states"] = draft_input.hidden_states.contiguous()
++            hidden = draft_input.hidden_states
++            # For Step5 PP2 PD, the three MTP extend steps have finished here.
++            # The consumer in process_batch_result_disagg_prefill reads only
++            # draft_hidden_states_cpu[i] for i in range(len(batch.reqs)).
++            # Retain exactly those existing rows including mixed chunk batches.
++            # This changes only the return relay; never trim the draft forward.
++            if (
++                self._step5_output_stream is not None
++                and get_parallel().pp_size == 2
++                and batch.forward_mode == ForwardMode.EXTEND
++                and batch.spec_algorithm.is_eagle()
++                and not batch.return_logprob
++                and self.tp_worker.model_runner.sampling_observer is None
++                and hidden.ndim == 2
++                and 0 < len(batch.reqs) == draft_input.topk_p.shape[0] < hidden.shape[0]
++            ):
++                rows = len(batch.reqs)
++                if not getattr(self, "_step5_compact_reported", False):
++                    logger.info(
++                        "Step5 compact draft relay active: %s -> %d rows, %d bytes",
++                        tuple(hidden.shape), rows, rows * hidden.shape[1] * hidden.element_size(),
++                    )
++                    self._step5_compact_reported = True
++                hidden = hidden[:rows]
++            tensor_dict["draft_hidden_states"] = hidden.contiguous()
+             # Preserve the DSA IndexShare seed when rebuilding spec_info on each rank.
+             if draft_input.dsa_topk_indices is not None:
+                 tensor_dict["draft_dsa_topk_indices"] = (
+@@ -1691,7 +1785,8 @@
+                 num_tokens_for_logprob_per_req=1,
+                 dsa_topk_indices=pp_outputs.tensors.get("draft_dsa_topk_indices"),
+             )
+-            batch.spec_info = next_draft_input
++            if not isinstance(pp_outputs, _Step5HostOutput):
++                batch.spec_info = next_draft_input
+         elif batch.spec_algorithm.is_dspark():
+             from sglang.srt.speculative.dspark_components.dspark_draft import (
+                 make_next_draft_input,
+@@ -1736,7 +1831,8 @@
+                         num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                     ),
+                 )
+-        else:
++        elif not isinstance(pp_outputs, _Step5HostOutput):
++            # CPU proposals go directly to PD metadata, never to the GPU future map.
+             # PP rank 0 also relays into output_tokens_buf so the next iter's
+             # resolve_forward_inputs finds these tokens for the decode portion
+             # of mixed-chunk batches (which gather via mix_running_indices).
+@@ -1781,7 +1877,23 @@
+     def _pp_process_batch_result(
+         self: Scheduler, batch: ScheduleBatch, output_result: GenerationBatchResult
+     ):
+-        self.process_batch_result(batch, output_result)
++        draft = output_result.next_draft_input
++        if (
++            self._step5_output_stream is None
++            or draft is None
++            or getattr(draft, "topk_p", None) is None
++            or not draft.topk_p.is_cpu
++        ):
++            self.process_batch_result(batch, output_result)
++            return
++        # PD checks identity and reads the CPU draft. Subsequent scheduler
++        # filtering uses device indices, so restore the original device state.
++        previous = batch.spec_info
++        batch.spec_info = draft
++        try:
++            self.process_batch_result(batch, output_result)
++        finally:
++            batch.spec_info = previous
+ 
+     def _pp_spec_commit_relayed_accept(
+         self: Scheduler,
+@@ -2030,6 +2142,46 @@
+             seq_lens_cpu=batch.seq_lens_cpu,
+         )
+ 
++    def _step5_stage_output(self: Scheduler, batch, output):
++        # Ordinary prefill only. Leave auxiliary outputs, graph-backed buffers
++        # and routed experts on the standard device path.
++        if (
++            batch.forward_mode != ForwardMode.EXTEND
++            or batch.return_logprob
++            or _pp_can_skip_output_comm(batch)
++            or self.tp_worker.model_runner.sampling_observer is not None
++            or not output.tensors.keys() <= _STEP5_DRAFT_KEYS
++            or not all(isinstance(t, torch.Tensor) and t.is_cuda for t in output.tensors.values())
++        ):
++            return output
++
++        stream = self._step5_output_stream
++        # Wait for _pp_prepare_tensor_dict's contiguous copies as well.
++        stream.wait_stream(self.device_module.current_stream())
++        host = {}
++        with self.device_module.stream(stream):
++            for key, value in output.tensors.items():
++                buf = torch.empty(value.shape, dtype=value.dtype, device="cpu", pin_memory=True)
++                buf.copy_(value, non_blocking=True)
++                value.record_stream(stream)
++                host[key] = buf
++            done = self.device_module.Event()
++            done.record(stream)
++        return _Step5HostOutput(host, done)
++
++    def _step5_receive_output(self: Scheduler, tensors, event, mb_id):
++        if _STEP5_SLOT not in tensors:
++            return PPProxyTensors(tensors), event
++        slot = tensors[_STEP5_SLOT]
++        if slot != mb_id or self._step5_output_stream is None:
++            raise RuntimeError(f"Invalid Step5 prefill output slot {slot}, expected {mb_id}")
++        # Gloo receives of CPU tensors have completed. Do not wait for an
++        # unrelated proxy on pp_comm_stream. The local forward_done fence
++        # is still applied in _pp_result_done_event on both stages.
++        if self.pp_group.is_last_rank:
++            return self._step5_outputs.pop(slot), None
++        return _Step5HostOutput(tensors), None
++
+     def _pp_send_output_to_next_stage(
+         self: Scheduler,
+         next_first_rank_mb_id: int,
+@@ -2048,6 +2200,18 @@
+                     and not _pp_can_skip_output_comm(target)
+                 ):
+                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
++                        if isinstance(pp_outputs_to_send, _Step5HostOutput):
++                            slot = next_first_rank_mb_id
++                            if slot in self._step5_outputs:
++                                raise RuntimeError(f"Step5 output slot {slot} still awaits ACK")
++                            pp_outputs_to_send.copy_done.synchronize()
++                            self._step5_outputs[slot] = pp_outputs_to_send
++                            logger.info_once("Step5 PP sends staged prefill metadata")
++                            return self._pp_send_dict_to_next_stage(
++                                {**pp_outputs_to_send.tensors, _STEP5_SLOT: slot},
++                                async_send=True,
++                                msg_type="output",
++                            )
+                         send_output_work = self._pp_send_dict_to_next_stage(
+                             pp_outputs_to_send.tensors,
+                             async_send=True,
+@@ -2058,8 +2222,11 @@
+         if not self.pp_group.is_last_rank:
+             if pp_outputs:
+                 with torch.profiler.record_function("send_res_dict_to_next_stage"):
++                    tensors = pp_outputs.tensors
++                    if isinstance(pp_outputs, _Step5HostOutput):
++                        tensors = {_STEP5_SLOT: tensors[_STEP5_SLOT]}
+                     send_output_work = self._pp_send_dict_to_next_stage(
+-                        pp_outputs.tensors,
++                        tensors,
+                         async_send=True,
+                         msg_type="output",
+                     )
+@@ -2192,7 +2359,9 @@
+                             logger.info("PP output receive-after-forward fence engaged")
+                             self._pp_recv_forward_fence_logged = True
+                     tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
+-                    next_pp_outputs = PPProxyTensors(tensor_dict)
++                    next_pp_outputs, output_recv_event = self._step5_receive_output(
++                        tensor_dict, output_recv_event, next_mb_id
++                    )
+                 with self.copy_stream_ctx:
+                     self.copy_stream.wait_stream(self.schedule_stream)
+                     if output_recv_event is not None:
+@@ -2377,14 +2546,10 @@
+                 )
+                 if self.pp_group.is_last_rank:
+                     # (last rank) buffer the outputs for async batch depth
+-                    last_rank_comm_queue.append(
+-                        (
+-                            event,
+-                            PPProxyTensors(
+-                                self._pp_prepare_tensor_dict(result, cur_batch)
+-                            ),
+-                        )
+-                    )
++                    output = PPProxyTensors(self._pp_prepare_tensor_dict(result, cur_batch))
++                    if self._step5_output_stream is not None and not result.can_run_cuda_graph:
++                        output = self._step5_stage_output(cur_batch, output)
++                    last_rank_comm_queue.append((event, output))
+         return result, event
+ 
+     def get_rids(

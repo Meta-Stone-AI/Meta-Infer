@@ -1,0 +1,948 @@
+--- a/srt/entrypoints/anthropic/serving.py
++++ b/srt/entrypoints/anthropic/serving.py
+@@ -5,6 +5,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import asyncio
+ import json
+@@ -107,30 +108,43 @@
+     return max(prompt - cached, 0)
+ 
+ 
+-def _anthropic_usage_from_openai(
+-    usage,
+-    *,
+-    include_input: bool,
+-    include_output: bool,
+-    force_zero_output: bool = False,
+-) -> AnthropicUsage:
+-    if usage is None:
+-        return AnthropicUsage(
+-            input_tokens=0 if include_input else None,
+-            output_tokens=0 if include_output else None,
+-        )
++if _mi_hy4:
++    def _anthropic_usage_from_openai(
++        usage,
++        *,
++        include_input: bool,
++        include_output: bool,
++        force_zero_output: bool = False,
++    ) -> AnthropicUsage:
++        if usage is None:
++            return AnthropicUsage(
++                input_tokens=0 if include_input else None,
++                output_tokens=0 if include_output else None,
++            )
+ 
+-    usage_fields: dict[str, int] = {}
+-    cached_tokens = _cached_prompt_tokens(usage)
+-    if include_input:
+-        usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
+-        if cached_tokens:
+-            usage_fields["cache_read_input_tokens"] = cached_tokens
+-    if include_output:
+-        usage_fields["output_tokens"] = (
+-            0 if force_zero_output else (getattr(usage, "completion_tokens", 0) or 0)
++        usage_fields: dict[str, int] = {}
++        cached_tokens = _cached_prompt_tokens(usage)
++        if include_input:
++            usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
++            if cached_tokens:
++                usage_fields["cache_read_input_tokens"] = cached_tokens
++        if include_output:
++            usage_fields["output_tokens"] = (
++                0 if force_zero_output else (getattr(usage, "completion_tokens", 0) or 0)
++            )
++        return AnthropicUsage(**usage_fields)
++else:
++    def _anthropic_usage_from_openai(
++        usage, *, include_zero_cache_read: bool = False
++    ) -> AnthropicUsage:
++        cached_tokens = _cached_prompt_tokens(usage)
++        return AnthropicUsage(
++            input_tokens=_anthropic_input_tokens(usage),
++            output_tokens=getattr(usage, "completion_tokens", 0) or 0,
++            cache_read_input_tokens=(
++                cached_tokens if cached_tokens or include_zero_cache_read else None
++            ),
+         )
+-    return AnthropicUsage(**usage_fields)
+ 
+ 
+ def _extract_system_text(
+@@ -866,26 +880,40 @@
+         content_block_type: Optional[str] = None
+         captured_thinking_signature: str = ""
+         finish_reason: Optional[str] = None
+-        final_usage: Optional[AnthropicUsage] = None
++        if _mi_hy4:
++            final_usage: Optional[AnthropicUsage] = None
++        else:
++            final_usage = _anthropic_usage_from_openai(None, include_zero_cache_read=True)
+         message_started = False
+         had_content_delta = False
+         message_id = f"msg_{uuid.uuid4().hex}"
+         model = anthropic_request.model
+ 
+-        def _message_start_event(usage) -> MessageStartEvent:
+-            return MessageStartEvent(
+-                message=AnthropicMessagesResponse(
+-                    id=message_id,
+-                    content=[],
+-                    model=model,
+-                    usage=_anthropic_usage_from_openai(
+-                        usage,
+-                        include_input=True,
+-                        include_output=True,
+-                        force_zero_output=True,
++        if _mi_hy4:
++            def _message_start_event(usage) -> MessageStartEvent:
++                return MessageStartEvent(
++                    message=AnthropicMessagesResponse(
++                        id=message_id,
++                        content=[],
++                        model=model,
++                        usage=_anthropic_usage_from_openai(
++                            usage,
++                            include_input=True,
++                            include_output=True,
++                            force_zero_output=True,
++                        ),
+                     ),
+-                ),
+-            )
++                )
++        else:
++            def _message_start_event() -> MessageStartEvent:
++                return MessageStartEvent(
++                    message=AnthropicMessagesResponse(
++                        id=message_id,
++                        content=[],
++                        model=model,
++                        usage=AnthropicUsage(input_tokens=0, output_tokens=0),
++                    ),
++                )
+ 
+         def _emit(event: AnthropicStreamEvent) -> str:
+             return _wrap_sse_event(
+@@ -952,21 +980,31 @@
+                 content_block_type = block_type
+             return events
+ 
+-        def _ensure_message_started(usage) -> list[str]:
+-            """Emit message_start exactly once. Returns SSE frames to yield."""
+-            nonlocal message_started
+-            if message_started:
+-                return []
+-            message_started = True
+-            return [_emit(_message_start_event(usage))]
++        if _mi_hy4:
++            def _ensure_message_started(usage) -> list[str]:
++                """Emit message_start exactly once. Returns SSE frames to yield."""
++                nonlocal message_started
++                if message_started:
++                    return []
++                message_started = True
++                return [_emit(_message_start_event(usage))]
++        else:
++            def _ensure_message_started() -> list[str]:
++                """Emit message_start exactly once. Returns SSE frames to yield."""
++                nonlocal message_started
++                if message_started:
++                    return []
++                message_started = True
++                return [_emit(_message_start_event())]
+ 
+         def _build_error_event(error_type: str, message: str) -> ErrorEvent:
+             return ErrorEvent(
+                 error=AnthropicError(type=error_type, message=message),
+             )
+ 
+-        def _flush_on_error(error_type: str, message: str) -> list[str]:
+-            """Build a self-contained terminal SSE sequence on error.
++        if _mi_hy4:
++            def _flush_on_error(error_type: str, message: str) -> list[str]:
++                """Build a self-contained terminal SSE sequence on error.
+ 
+             Guarantees that whatever events we emit on the failure path
+             leave the wire in a valid state: message_start (if not yet
+@@ -975,14 +1013,32 @@
+             content_block_start has no matching content_block_stop, so
+             the close step is mandatory even on the error path.
+             """
+-            frames: list[str] = []
+-            frames.extend(_ensure_message_started(None))
+-            for event in _close_content_block_events():
+-                frames.append(_emit(event))
+-            frames.append(_emit(_build_error_event(error_type, message)))
+-            frames.append(_emit(MessageStopEvent()))
+-            return frames
++                frames: list[str] = []
++                frames.extend(_ensure_message_started(None))
++                for event in _close_content_block_events():
++                    frames.append(_emit(event))
++                frames.append(_emit(_build_error_event(error_type, message)))
++                frames.append(_emit(MessageStopEvent()))
++                return frames
++        else:
++            def _flush_on_error(error_type: str, message: str) -> list[str]:
++                """Build a self-contained terminal SSE sequence on error.
+ 
++            Guarantees that whatever events we emit on the failure path
++            leave the wire in a valid state: message_start (if not yet
++            sent), close any open content block, then ErrorEvent and
++            MessageStopEvent. Strict SDK clients reject streams whose
++            content_block_start has no matching content_block_stop, so
++            the close step is mandatory even on the error path.
++            """
++                frames: list[str] = []
++                frames.extend(_ensure_message_started())
++                for event in _close_content_block_events():
++                    frames.append(_emit(event))
++                frames.append(_emit(_build_error_event(error_type, message)))
++                frames.append(_emit(MessageStopEvent()))
++                return frames
++
+         def _parse_upstream_error(data_str: str) -> Optional[tuple[str, str]]:
+             """Detect an OpenAI handler streaming-error envelope.
+ 
+@@ -1024,206 +1080,226 @@
+                 yield frame
+             return
+ 
+-        while True:
+-            try:
+-                sse_line = await stream_iter.__anext__()
+-            except StopAsyncIteration:
+-                break
+-            except asyncio.CancelledError:
+-                raise
+-            except ValueError as e:
+-                # _generate_chat_stream re-raises ValueError when its own
+-                # ``stream_started`` flag is still False — surface as a
+-                # proper Anthropic error event rather than aborting the
+-                # StreamingResponse generator.
+-                logger.warning("OpenAI stream raised before first chunk: %s", e)
+-                for frame in _flush_on_error(
+-                    "invalid_request_error", str(e) or "Request failed"
+-                ):
+-                    yield frame
+-                return
+-            except Exception as e:
+-                logger.exception("OpenAI stream raised mid-flight: %s", e)
+-                for frame in _flush_on_error("api_error", "Internal server error"):
+-                    yield frame
+-                return
++        if _mi_hy4:
++            while True:
++                try:
++                    sse_line = await stream_iter.__anext__()
++                except StopAsyncIteration:
++                    break
++                except asyncio.CancelledError:
++                    raise
++                except ValueError as e:
++                    # _generate_chat_stream re-raises ValueError when its own
++                    # ``stream_started`` flag is still False — surface as a
++                    # proper Anthropic error event rather than aborting the
++                    # StreamingResponse generator.
++                    logger.warning("OpenAI stream raised before first chunk: %s", e)
++                    for frame in _flush_on_error(
++                        "invalid_request_error", str(e) or "Request failed"
++                    ):
++                        yield frame
++                    return
++                except Exception as e:
++                    logger.exception("OpenAI stream raised mid-flight: %s", e)
++                    for frame in _flush_on_error("api_error", "Internal server error"):
++                        yield frame
++                    return
+ 
+-            if not sse_line.startswith("data: "):
+-                continue
++                if not sse_line.startswith("data: "):
++                    continue
+ 
+-            data_str = sse_line[6:].strip()
+-
+-            if data_str == "[DONE]":
+-                for frame in _ensure_message_started(None):
+-                    yield frame
+-
+-                # No content AND no finish_reason: the backend dropped the
+-                # stream silently. Surface as api_error so clients see the
+-                # failure instead of a fake empty success. If finish_reason
+-                # IS set we trust the backend's signal — a legitimate empty
+-                # completion (max_tokens=1 stop, content filter, etc.)
+-                # deserves a normal message_delta/message_stop pair, not
+-                # an error that triggers SDK retry loops.
+-                if not had_content_delta and finish_reason is None:
+-                    logger.warning(
+-                        "Stream produced no content and no finish_reason "
+-                        "before [DONE]; emitting api_error event"
+-                    )
+-                    yield _emit(
+-                        _build_error_event("api_error", "Backend produced no content")
++                data_str = sse_line[6:].strip()
++
++                if data_str == "[DONE]":
++                    for frame in _ensure_message_started(None):
++                        yield frame
++
++                    # No content AND no finish_reason: the backend dropped the
++                    # stream silently. Surface as api_error so clients see the
++                    # failure instead of a fake empty success. If finish_reason
++                    # IS set we trust the backend's signal — a legitimate empty
++                    # completion (max_tokens=1 stop, content filter, etc.)
++                    # deserves a normal message_delta/message_stop pair, not
++                    # an error that triggers SDK retry loops.
++                    if not had_content_delta and finish_reason is None:
++                        logger.warning(
++                            "Stream produced no content and no finish_reason "
++                            "before [DONE]; emitting api_error event"
++                        )
++                        yield _emit(
++                            _build_error_event("api_error", "Backend produced no content")
++                        )
++                        yield _emit(MessageStopEvent())
++                        continue
++
++                    # Close any open content block
++                    for event in _close_content_block_events():
++                        yield _emit(event)
++
++                    # Emit message_delta with stop_reason and usage
++                    effective_finish = finish_reason or "stop"
++                    if effective_finish not in STOP_REASON_MAP:
++                        logger.warning(
++                            "Unmapped streaming finish_reason %r; defaulting to end_turn",
++                            effective_finish,
++                        )
++                    stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
++                    yield _emit(
++                        MessageDeltaEvent(
++                            delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
++                            usage=final_usage or AnthropicUsage(output_tokens=0),
++                        )
+                     )
++
+                     yield _emit(MessageStopEvent())
+                     continue
+ 
+-                # Close any open content block
+-                for event in _close_content_block_events():
+-                    yield _emit(event)
++                # Parse the OpenAI chunk
++                try:
++                    chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
++                except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
++                    # First check whether this is the OpenAI handler's
++                    # streaming error envelope (validator rejects it because
++                    # it lacks id/choices/created/model). Forwarding the real
++                    # type/message keeps the failure debuggable instead of
++                    # collapsing every backend error into "Stream processing
++                    # error".
++                    upstream = _parse_upstream_error(data_str)
++                    if upstream is not None:
++                        error_type, error_message = upstream
++                        logger.warning(
++                            "Forwarding upstream stream error (%s): %s",
++                            error_type,
++                            error_message,
++                        )
++                        for frame in _flush_on_error(error_type, error_message):
++                            yield frame
++                        return
+ 
+-                # Emit message_delta with stop_reason and usage
+-                effective_finish = finish_reason or "stop"
+-                if effective_finish not in STOP_REASON_MAP:
+                     logger.warning(
+-                        "Unmapped streaming finish_reason %r; defaulting to end_turn",
+-                        effective_finish,
++                        "Failed to parse Anthropic stream chunk (%s): %s",
++                        type(e).__name__,
++                        data_str[:200],
+                     )
+-                stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
+-                yield _emit(
+-                    MessageDeltaEvent(
+-                        delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+-                        usage=final_usage or AnthropicUsage(output_tokens=0),
++                    for frame in _flush_on_error("api_error", "Stream processing error"):
++                        yield frame
++                    return
++
++                if chunk.usage is not None:
++                    final_usage = _anthropic_usage_from_openai(
++                        chunk.usage,
++                        include_input=False,
++                        include_output=True,
+                     )
+-                )
+ 
+-                yield _emit(MessageStopEvent())
+-                continue
++                # Usage-only chunk (empty choices with usage info)
++                if not chunk.choices and chunk.usage:
++                    continue
+ 
+-            # Parse the OpenAI chunk
+-            try:
+-                chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
+-            except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
+-                # First check whether this is the OpenAI handler's
+-                # streaming error envelope (validator rejects it because
+-                # it lacks id/choices/created/model). Forwarding the real
+-                # type/message keeps the failure debuggable instead of
+-                # collapsing every backend error into "Stream processing
+-                # error".
+-                upstream = _parse_upstream_error(data_str)
+-                if upstream is not None:
+-                    error_type, error_message = upstream
+-                    logger.warning(
+-                        "Forwarding upstream stream error (%s): %s",
+-                        error_type,
+-                        error_message,
+-                    )
+-                    for frame in _flush_on_error(error_type, error_message):
+-                        yield frame
+-                    return
++                if not chunk.choices:
++                    continue
+ 
+-                logger.warning(
+-                    "Failed to parse Anthropic stream chunk (%s): %s",
+-                    type(e).__name__,
+-                    data_str[:200],
+-                )
+-                for frame in _flush_on_error("api_error", "Stream processing error"):
+-                    yield frame
+-                return
++                choice = chunk.choices[0]
+ 
+-            if chunk.usage is not None:
+-                final_usage = _anthropic_usage_from_openai(
+-                    chunk.usage,
+-                    include_input=False,
+-                    include_output=True,
++                # Capture finish_reason on this chunk but DO NOT short-circuit:
++                # some OpenAI-compatible backends pack the final content token
++                # (or last tool-args fragment) into the same chunk as
++                # finish_reason. Skipping delta processing would silently drop
++                # that payload — sometimes the whole completion if it was a
++                # one-token reply. Fall through to the delta handlers below.
++                if choice.finish_reason is not None:
++                    finish_reason = choice.finish_reason
++
++                delta = choice.delta
++
++                # Defer message_start until the first chunk carrying real prompt
++                # usage or content. OpenAI streams emit a role-only chunk before
++                # usage is available; emitting message_start there would ship
++                # input_tokens=0 to the client.
++                has_delta_payload = bool(
++                    delta.reasoning_content
++                    or delta.tool_calls
++                    or (delta.content is not None and delta.content != "")
++                    or chunk.usage
+                 )
++                # The finish_reason chunk should also flip message_started so a
++                # zero-content completion (the path that previously fired the
++                # 'Backend produced no content' error) emits the standard
++                # message_start before [DONE] closes the stream.
++                if (
++                    has_delta_payload or choice.finish_reason is not None
++                ) and not message_started:
++                    yield _emit(_message_start_event(chunk.usage))
++                    message_started = True
+ 
+-            # Usage-only chunk (empty choices with usage info)
+-            if not chunk.choices and chunk.usage:
+-                continue
++                if (
++                    not has_delta_payload
++                    and delta.role == "assistant"
++                    and (delta.content is None or delta.content == "")
++                ):
++                    continue
+ 
+-            if not chunk.choices:
+-                continue
++                # Handle reasoning content deltas
++                if delta.reasoning_content:
++                    for event in _ensure_content_block_events(
++                        "thinking",
++                        ThinkingBlock(thinking=""),
++                    ):
++                        yield _emit(event)
+ 
+-            choice = chunk.choices[0]
++                    yield _emit(
++                        ContentBlockDeltaEvent(
++                            index=content_block_index,
++                            delta=ThinkingDelta(thinking=delta.reasoning_content),
++                        )
++                    )
++                    had_content_delta = True
+ 
+-            # Capture finish_reason on this chunk but DO NOT short-circuit:
+-            # some OpenAI-compatible backends pack the final content token
+-            # (or last tool-args fragment) into the same chunk as
+-            # finish_reason. Skipping delta processing would silently drop
+-            # that payload — sometimes the whole completion if it was a
+-            # one-token reply. Fall through to the delta handlers below.
+-            if choice.finish_reason is not None:
+-                finish_reason = choice.finish_reason
++                # Handle tool call deltas
++                if delta.tool_calls:
++                    for tc in delta.tool_calls:
++                        tc_id = tc.id
++                        tc_func = tc.function
+ 
+-            delta = choice.delta
++                        # New tool call: always close the previous block (even if
++                        # it was also tool_use — each tool needs its own index)
++                        # and start a fresh one.
++                        if tc_func and tc_func.name:
++                            for event in _ensure_content_block_events(
++                                "tool_use",
++                                ToolUseBlock(
++                                    id=tc_id or f"toolu_{uuid.uuid4().hex}",
++                                    name=tc_func.name,
++                                    input={},
++                                ),
++                                force_new=True,
++                            ):
++                                yield _emit(event)
++                            # A zero-argument tool call may never emit an
++                            # input_json_delta; the tool_use start block itself is
++                            # still meaningful content because it carries id/name.
++                            had_content_delta = True
+ 
+-            # Defer message_start until the first chunk carrying real prompt
+-            # usage or content. OpenAI streams emit a role-only chunk before
+-            # usage is available; emitting message_start there would ship
+-            # input_tokens=0 to the client.
+-            has_delta_payload = bool(
+-                delta.reasoning_content
+-                or delta.tool_calls
+-                or (delta.content is not None and delta.content != "")
+-                or chunk.usage
+-            )
+-            # The finish_reason chunk should also flip message_started so a
+-            # zero-content completion (the path that previously fired the
+-            # 'Backend produced no content' error) emits the standard
+-            # message_start before [DONE] closes the stream.
+-            if (
+-                has_delta_payload or choice.finish_reason is not None
+-            ) and not message_started:
+-                yield _emit(_message_start_event(chunk.usage))
+-                message_started = True
++                            if tc_func.arguments:
++                                yield _emit(
++                                    ContentBlockDeltaEvent(
++                                        index=content_block_index,
++                                        delta=InputJsonDelta(
++                                            partial_json=tc_func.arguments,
++                                        ),
++                                    )
++                                )
++                                had_content_delta = True
+ 
+-            if (
+-                not has_delta_payload
+-                and delta.role == "assistant"
+-                and (delta.content is None or delta.content == "")
+-            ):
+-                continue
+-
+-            # Handle reasoning content deltas
+-            if delta.reasoning_content:
+-                for event in _ensure_content_block_events(
+-                    "thinking",
+-                    ThinkingBlock(thinking=""),
+-                ):
+-                    yield _emit(event)
+-
+-                yield _emit(
+-                    ContentBlockDeltaEvent(
+-                        index=content_block_index,
+-                        delta=ThinkingDelta(thinking=delta.reasoning_content),
+-                    )
+-                )
+-                had_content_delta = True
+-
+-            # Handle tool call deltas
+-            if delta.tool_calls:
+-                for tc in delta.tool_calls:
+-                    tc_id = tc.id
+-                    tc_func = tc.function
+-
+-                    # New tool call: always close the previous block (even if
+-                    # it was also tool_use — each tool needs its own index)
+-                    # and start a fresh one.
+-                    if tc_func and tc_func.name:
+-                        for event in _ensure_content_block_events(
+-                            "tool_use",
+-                            ToolUseBlock(
+-                                id=tc_id or f"toolu_{uuid.uuid4().hex}",
+-                                name=tc_func.name,
+-                                input={},
+-                            ),
+-                            force_new=True,
+-                        ):
+-                            yield _emit(event)
+-                        # A zero-argument tool call may never emit an
+-                        # input_json_delta; the tool_use start block itself is
+-                        # still meaningful content because it carries id/name.
+-                        had_content_delta = True
+-
+-                        if tc_func.arguments:
++                        elif tc_func and tc_func.arguments:
++                            # Continuing arguments for current tool call
++                            if content_block_type != "tool_use":
++                                logger.warning(
++                                    "Dropping tool_call argument delta with no "
++                                    "open tool_use block: %r",
++                                    (tc_func.arguments or "")[:100],
++                                )
++                                continue
+                             yield _emit(
+                                 ContentBlockDeltaEvent(
+                                     index=content_block_index,
+@@ -1234,41 +1310,264 @@
+                             )
+                             had_content_delta = True
+ 
+-                    elif tc_func and tc_func.arguments:
+-                        # Continuing arguments for current tool call
+-                        if content_block_type != "tool_use":
+-                            logger.warning(
+-                                "Dropping tool_call argument delta with no "
+-                                "open tool_use block: %r",
+-                                (tc_func.arguments or "")[:100],
+-                            )
+-                            continue
++                # Handle text content deltas
++                if delta.content is not None and delta.content != "":
++                    for event in _ensure_content_block_events(
++                        "text",
++                        TextBlock(text=""),
++                    ):
++                        yield _emit(event)
++
++                    yield _emit(
++                        ContentBlockDeltaEvent(
++                            index=content_block_index,
++                            delta=TextDelta(text=delta.content),
++                        )
++                    )
++                    had_content_delta = True
++        else:
++            while True:
++                try:
++                    sse_line = await stream_iter.__anext__()
++                except StopAsyncIteration:
++                    break
++                except asyncio.CancelledError:
++                    raise
++                except ValueError as e:
++                    # _generate_chat_stream re-raises ValueError when its own
++                    # ``stream_started`` flag is still False — surface as a
++                    # proper Anthropic error event rather than aborting the
++                    # StreamingResponse generator.
++                    logger.warning("OpenAI stream raised before first chunk: %s", e)
++                    for frame in _flush_on_error(
++                        "invalid_request_error", str(e) or "Request failed"
++                    ):
++                        yield frame
++                    return
++                except Exception as e:
++                    logger.exception("OpenAI stream raised mid-flight: %s", e)
++                    for frame in _flush_on_error("api_error", "Internal server error"):
++                        yield frame
++                    return
++
++                if not sse_line.startswith("data: "):
++                    continue
++
++                data_str = sse_line[6:].strip()
++
++                if data_str == "[DONE]":
++                    for frame in _ensure_message_started():
++                        yield frame
++
++                    # No content AND no finish_reason: the backend dropped the
++                    # stream silently. Surface as api_error so clients see the
++                    # failure instead of a fake empty success. If finish_reason
++                    # IS set we trust the backend's signal — a legitimate empty
++                    # completion (max_tokens=1 stop, content filter, etc.)
++                    # deserves a normal message_delta/message_stop pair, not
++                    # an error that triggers SDK retry loops.
++                    if not had_content_delta and finish_reason is None:
++                        logger.warning(
++                            "Stream produced no content and no finish_reason "
++                            "before [DONE]; emitting api_error event"
++                        )
+                         yield _emit(
+-                            ContentBlockDeltaEvent(
+-                                index=content_block_index,
+-                                delta=InputJsonDelta(
+-                                    partial_json=tc_func.arguments,
+-                                ),
+-                            )
++                            _build_error_event("api_error", "Backend produced no content")
+                         )
+-                        had_content_delta = True
++                        yield _emit(MessageStopEvent())
++                        continue
+ 
+-            # Handle text content deltas
+-            if delta.content is not None and delta.content != "":
+-                for event in _ensure_content_block_events(
+-                    "text",
+-                    TextBlock(text=""),
+-                ):
+-                    yield _emit(event)
++                    # Close any open content block
++                    for event in _close_content_block_events():
++                        yield _emit(event)
+ 
+-                yield _emit(
+-                    ContentBlockDeltaEvent(
+-                        index=content_block_index,
+-                        delta=TextDelta(text=delta.content),
++                    # Emit message_delta with stop_reason and usage
++                    effective_finish = finish_reason or "stop"
++                    if effective_finish not in STOP_REASON_MAP:
++                        logger.warning(
++                            "Unmapped streaming finish_reason %r; defaulting to end_turn",
++                            effective_finish,
++                        )
++                    stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
++                    yield _emit(
++                        MessageDeltaEvent(
++                            delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
++                            usage=final_usage,
++                        )
+                     )
++
++                    yield _emit(MessageStopEvent())
++                    continue
++
++                # Parse the OpenAI chunk
++                try:
++                    chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
++                except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
++                    # First check whether this is the OpenAI handler's
++                    # streaming error envelope (validator rejects it because
++                    # it lacks id/choices/created/model). Forwarding the real
++                    # type/message keeps the failure debuggable instead of
++                    # collapsing every backend error into "Stream processing
++                    # error".
++                    upstream = _parse_upstream_error(data_str)
++                    if upstream is not None:
++                        error_type, error_message = upstream
++                        logger.warning(
++                            "Forwarding upstream stream error (%s): %s",
++                            error_type,
++                            error_message,
++                        )
++                        for frame in _flush_on_error(error_type, error_message):
++                            yield frame
++                        return
++
++                    logger.warning(
++                        "Failed to parse Anthropic stream chunk (%s): %s",
++                        type(e).__name__,
++                        data_str[:200],
++                    )
++                    for frame in _flush_on_error("api_error", "Stream processing error"):
++                        yield frame
++                    return
++
++                if chunk.usage is not None:
++                    final_usage = _anthropic_usage_from_openai(
++                        chunk.usage,
++                        include_zero_cache_read=True,
++                    )
++
++                # Usage-only chunk (empty choices with usage info)
++                if not chunk.choices and chunk.usage:
++                    continue
++
++                if not chunk.choices:
++                    continue
++
++                choice = chunk.choices[0]
++
++                # Capture finish_reason on this chunk but DO NOT short-circuit:
++                # some OpenAI-compatible backends pack the final content token
++                # (or last tool-args fragment) into the same chunk as
++                # finish_reason. Skipping delta processing would silently drop
++                # that payload — sometimes the whole completion if it was a
++                # one-token reply. Fall through to the delta handlers below.
++                if choice.finish_reason is not None:
++                    finish_reason = choice.finish_reason
++
++                delta = choice.delta
++
++                # GLM reports zero usage at message_start and the cumulative
++                # counters in message_delta. Skip the role-only upstream chunk.
++                has_delta_payload = bool(
++                    delta.reasoning_content
++                    or delta.tool_calls
++                    or (delta.content is not None and delta.content != "")
++                    or chunk.usage
+                 )
+-                had_content_delta = True
++                # The finish_reason chunk should also flip message_started so a
++                # zero-content completion (the path that previously fired the
++                # 'Backend produced no content' error) emits the standard
++                # message_start before [DONE] closes the stream.
++                if (
++                    has_delta_payload or choice.finish_reason is not None
++                ) and not message_started:
++                    yield _emit(_message_start_event())
++                    message_started = True
+ 
++                if (
++                    not has_delta_payload
++                    and delta.role == "assistant"
++                    and (delta.content is None or delta.content == "")
++                ):
++                    continue
++
++                # Handle reasoning content deltas
++                if delta.reasoning_content:
++                    for event in _ensure_content_block_events(
++                        "thinking",
++                        ThinkingBlock(thinking=""),
++                    ):
++                        yield _emit(event)
++
++                    yield _emit(
++                        ContentBlockDeltaEvent(
++                            index=content_block_index,
++                            delta=ThinkingDelta(thinking=delta.reasoning_content),
++                        )
++                    )
++                    had_content_delta = True
++
++                # Handle tool call deltas
++                if delta.tool_calls:
++                    for tc in delta.tool_calls:
++                        tc_id = tc.id
++                        tc_func = tc.function
++
++                        # New tool call: always close the previous block (even if
++                        # it was also tool_use — each tool needs its own index)
++                        # and start a fresh one.
++                        if tc_func and tc_func.name:
++                            for event in _ensure_content_block_events(
++                                "tool_use",
++                                ToolUseBlock(
++                                    id=tc_id or f"toolu_{uuid.uuid4().hex}",
++                                    name=tc_func.name,
++                                    input={},
++                                ),
++                                force_new=True,
++                            ):
++                                yield _emit(event)
++                            # A zero-argument tool call may never emit an
++                            # input_json_delta; the tool_use start block itself is
++                            # still meaningful content because it carries id/name.
++                            had_content_delta = True
++
++                            if tc_func.arguments:
++                                yield _emit(
++                                    ContentBlockDeltaEvent(
++                                        index=content_block_index,
++                                        delta=InputJsonDelta(
++                                            partial_json=tc_func.arguments,
++                                        ),
++                                    )
++                                )
++                                had_content_delta = True
++
++                        elif tc_func and tc_func.arguments:
++                            # Continuing arguments for current tool call
++                            if content_block_type != "tool_use":
++                                logger.warning(
++                                    "Dropping tool_call argument delta with no "
++                                    "open tool_use block: %r",
++                                    (tc_func.arguments or "")[:100],
++                                )
++                                continue
++                            yield _emit(
++                                ContentBlockDeltaEvent(
++                                    index=content_block_index,
++                                    delta=InputJsonDelta(
++                                        partial_json=tc_func.arguments,
++                                    ),
++                                )
++                            )
++                            had_content_delta = True
++
++                # Handle text content deltas
++                if delta.content is not None and delta.content != "":
++                    for event in _ensure_content_block_events(
++                        "text",
++                        TextBlock(text=""),
++                    ):
++                        yield _emit(event)
++
++                    yield _emit(
++                        ContentBlockDeltaEvent(
++                            index=content_block_index,
++                            delta=TextDelta(text=delta.content),
++                        )
++                    )
++                    had_content_delta = True
++
+     def _convert_response(
+         self, response: ChatCompletionResponse
+     ) -> AnthropicMessagesResponse:
+@@ -1335,17 +1634,26 @@
+         if not content:
+             content.append(TextBlock(text=""))
+ 
+-        return AnthropicMessagesResponse(
+-            id=f"msg_{uuid.uuid4().hex}",
+-            content=content,
+-            model=response.model,
+-            stop_reason=stop_reason,
+-            usage=_anthropic_usage_from_openai(
+-                response.usage,
+-                include_input=True,
+-                include_output=True,
+-            ),
+-        )
++        if _mi_hy4:
++            return AnthropicMessagesResponse(
++                id=f"msg_{uuid.uuid4().hex}",
++                content=content,
++                model=response.model,
++                stop_reason=stop_reason,
++                usage=_anthropic_usage_from_openai(
++                    response.usage,
++                    include_input=True,
++                    include_output=True,
++                ),
++            )
++        else:
++            return AnthropicMessagesResponse(
++                id=f"msg_{uuid.uuid4().hex}",
++                content=content,
++                model=response.model,
++                stop_reason=stop_reason,
++                usage=_anthropic_usage_from_openai(response.usage),
++            )
+ 
+     def _convert_openai_error_response(self, response) -> JSONResponse:
+         """Forward an upstream OpenAI-handler error as an Anthropic error.

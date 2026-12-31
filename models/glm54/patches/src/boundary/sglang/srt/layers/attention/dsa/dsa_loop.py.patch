@@ -1,0 +1,312 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_loop.py
++++ b/sglang/srt/layers/attention/dsa/dsa_loop.py
+@@ -1475,6 +1475,39 @@
+     return torch.where(slots < 0, slots.to(translated.dtype), translated)
+ 
+ 
++def _localize_current_bank_dcp(
++    backend,
++    *,
++    layer: RadixAttention,
++    slots: torch.Tensor,
++    valid_rows: torch.Tensor,
++    lengths: torch.Tensor,
++):
++    """Compact widened current-bank slots into this DCP rank's full-pool rows.
++
++    The first correctness port uses the full pool for both banks. Window-subpool
++    translation must be composed with ownership separately and is rejected here
++    rather than accidentally translating an already-collapsed row a second time.
++    """
++    if backend.attn_dcp_size == 1:
++        return slots, lengths
++    if backend.dsa_shards_index_k or _in_window_pool(backend, layer):
++        raise NotImplementedError(
++            "GLM LoopLM DCP4 currently requires unsharded index-K and "
++            "--disable-hybrid-swa-memory for the current bank"
++        )
++    from sglang.kernels.ops.attention.dsa.transform_index import (
++        transform_index_page_table_dcp,
++    )
++
++    # A graph-padding row must not turn reserved slot 0 into a real key on rank 0.
++    owned_input = torch.where(valid_rows.reshape(-1, 1), slots, -1)
++    local_slots, owned_counts = transform_index_page_table_dcp(
++        owned_input.contiguous(), backend.attn_dcp_size, backend.attn_dcp_rank
++    )
++    return local_slots, owned_counts
++
++
+ def _current_bank_window(
+     backend,
+     *,
+@@ -1538,6 +1571,13 @@
+                     leading_in_range=leading_in_range,
+                     full_to_swa_map=full_to_swa_map,
+                 )
++                slots, lengths = _localize_current_bank_dcp(
++                    backend,
++                    layer=layer,
++                    slots=slots,
++                    valid_rows=valid_rows,
++                    lengths=lengths,
++                )
+                 if shared is not None:
+                     shared.slots, shared.valid_rows, shared.lengths = (
+                         slots,
+@@ -1565,6 +1605,13 @@
+     lengths = torch.where(valid_rows, (positions + 1).clamp(max=window), 1).to(
+         torch.int32
+     )
++    slots, lengths = _localize_current_bank_dcp(
++        backend,
++        layer=layer,
++        slots=slots,
++        valid_rows=valid_rows,
++        lengths=lengths,
++    )
+     if shared is not None:
+         shared.slots, shared.valid_rows, shared.lengths = slots, valid_rows, lengths
+         shared.leading_in_range = leading_in_range
+@@ -1605,6 +1652,19 @@
+     window_ids = _window_slot_ids(
+         backend, full_ids, in_window=_in_window_pool(backend, layer)
+     ).clamp_min(0)
++    # Only the current bank has a finite horizon. For a single request
++    # every CP shard needs at most the global chunk and W-1 earlier keys.
++    # Keep the entire prefix Top-K bank and all multi-request cases unchanged.
++    prefix_lens = forward_batch.extend_prefix_lens_cpu
++    skip = 0
++    if (
++        prefix_lens is not None and len(prefix_lens) == 1
++        and len(backend.forward_metadata.indexer_seq_lens_cpu) == 1
++        and full_ids.numel() == int(forward_batch.seq_lens_cpu[0])
++        and not _in_window_pool(backend, layer)
++    ):
++        skip = max(0, int(prefix_lens[0]) - layer.loop_window + 1)
++        window_ids = window_ids[skip:]
+     valid_rows = valid_query_rows(forward_batch, num_rows)
+     positions = _padded_positions(
+         local_query_rows(forward_batch, forward_batch.positions), num_rows
+@@ -1614,7 +1674,7 @@
+     logical = positions.reshape(-1, 1) + backend.loop_window_offsets(
+         layer.loop_window, leading_in_range=False
+     ).reshape(1, -1)
+-    slots = torch.where(logical >= 0, logical + bases.reshape(-1, 1), -1)
++    slots = torch.where(logical >= skip, logical + bases.reshape(-1, 1) - skip, -1)
+     slots = torch.where(valid_rows.reshape(-1, 1), slots, 0).to(dtype)
+     return (
+         gather_packed_kv(prefix_kv, full_ids),
+@@ -1634,7 +1694,8 @@
+     sm_scale: float,
+     v_head_dim: int,
+     ragged: bool = False,
+-) -> torch.Tensor:
++    topk_indices: Optional[torch.Tensor] = None,
++):
+     """Run the prefix and current banks and merge them into one softmax.
+ 
+     ``q_all`` holds ``layer.tp_q_head_num`` real heads, alone or leading a
+@@ -1642,10 +1703,33 @@
+     physical slots, or with ``ragged`` rows of the batch's ragged token order.
+     """
+     num_rows = q_all.shape[0]
++    dcp_gathered = getattr(
++        backend.forward_metadata, "dcp_gathered_prefill", False
++    )
++    dcp_partial = (
++        backend.attn_dcp_size > 1
++        and not backend.dsa_shards_index_k
++        and not dcp_gathered
++    )
++    if backend.attn_dcp_size > 1 and (
++        dcp_gathered
++        or ragged
++        or backend.dsa_shards_index_k
++        or _in_window_pool(backend, layer)
++    ):
++        raise NotImplementedError(
++            "GLM LoopLM DCP4 requires PAGED physical full-pool slots, "
++            "unsharded index-K and --disable-hybrid-swa-memory"
++        )
+     if num_rows == 0:
+         # An idle DP rank still runs every slot for the MoE collectives;
+         # the merge cannot launch a zero-row grid.
+-        return q_all.new_empty((0, layer.tp_q_head_num, v_head_dim))
++        out = q_all.new_empty((0, layer.tp_q_head_num, v_head_dim))
++        if dcp_partial:
++            return out, q_all.new_empty(
++                (0, layer.tp_q_head_num), dtype=torch.float32
++            )
++        return out
+ 
+     window = layer.loop_window
+     if prefix_slots.shape[-1] % SPARSE_TOPK_GRANULARITY or (
+@@ -1662,7 +1746,13 @@
+     # Dequantized banks are addressed by the indices built below, not by the
+     # pool slots the extra-KV launch rebuilds for its window.
+     packed = is_packed_kv(backend, prefix_kv)
++    if dcp_partial and packed and not is_packed_kv(backend, current_kv):
++        raise ValueError("DCP dual-bank storage format mismatch")
++    # Both local tables must be formed before dequant_selected rewrites
++    # physical slots as compact indices. Keep the per-rank lengths for LSE.
+     reads_pool_rows = not ragged and not packed
++    prefix_lengths = None
++    current_lengths = None
+     if ragged:
+         prefix_kv, current_kv, current_slots, valid_rows = _ragged_banks(
+             backend,
+@@ -1674,7 +1764,7 @@
+             dtype=prefix_slots.dtype,
+         )
+     else:
+-        current_slots, valid_rows, _ = _current_bank_window(
++        current_slots, valid_rows, current_lengths = _current_bank_window(
+             backend,
+             layer=layer,
+             forward_batch=forward_batch,
+@@ -1682,6 +1772,22 @@
+             dtype=prefix_slots.dtype,
+             leading_in_range=False,
+         )
++        if dcp_partial:
++            from sglang.srt.layers.attention.dsa.dsa_dcp import (
++                localize_dcp_page_table,
++            )
++
++            prefix_slots, prefix_lengths = localize_dcp_page_table(
++                backend._dcp_loop_prefix_page_table_cache,
++                metadata=backend.forward_metadata,
++                layer_id=layer.layer_id,
++                topk_indices=topk_indices,
++                page_table=torch.where(
++                    valid_rows.reshape(-1, 1), prefix_slots, -1
++                ).contiguous(),
++                dcp_size=backend.attn_dcp_size,
++                dcp_rank=backend.attn_dcp_rank,
++            )
+         if packed:
+             prefix_kv, prefix_slots = dequant_selected(prefix_kv, prefix_slots)
+             current_kv, current_slots = dequant_selected(current_kv, current_slots)
+@@ -1693,7 +1799,7 @@
+                 "cache is read by trtllm"
+             )
+ 
+-    if reads_pool_rows and fused_extra_kv_prefill_applies(
++    if not dcp_partial and reads_pool_rows and fused_extra_kv_prefill_applies(
+         backend,
+         layer=layer,
+         forward_batch=forward_batch,
+@@ -1720,6 +1826,7 @@
+         sm_scale=sm_scale,
+         v_head_dim=v_head_dim,
+         return_lse=True,
++        topk_length=prefix_lengths,
+     )
+     current_out, current_lse = backend._forward_flashmla_sparse(
+         q_all=q_all,
+@@ -1728,17 +1835,30 @@
+         sm_scale=sm_scale,
+         v_head_dim=v_head_dim,
+         return_lse=True,
+-    )
+-    # The legacy sparse kernel reports base-2 statistics; the merge takes
+-    # natural-log LSEs.
+-    return _merge_banks(
++        topk_length=current_lengths,
++    )
++    # Legacy FlashMLA reports base-2 statistics. The SM120 Triton implementation
++    # returns natural-log LSEs directly and needs no base conversion.
++    sm120_triton = (
++        backend.device_sm_major == 12
++        and getattr(backend, "device_is_cuda", True)
++        and prefix_kv.dtype == torch.bfloat16
++    )
++    merged = _merge_banks(
+         backend,
+         prefix=(prefix_out, prefix_lse),
+         current=(current_out, current_lse),
+         num_heads=layer.tp_q_head_num,
+-        lse_scale=math.log(2.0),
++        lse_scale=1.0 if sm120_triton else math.log(2.0),
+         valid_rows=valid_rows,
+-    )
++        return_lse=dcp_partial,
++    )
++    if dcp_partial:
++        merged_out, merged_lse = merged
++        # Replicated DSA DCP reduction consumes base-2 partial statistics;
++        # _merge_banks exposes natural-log LSE for its two-bank composition.
++        return merged_out, merged_lse * math.log2(math.e)
++    return merged
+ 
+ 
+ # FlashMLA's extra-KV sparse prefill: the head counts it runs (Q padded to 64) and its
+@@ -1994,11 +2114,13 @@
+     lse_scale: float,
+     valid_rows: torch.Tensor,
+     out: Optional[torch.Tensor] = None,
+-) -> torch.Tensor:
+-    """One softmax over both banks' ``(out, lse)`` real heads, as a contiguous
+-    ``[rows, num_heads, dim]``; ``lse * lse_scale`` must be natural-log.
+-
+-    Padding rows read slot 0 in both banks and their logits are dropped.
++    return_lse: bool = False,
++):
++    """Merge two banks into one softmax over their concatenated keys.
++
++    ``lse * lse_scale`` is natural-log. With ``return_lse`` the result is
++    ``(output, natural-log LSE)`` for the outer DCP reduction. Empty banks and
++    padding rows are masked explicitly so two empty banks cannot produce NaN.
+     Caller-supplied ``out`` is supported on SM100+ only.
+     """
+     from sglang.kernels.ops.attention.merge_state import merge_attn_banks
+@@ -2007,7 +2129,7 @@
+     (prefix_out, prefix_lse), (current_out, current_lse) = prefix, current
+     prefix_out, current_out = prefix_out[:, :num_heads], current_out[:, :num_heads]
+     prefix_lse, current_lse = prefix_lse[:, :num_heads], current_lse[:, :num_heads]
+-    if backend.device_sm_major >= 10:
++    if backend.device_sm_major >= 10 and not return_lse:
+         return merge_attn_banks(
+             prefix_out,
+             prefix_lse,
+@@ -2019,15 +2141,33 @@
+         )
+     if out is not None:
+         raise ValueError("caller-supplied merge output requires SM100+")
++
+     # sgl-kernel's SM90 merge_state is built with fast math, which the fused
+-    # merge does not reproduce; keep that kernel's rounding on Hopper.
+-    out, _ = merge_state(
++    # merge does not reproduce; keep that kernel's rounding on Hopper. Sanitize
++    # infinities first: its -inf - -inf case otherwise contaminates the output.
++    prefix_lse = prefix_lse * lse_scale
++    current_lse = current_lse * lse_scale
++    prefix_empty = torch.isinf(prefix_lse)
++    current_empty = torch.isinf(current_lse)
++    both_empty = prefix_empty & current_empty
++    prefix_out = torch.where(prefix_empty.unsqueeze(-1), 0, prefix_out)
++    current_out = torch.where(current_empty.unsqueeze(-1), 0, current_out)
++    prefix_lse = torch.where(prefix_empty, -torch.inf, prefix_lse)
++    current_lse = torch.where(current_empty, -torch.inf, current_lse)
++    safe_prefix_lse = torch.where(both_empty, 0, prefix_lse)
++    safe_current_lse = torch.where(both_empty, 0, current_lse)
++    merged_out, merged_lse = merge_state(
+         prefix_out.contiguous(),
+-        (prefix_lse * lse_scale).contiguous(),
++        safe_prefix_lse.contiguous(),
+         current_out.contiguous(),
+-        (current_lse * lse_scale).contiguous(),
+-    )
+-    return torch.where(valid_rows.reshape(-1, 1, 1), out, 0)
++        safe_current_lse.contiguous(),
++    )
++    live = valid_rows.reshape(-1, 1) & ~both_empty
++    merged_out = torch.where(live.unsqueeze(-1), merged_out, 0)
++    if return_lse:
++        merged_lse = torch.where(live, merged_lse, -torch.inf)
++        return merged_out, merged_lse
++    return merged_out
+ 
+ 
+ def _trtllm_sparse_with_lse(

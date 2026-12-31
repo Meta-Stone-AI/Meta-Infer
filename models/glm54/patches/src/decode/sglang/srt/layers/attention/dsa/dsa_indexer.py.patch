@@ -1,0 +1,85 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -1,5 +1,12 @@
+ from __future__ import annotations
+ 
++import os
++
++_GLM54_INDEX = os.getenv("METAINFER_GLM54_DECODE_INDEXER_MODE", "off")
++_GLM54_FIRST = int(os.getenv("METAINFER_GLM54_DECODE_INDEXER_MIN_ROWS", "32"))
++_GLM54_INDEX_MARKS = set()
++if _GLM54_INDEX not in ("off", "pair", "split", "both"):
++    raise ValueError("unknown METAINFER_GLM54_DECODE_INDEXER_MODE mode")
+ import contextlib
+ import logging
+ from enum import Enum
+@@ -2315,6 +2322,69 @@
+                 )
+             return metadata.topk_transform(logits_chunk, self.index_topk)
+ 
++        if (
++            _GLM54_INDEX != "off"
++            and _is_cuda
++            and is_target_verify
++            and uses_deepgemm
++            and not use_dg_native
++            and not use_cute_dsl
++            and dcp_size == 1
++            and not dsa_shards_index_k()
++            and getattr(metadata, "dcp_size", 1) == 4
++            and self.index_topk == 2048
++            and envs.SGLANG_DSA_FUSE_TOPK.get()
++            and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
++            and metadata.topk_transform_method == TopkTransformMethod.PAGED
++            and ctx_2d is not None
++            and chunk_units is None
++        ):
++            from metainfer_glm54.decode_indexer import eligible, score, split_select
++
++            if eligible(
++                _GLM54_INDEX,
++                _GLM54_FIRST,
++                q_offset,
++                B,
++                q_fp8,
++                weights,
++                seqlens_32_2d,
++                block_tables,
++                metadata,
++                get_platform(),
++            ):
++                group = get_parallel().dcp_group
++                assert group.world_size == 4
++                rank = group.rank_in_group
++                # Select a path based only on fixed deployment and graph shapes.
++                # No token lengths, host reads, or per-rank timing participate.
++                a, lo, hi = score(
++                    q_fp8,
++                    kv_cache_fp8,
++                    weights,
++                    seqlens_32_2d,
++                    block_tables,
++                    self.sm_count,
++                    _GLM54_INDEX,
++                    rank,
++                    self._paged_mqa_logits,
++                    resolve_paged_mqa_logits_metadata_fn(),
++                )
++                full_lens = metadata.get_seqlens_expanded().contiguous()
++                self._mask_init_and_local_tokens(a, full_lens[lo:hi])
++                if _GLM54_INDEX == "pair":
++                    result = metadata.topk_transform(a, self.index_topk)
++                else:
++                    result = split_select(a, full_lens, block_tables, lo, hi, group.all_gather_into_tensor)
++                marker = (_GLM54_INDEX, q_offset, torch.cuda.is_current_stream_capturing())
++                if marker not in _GLM54_INDEX_MARKS:
++                    _GLM54_INDEX_MARKS.add(marker)
++                    print(
++                        f"METAINFER_GLM54_DECODE_INDEXER_MODE mode={_GLM54_INDEX} T={q_offset} layer={layer_id} rank={rank} rows={lo}:{hi} capture={marker[-1]}",
++                        flush=True,
++                    )
++                return result
++
+         if chunk_units is None:
+             logits = _compute_paged_logits_chunk(0, num_units, is_chunked=False)
+             topk_result = _select_paged_topk_chunk(

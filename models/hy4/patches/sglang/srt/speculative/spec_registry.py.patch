@@ -1,0 +1,130 @@
+--- a/srt/speculative/spec_registry.py
++++ b/srt/speculative/spec_registry.py
+@@ -3,6 +3,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import logging
+ from typing import TYPE_CHECKING, Callable, Dict, Optional, Type
+@@ -22,7 +23,10 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++if _mi_hy4:
++    DUCK_TYPED_PREDICATE_PREFIXES = ("is_", "supports_", "uses_")
+ 
++
+ class CustomSpecAlgo:
+     """A plugin-registered speculative algorithm. Duck-types
+     ``SpeculativeAlgorithm`` enum values (same ``is_*()`` / ``create_worker``
+@@ -81,6 +85,10 @@
+     def is_dflash(self) -> bool:
+         return False
+ 
++    if _mi_hy4:
++        def is_dfly(self) -> bool:
++            return False
++
+     def is_uno(self) -> bool:
+         return False
+ 
+@@ -90,6 +98,10 @@
+     def is_dflash_family(self) -> bool:
+         return False
+ 
++    if _mi_hy4:
++        def uses_block_verify(self) -> bool:
++            return False
++
+     def is_standalone(self) -> bool:
+         return False
+ 
+@@ -196,8 +208,44 @@
+     return frozenset(algo.name for algo in SpeculativeAlgorithm) | _RESERVED_ALIASES
+ 
+ 
+-def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:
+-    """Fail fast if ``spec_class`` drifts from the ``SpeculativeAlgorithm``
++if _mi_hy4:
++    def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:
++        """Fail fast if ``spec_class`` drifts from the ``SpeculativeAlgorithm``
++    duck-typing contract.
++
++    ``from_string`` returns either type and callers dispatch on the shared
++    ``is_*()`` / ``supports_*()`` / ``uses_*()`` interface without isinstance
++    checks, so every such method on the enum must also exist on the registered
++    spec class —
++    otherwise a plugin-registered algo hits ``AttributeError`` at a call site
++    (this is how ``is_some`` / ``is_frozen_kv_mtp`` silently went missing). New
++    predicates are covered automatically; no second list to maintain.
++
++    Called from ``register_algorithm`` rather than at import time because
++    ``spec_info`` imports this module, so ``SpeculativeAlgorithm`` does not yet
++    exist while this module is loading; at registration time it is fully
++    defined.
++    """
++        # NOTE: use ``vars()`` not ``dir()`` for the enum — ``EnumMeta.__dir__``
++        # hides instance methods, so ``dir(SpeculativeAlgorithm)`` would yield an
++        # empty interface and turn this guard into a silent no-op.
++        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++
++        interface = {
++            name
++            for name in vars(SpeculativeAlgorithm)
++            if name.startswith(DUCK_TYPED_PREDICATE_PREFIXES)
++        }
++        missing = sorted(interface - set(dir(spec_class)))
++        if missing:
++            raise TypeError(
++                f"{spec_class.__name__} is missing duck-typed methods from "
++                f"SpeculativeAlgorithm: {missing}. Add them to {spec_class.__name__} "
++                "so plugin-registered algorithms stay dispatchable."
++            )
++else:
++    def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:
++        """Fail fast if ``spec_class`` drifts from the ``SpeculativeAlgorithm``
+     duck-typing contract.
+ 
+     ``from_string`` returns either type and callers dispatch on the shared
+@@ -212,23 +260,23 @@
+     exist while this module is loading; at registration time it is fully
+     defined.
+     """
+-    # NOTE: use ``vars()`` not ``dir()`` for the enum — ``EnumMeta.__dir__``
+-    # hides instance methods, so ``dir(SpeculativeAlgorithm)`` would yield an
+-    # empty interface and turn this guard into a silent no-op.
+-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++        # NOTE: use ``vars()`` not ``dir()`` for the enum — ``EnumMeta.__dir__``
++        # hides instance methods, so ``dir(SpeculativeAlgorithm)`` would yield an
++        # empty interface and turn this guard into a silent no-op.
++        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+ 
+-    interface = {
+-        name
+-        for name in vars(SpeculativeAlgorithm)
+-        if name.startswith(("is_", "supports_"))
+-    }
+-    missing = sorted(interface - set(dir(spec_class)))
+-    if missing:
+-        raise TypeError(
+-            f"{spec_class.__name__} is missing duck-typed methods from "
+-            f"SpeculativeAlgorithm: {missing}. Add them to {spec_class.__name__} "
+-            "so plugin-registered algorithms stay dispatchable."
+-        )
++        interface = {
++            name
++            for name in vars(SpeculativeAlgorithm)
++            if name.startswith(("is_", "supports_"))
++        }
++        missing = sorted(interface - set(dir(spec_class)))
++        if missing:
++            raise TypeError(
++                f"{spec_class.__name__} is missing duck-typed methods from "
++                f"SpeculativeAlgorithm: {missing}. Add them to {spec_class.__name__} "
++                "so plugin-registered algorithms stay dispatchable."
++            )
+ 
+ 
+ def register_algorithm(

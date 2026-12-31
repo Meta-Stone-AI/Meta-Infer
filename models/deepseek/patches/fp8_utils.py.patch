@@ -1,0 +1,28 @@
+--- a/srt/layers/quantization/fp8_utils.py
++++ b/srt/layers/quantization/fp8_utils.py
+@@ -2360,6 +2360,15 @@
+     else:
+         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
+ 
++    attempt=None
++    if pin_tactic and backend=="cutlass" and output_dtype==torch.bfloat16:
++        from sglang.srt import dsv41_dense_mlp
++        if dsv41_dense_mlp.MODE:
++            attempt=dsv41_dense_mlp.run(q_input,weight,x_scale_u8,weight_scale_t)
++            if attempt is not None and dsv41_dense_mlp.MODE==2:
++                output=attempt[0]
++                if bias is not None:output+=bias
++                return output.view(*output_shape)
+     if pin_tactic:
+         from flashinfer.autotuner import autotune
+ 
+@@ -2383,7 +2392,8 @@
+             use_8x4_sf_layout=False,
+             backend=backend,
+         )
+-
++    if attempt is not None:
++        dsv41_dense_mlp.check(output,attempt[0],attempt[1],k)
+     if bias is not None:
+         output += bias
+     return output.to(dtype=output_dtype).view(*output_shape)

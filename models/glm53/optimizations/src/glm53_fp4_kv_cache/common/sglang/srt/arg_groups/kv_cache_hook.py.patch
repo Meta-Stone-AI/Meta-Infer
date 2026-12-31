@@ -1,0 +1,27 @@
+--- a/srt/arg_groups/kv_cache_hook.py
++++ b/srt/arg_groups/kv_cache_hook.py
+@@ -44,6 +44,11 @@
+             )
+         return
+ 
++    if model_config_of(cfg).hf_config.model_type == "glm_moe_dsa":
++        if requested_dtype != "auto":
++            raise ValueError("GLM DSA packed NVFP4 uses the sparse MLA reader")
++        return
++
+     if requested_dtype == "auto":
+         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
+         if explicit_backend in _NVFP4_PREFILL_DEQUANT_DTYPE:
+@@ -115,6 +120,12 @@
+     cfg = resolving_view(server_args)
+ 
+     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
++        return
++    if (
++        cfg.kv_cache_dtype == "nvfp4"
++        and model_config_of(cfg).hf_config.model_type == "glm_moe_dsa"
++    ):
++        # GLM DSA's inline record is validated by its model-specific override.
+         return
+ 
+     uses_mla = use_mla_backend(server_args)

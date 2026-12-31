@@ -1,0 +1,36 @@
+--- a/srt/arg_groups/model_hook.py
++++ b/srt/arg_groups/model_hook.py
+@@ -201,7 +201,24 @@
+             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
+         )
+ 
+-        if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
++        flash_split = (
++            model_arch == "HYV4FlashForConditionalGeneration"
++            and os.environ.get("METAINFER_HY41_FLASH_ENABLE_PREFILL_CP") == "1"
++            and cfg.tp_size == cfg.attn_cp_size == 2 and cfg.enable_prefill_cp
++            and cfg.cp_strategy == "interleave"
++            and cfg.pp_size == 2 and cfg.dp_size == 1 and cfg.ep_size == 2 and os.getenv("METAINFER_HY41_FLASH_ENABLE_PP2")=="1"
++            and (cfg.speculative_algorithm is None or (
++                cfg.speculative_algorithm == "DFLY" and cfg.enable_cp_decode_attn_tp
++                and cfg.speculative_dfly_block_size in (5, 6)))
++            and cfg.disaggregation_mode == "prefill"
++            and cfg.speculative_algorithm is None
++            and os.environ.get("METAINFER_HY41_FLASH_PD_CP") == "1"
++            and cfg.disaggregation_transfer_backend == "mooncake"
++            and not cfg.enable_kv_cache_sharding
++            and not cfg.enable_dsa_cache_layer_split
++            and cfg.dcp_size == 1
++        )
++        if not flash_split and model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
+             raise ValueError(
+                 "--enable-cp-decode-attn-tp is only supported for models "
+                 "whose attention linears are replicated across CP ranks "
+@@ -285,6 +302,7 @@
+         "Glm5NextForConditionalGeneration",
+         "HYV4ForCausalLM",
+         "HYV4ForCausalLMNextN",
++        "HYV4FlashForConditionalGeneration",
+         "LongcatFlashForCausalLM",
+         "Dots3NoteForCausalLM",
+         "Xing4_0ForCausalLM",

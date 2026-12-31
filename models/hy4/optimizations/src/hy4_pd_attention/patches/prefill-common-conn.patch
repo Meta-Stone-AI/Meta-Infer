@@ -1,0 +1,20 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/common/conn.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/common/conn.py
+@@ -2529,6 +2529,8 @@
+         state_indices: Optional[List] = None,
+         num_kv_tokens: Optional[int] = None,
+         indices_event: Optional[object] = None,
++        *,
++        omit_aux: bool = False,
+     ):
+         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+             return
+@@ -2554,7 +2556,7 @@
+             kv_indices,
+             index_slice,
+             is_last_chunk,
+-            aux_index=self.aux_index if is_last_chunk else None,
++            aux_index=self.aux_index if is_last_chunk and not omit_aux else None,
+             state_indices=state_indices if is_last_chunk else None,
+             num_kv_tokens=num_kv_tokens,
+             wait_event=wait_event,

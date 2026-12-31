@@ -1,0 +1,173 @@
+--- a/srt/disaggregation/utils.py
++++ b/srt/disaggregation/utils.py
+@@ -712,6 +712,10 @@
+                 self.output_customized_info_len = torch.zeros(
+                     (size, 16), dtype=torch.int32, device=device
+                 )
++            if self.output_customized_info is None:
++                raise RuntimeError("PP2 requires custom metadata on both engines")
++            self.flash_pp_payload = torch.zeros_like(self.output_customized_info)
++            self.flash_pp_length = torch.zeros_like(self.output_customized_info_len)
+             self.output_token_sampling_mask_len = None
+             self.output_token_sampling_mask_idx = None
+             self.output_token_sampling_logprobs = None
+@@ -781,6 +785,7 @@
+         """Reset the fields the next owner reads before its prefill writes
+         them, so it sees "not yet written" instead of the previous owner's."""
+         self.bootstrap_room[idx] = 0
++        self.flash_pp_length[idx,0] = 0
+         if self.kv_checksum is not None:
+             self.kv_checksum[idx] = 0
+ 
+@@ -807,6 +812,7 @@
+         if self.kv_checksum is not None:
+             bufs.append(self.kv_checksum)
+         bufs = [buf for buf in bufs if buf is not None]
++        bufs.extend([self.flash_pp_payload,self.flash_pp_length])
+         if self.output_customized_info is not None:
+             assert bufs[self.CUSTOMIZED_INFO_SLOTS] == [
+                 self.output_customized_info,
+@@ -860,9 +866,17 @@
+         if length == 0:
+             return None
+         payload = self.output_customized_info[idx, :length].cpu().numpy().tobytes()
+-        return msgspec.msgpack.decode(
++        info=msgspec.msgpack.decode(
+             payload, type=dict[str, list[object]], ext_hook=ext_hook
+         )
++        if _HY_F_KEY in info:
++            count=int(self.flash_pp_length[idx,0].item())
++            if not 0<count<=self.flash_pp_payload.shape[1]:
++                raise ValueError("Missing stage 1 metadata")
++            second=msgspec.msgpack.decode(self.flash_pp_payload[idx,:count].cpu().numpy().tobytes(),
++                        type=dict[str, list[object]], ext_hook=ext_hook)
++            info[_HY_F_KEY]=flash_pp_merge(info[_HY_F_KEY],second[_HY_F_KEY],int(self.bootstrap_room[idx,0].item()))
++        return info
+ 
+     def _set_customized_info(self, req: Req):
+         if self.output_customized_info is None:
+@@ -2041,3 +2055,124 @@
+     return isinstance(req.to_finish, FINISH_ABORT) or isinstance(
+         req.finished_reason, FINISH_ABORT
+     )
++
++
++# HY4Flash PD: IndexPool writes a compressed key every four text tokens.
++# The 1..3 raw rows that have not yet formed a group live outside KVArgs.
++# Pass only these rows and their original positions via the supported
++# customized_info channel; never transfer P physical addresses.
++_HY_F_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
++_HY_F_REGISTRY = {}
++_HY_F_KEY = "__hy4flash_index_tail_v1"
++_HY_F_AUDIT = os.getenv("METAINFER_HY41_FLASH_TAIL_AUDIT") == "1"
++
++
++def flash_tail_register(indexer):
++    k = indexer.layer_id
++    if k in _HY_F_REGISTRY or k not in _HY_F_LAYERS or indexer.ratio != 4:
++        raise RuntimeError("unrecognized HY4Flash PD indexer layout")
++    _HY_F_REGISTRY[k] = indexer
++
++
++def _flash_tail_views(pool, req, n):
++    from sglang.srt.runtime_context import get_parallel
++    pp=get_parallel().pp_group
++    owned=_HY_F_LAYERS if pp.world_size==1 else _HY_F_LAYERS[pp.rank_in_group*6:pp.rank_in_group*6+6]
++    if tuple(sorted(_HY_F_REGISTRY)) != owned:
++        raise RuntimeError("incomplete HY4Flash index registry")
++    idx = req.kv.req_pool_idx
++    if idx is None or n < 1 or n % 4 == 0:
++        raise RuntimeError("unexpected HY4Flash PD request length or slot")
++    slots = pool.req_to_token[idx, n - n % 4:n].to(torch.long)
++    refs = [_HY_F_REGISTRY[k] for k in owned]
++    xyz = refs[0].rope_store
++    # Only text from the pinned HY4Flash checkpoint is supported here.
++    if xyz is None or xyz.buffer is None or any(x.rope_store is not xyz for x in refs):
++        raise RuntimeError("unexpected HY4Flash position history")
++    keys = [x._raw_key_buffer(slots.device) for x in refs]
++    if any(x.dtype != torch.bfloat16 or x.size(1) != 128 for x in keys):
++        raise RuntimeError("unexpected HY4Flash raw key format")
++    if _HY_F_AUDIT and not ((slots > 0) & (slots < min(x.size(0) for x in keys))).all().item():
++        raise RuntimeError("invalid HY4Flash PD physical slot")
++    return slots, keys, xyz.buffer
++
++
++def _flash_tail_read(slots, keys, xyz):
++    values = [x.index_select(0, slots).view(torch.uint8).flatten() for x in keys]
++    values.append(xyz.index_select(0, slots).view(torch.uint8).flatten())
++    return torch.cat(values).cpu().numpy().tobytes()
++
++
++def flash_pp_merge(first,second,room):
++    chunks=[]
++    for expected,rec in enumerate((first,second)):
++        n,chunk,signature,stage,actual=rec
++        if (stage!=expected or actual!=room or n!=first[0] or n<1 or n%4==0
++            or len(chunk)!=(6*256+12)*(n%4) or signature!=hashlib.sha256(chunk).digest()):
++            raise ValueError("Invalid or misplaced stage-local tail")
++        chunks.append(chunk)
++    coords=12*(n%4)
++    if chunks[0][-coords:]!=chunks[1][-coords:]:
++        raise ValueError("Stage positions disagree")
++    payload=chunks[0][:-coords]+chunks[1]
++    return [n,payload,hashlib.sha256(payload).digest()]
++
++
++def flash_tail_pack(meta, pool, req, n):
++    from sglang.srt.runtime_context import get_parallel
++    pp=get_parallel().pp_group
++    assert pp.world_size==2
++    idx=req.metadata_buffer_index
++    meta.flash_pp_length[idx,0]=0
++    if not n % 4:
++        meta.set_buf(req)
++        return
++    views = _flash_tail_views(pool, req, n)
++    payload = _flash_tail_read(*views)
++    info = req.customized_info
++    fields = dict(info or {})
++    if _HY_F_KEY in fields:
++        raise ValueError("reserved HY4Flash request field")
++    # MetadataBuffers enforces capacity, peer lengths and typed msgpack.
++    fields[_HY_F_KEY] = [int(n), payload, hashlib.sha256(payload).digest(), pp.rank_in_group, int(req.bootstrap_room)]
++    try:
++        req.customized_info = fields
++        meta.set_buf(req)
++        if pp.is_last_rank:
++            meta.flash_pp_payload[idx].copy_(meta.output_customized_info[idx])
++            meta.flash_pp_length[idx].copy_(meta.output_customized_info_len[idx])
++    finally:
++        req.customized_info = info
++    if _HY_F_AUDIT:
++        logger.info("METAINFER_HY41_FLASH_TAIL send rid=%s n=%d bytes=%d", req.rid, n, len(payload))
++
++
++def flash_tail_restore(info, pool, req):
++    n = len(req.origin_input_ids)
++    if not n % 4:
++        if info and _HY_F_KEY in info:
++            raise ValueError("unexpected HY4Flash PD tail for aligned request")
++        return info
++    if not info or _HY_F_KEY not in info:
++        raise ValueError("missing HY4Flash PD tail")
++    length, payload, digest = info.pop(_HY_F_KEY)
++    k = n % 4
++    size = len(_HY_F_LAYERS) * k * 128 * 2
++    if (length != n or len(payload) != size + 12 * k or
++            hashlib.sha256(payload).digest() != digest):
++        raise ValueError("invalid HY4Flash PD tail")
++    slots, keys, xyz = _flash_tail_views(pool, req, n)
++    if _HY_F_AUDIT:
++        before = _flash_tail_read(slots, keys, xyz)
++    staging = torch.frombuffer(bytearray(payload), dtype=torch.uint8).to(slots.device)
++    rows = staging[:size].view(torch.bfloat16).view(len(keys), k, 128)
++    for i, buf in enumerate(keys):
++        buf.index_copy_(0, slots, rows[i])
++    xyz.index_copy_(0, slots, staging[size:].view(torch.int32).view(k, 3))
++    if _HY_F_AUDIT:
++        after = _flash_tail_read(slots, keys, xyz)
++        if after != payload:
++            raise RuntimeError("HY4Flash PD tail replay mismatch")
++        logger.info("METAINFER_HY41_FLASH_TAIL restore rid=%s n=%d bytes=%d before_match=%d after_match=1",
++                    req.rid, n, len(payload), int(before == payload))
++    return info or None

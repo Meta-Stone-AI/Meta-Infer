@@ -1,0 +1,198 @@
+--- a/srt/distributed/device_communicators/pynccl.py
++++ b/srt/distributed/device_communicators/pynccl.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/pynccl.py
+ 
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import logging
+ from contextlib import contextmanager
+ from typing import Optional, Union
+@@ -27,6 +28,10 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++if not _mi_hy4:
++    import os as _os
++
++    _INT8_AR_MIN_BYTES = int(_os.environ.get("METAINFER_INT8_ALL_REDUCE_MIN_MIB", "16")) * 1024 * 1024
+ class PyNcclCommunicator:
+     def __init__(
+         self,
+@@ -147,55 +152,131 @@
+         """Return the current device stream used for NCCL calls."""
+         return get_current_device_stream_fast()
+ 
+-    def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
+-        if self.disabled:
+-            return
+-        # nccl communicator created on a specific device
+-        # will only work on tensors on the same device
+-        # otherwise it will cause "illegal memory access"
+-        assert tensor.device == self.device, (
+-            f"this nccl communicator is created to work on {self.device}, "
+-            f"but the input tensor is on {tensor.device}"
+-        )
+-        stream = self._resolve_stream()
+-        self.nccl.ncclAllReduce(
+-            buffer_type(tensor.data_ptr()),
+-            buffer_type(tensor.data_ptr()),
+-            tensor.numel(),
+-            ncclDataTypeEnum.from_torch(tensor.dtype),
+-            ncclRedOpTypeEnum.from_torch(op),
+-            self.comm,
+-            cudaStream_t(stream.cuda_stream),
+-        )
++    if _mi_hy4:
++        def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
++            if self.disabled:
++                return
++            # nccl communicator created on a specific device
++            # will only work on tensors on the same device
++            # otherwise it will cause "illegal memory access"
++            assert tensor.device == self.device, (
++                f"this nccl communicator is created to work on {self.device}, "
++                f"but the input tensor is on {tensor.device}"
++            )
++            stream = self._resolve_stream()
++            self.nccl.ncclAllReduce(
++                buffer_type(tensor.data_ptr()),
++                buffer_type(tensor.data_ptr()),
++                tensor.numel(),
++                ncclDataTypeEnum.from_torch(tensor.dtype),
++                ncclRedOpTypeEnum.from_torch(op),
++                self.comm,
++                cudaStream_t(stream.cuda_stream),
++            )
++    else:
++        def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
++            if self.disabled:
++                return
++            # INT8_AR_INPLACE_PYNC_HOOK: int8 quantized 2-stage AR for prefill-sized payloads.
++            # The kernel returns a fresh tensor, so copy back to keep the in-place contract.
++            # Size gate first: decode-sized ARs must not pay for the capture query.
++            if op == ReduceOp.SUM and tensor.numel() * tensor.element_size() >= _INT8_AR_MIN_BYTES:
++                _out = self._try_int8_all_reduce(tensor)
++                if _out is not None:
++                    tensor.copy_(_out)
++                    return
++            # nccl communicator created on a specific device
++            # will only work on tensors on the same device
++            # otherwise it will cause "illegal memory access"
++            assert tensor.device == self.device, (
++                f"this nccl communicator is created to work on {self.device}, "
++                f"but the input tensor is on {tensor.device}"
++            )
++            stream = self._resolve_stream()
++            self.nccl.ncclAllReduce(
++                buffer_type(tensor.data_ptr()),
++                buffer_type(tensor.data_ptr()),
++                tensor.numel(),
++                ncclDataTypeEnum.from_torch(tensor.dtype),
++                ncclRedOpTypeEnum.from_torch(op),
++                self.comm,
++                cudaStream_t(stream.cuda_stream),
++            )
+ 
+-    def outplace_all_reduce(
+-        self,
+-        in_tensor: torch.Tensor,
+-        out_tensor: Optional[torch.Tensor] = None,
+-        op: ReduceOp = ReduceOp.SUM,
+-    ) -> Optional[torch.Tensor]:
+-        if self.disabled:
+-            return None
+-        assert in_tensor.device == self.device, (
+-            f"this nccl communicator is created to work on {self.device}, "
+-            f"but the input tensor is on {in_tensor.device}"
+-        )
++    if not _mi_hy4:
++        def _try_int8_all_reduce(self, in_tensor: torch.Tensor):
++            # INT8_AR_PYNC_HOOK: int8 quantized 2-stage AR for prefill-sized payloads.
++            try:
++                from .custom_all_reduce import try_global_int8_all_reduce
+ 
+-        if out_tensor is None:
+-            out_tensor = torch.empty_like(in_tensor)
++                return try_global_int8_all_reduce(in_tensor)
++            except Exception as e:  # noqa: BLE001
++                import logging
+ 
+-        stream = self._resolve_stream()
+-        self.nccl.ncclAllReduce(
+-            buffer_type(in_tensor.data_ptr()),  # sendbuff
+-            buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
+-            in_tensor.numel(),
+-            ncclDataTypeEnum.from_torch(in_tensor.dtype),
+-            ncclRedOpTypeEnum.from_torch(op),
+-            self.comm,
+-            cudaStream_t(stream.cuda_stream),
+-        )
+-        return out_tensor
++                logging.getLogger(__name__).error("INT8 all-reduce pynccl hook failed: %r" % (e,))
++                return None
++    if _mi_hy4:
++        def outplace_all_reduce(
++            self,
++            in_tensor: torch.Tensor,
++            out_tensor: Optional[torch.Tensor] = None,
++            op: ReduceOp = ReduceOp.SUM,
++        ) -> Optional[torch.Tensor]:
++            if self.disabled:
++                return None
++            assert in_tensor.device == self.device, (
++                f"this nccl communicator is created to work on {self.device}, "
++                f"but the input tensor is on {in_tensor.device}"
++            )
++
++            if out_tensor is None:
++                out_tensor = torch.empty_like(in_tensor)
++
++            stream = self._resolve_stream()
++            self.nccl.ncclAllReduce(
++                buffer_type(in_tensor.data_ptr()),  # sendbuff
++                buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
++                in_tensor.numel(),
++                ncclDataTypeEnum.from_torch(in_tensor.dtype),
++                ncclRedOpTypeEnum.from_torch(op),
++                self.comm,
++                cudaStream_t(stream.cuda_stream),
++            )
++            return out_tensor
++    else:
++        def outplace_all_reduce(
++            self,
++            in_tensor: torch.Tensor,
++            out_tensor: Optional[torch.Tensor] = None,
++            op: ReduceOp = ReduceOp.SUM,
++        ) -> Optional[torch.Tensor]:
++            if self.disabled:
++                return None
++            # INT8_AR_PYNC_HOOK
++            if out_tensor is None and op == ReduceOp.SUM:
++                _out = self._try_int8_all_reduce(in_tensor)
++                if _out is not None:
++                    return _out
++            assert in_tensor.device == self.device, (
++                f"this nccl communicator is created to work on {self.device}, "
++                f"but the input tensor is on {in_tensor.device}"
++            )
+ 
++            if out_tensor is None:
++                out_tensor = torch.empty_like(in_tensor)
++
++            stream = self._resolve_stream()
++            self.nccl.ncclAllReduce(
++                buffer_type(in_tensor.data_ptr()),  # sendbuff
++                buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
++                in_tensor.numel(),
++                ncclDataTypeEnum.from_torch(in_tensor.dtype),
++                ncclRedOpTypeEnum.from_torch(op),
++                self.comm,
++                cudaStream_t(stream.cuda_stream),
++            )
++            return out_tensor
++
+     def all_gather(
+         self,
+         output_tensor: torch.Tensor,

@@ -1,0 +1,47 @@
+--- a/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -483,6 +483,9 @@
+             self.model_runner.capture_tail_hooks.append(
+                 self._verify_epilogue.capture_hook
+             )
++            if static_epilogue_supported and self._verify_epilogue._fused_accept_tail:
++                from sglang.srt import dsv41_target_verify
++                dsv41_target_verify.attach(self)
+             if (
+                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
+                 and static_epilogue_supported
+@@ -675,6 +678,8 @@
+                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
+                     self._draft_sampler = self._maybe_build_draft_sampler()
+                     if self._draft_sampler is not None:
++                        from sglang.srt import dsv41_draft_vocab
++                        dsv41_draft_vocab.attach(self.draft_model_runner, self._draft_sampler)
+                         self.draft_model_runner.capture_tail_hooks.append(
+                             make_draft_sampler_capture_hook(self._draft_sampler)
+                         )
+@@ -1166,13 +1171,18 @@
+                     and self._verify_planner.mode_value == "static"
+                 ):
+                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
+-                target_verify = self._verify_executor.run_non_compact(
+-                    batch=batch,
+-                    draft_input=draft_input,
+-                    verify_ids_2d=verify_ids_2d,
+-                    verify_window=verify_window,
+-                    sampling_info=sampling_info,
+-                )
++                from sglang.srt import dsv41_target_verify
++                from sglang.srt import dsv41_verify_rows
++                with dsv41_target_verify.eligible(self,batch,fold_eligible), dsv41_verify_rows.scope(
++                    self,batch,proposal,sampling_info,layout,verify_logits_adjustments_are_noop
++                ):
++                    target_verify = self._verify_executor.run_non_compact(
++                        batch=batch,
++                        draft_input=draft_input,
++                        verify_ids_2d=verify_ids_2d,
++                        verify_window=verify_window,
++                        sampling_info=sampling_info,
++                    )
+                 hidden_strided = None
+         logits_output = target_verify.logits_output
+         can_run_cuda_graph = target_verify.can_run_cuda_graph

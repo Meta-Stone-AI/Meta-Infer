@@ -1,0 +1,60 @@
+--- a/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -505,6 +505,11 @@
+     topk_ids = topk_output.topk_ids
+     topk_weights = topk_output.topk_weights
+ 
++    from sglang.srt import dsv41_routes
++    if dsv41_routes.LAYER>=0:dsv41_routes.observe(topk_ids)
++    from sglang.srt import dsv41_active_rows
++    if dsv41_active_rows.SCOPE is not None:topk_ids=dsv41_active_rows.mask(topk_ids,quant_info)
++
+     # GPT-OSS: pad input hidden dim up to the loaded weight width. DSv4
+     # leaves padded_hidden as None (or equal to origin_hidden), no pad.
+     origin_hidden = x.shape[-1]
+@@ -542,11 +547,27 @@
+     if weight_global_scale is not None:
+         from flashinfer import mxfp8_quantize
+ 
+-        x, input_sf = mxfp8_quantize(
+-            x,
+-            is_sf_swizzled_layout=True,
+-            alignment=32,
+-        )
++        if dispatch_output.hidden_states_scale is not None:
++            if x.dtype != torch.float8_e4m3fn or do_pad:
++                raise ValueError("expected unpadded MXFP8 CP input")
++            input_sf = dispatch_output.hidden_states_scale
++            # FlashInfer interleaves scales after the CP gather. Its last
++            # tile is padded even when the activation has fewer than 128 rows.
++            scale_rows = (x.shape[0] + 127) // 128 * 128
++            scale_cols = x.shape[1] // 32
++            if (
++                x.shape[1] % 128
++                or input_sf.dtype != torch.uint8
++                or not input_sf.is_contiguous()
++                or input_sf.numel() != scale_rows * scale_cols
++            ):
++                raise ValueError("invalid MXFP8 CP scale layout")
++        else:
++            x, input_sf = mxfp8_quantize(
++                x,
++                is_sf_swizzled_layout=True,
++                alignment=32,
++            )
+         fc1_expert_weights = fc1_expert_weights.view(torch.int64)
+         fc2_expert_weights = fc2_expert_weights.view(torch.int64)
+         quant_scales = [
+@@ -582,6 +603,12 @@
+         get_parallel().tp_group, disabled=not is_allocation_symmetric()
+     ):
+         out = torch.empty(x.shape[0], out_hidden, dtype=output_dtype, device=x.device)
++
++    if x.shape[0]>=512:
++        from sglang.srt import dsv41_moe_gemm
++        if dsv41_moe_gemm.MODE:
++            _impl=flashinfer_cutlass_fused_moe
++            flashinfer_cutlass_fused_moe=lambda **kwargs: dsv41_moe_gemm.launch(_impl,**kwargs)
+ 
+     flashinfer_cutlass_fused_moe(
+         input=x,

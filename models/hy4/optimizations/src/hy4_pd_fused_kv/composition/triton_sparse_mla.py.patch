@@ -1,0 +1,39 @@
+--- a/triton_sparse_mla.py
++++ b/triton_sparse_mla.py
+@@ -89,6 +89,8 @@
+     kv_dim = kv.shape[-1]
+     if kv.dtype == torch.bfloat16 or kv_dim == d_v + d_tail:
+         return kv, False
++    if kv_dim == 432 and (d_v, d_tail) == (512, 64):
++        return kv, 2
+     scaled_dim = fp8_ds_mla_row_width(d_v, d_tail)
+     if kv_dim != scaled_dim:
+         raise ValueError(
+@@ -104,6 +106,17 @@
+ ):
+     """Load NoPE columns [GROUP * 128, GROUP * 128 + 128) of [BLOCK_K] KV rows."""
+     g = tl.arange(0, _G)
++    if KV_SCALED == 2:
++        c = GROUP * _G + g
++        raw = kv_base.to(tl.pointer_type(tl.uint8))
++        pair = tl.load(raw + (c // 2)[None, :], mask=valid[:, None], other=0)
++        code = (pair >> ((c % 2) * 4)[None, :]) & 15
++        mag = code & 7
++        level = tl.where(mag < 4, mag * .5,
++                         (1.0 + .5 * (mag & 1)) * tl.where(mag < 6, 2., 4.))
++        scales = tl.load(raw + 256 + (c // 16)[None, :], mask=valid[:, None], other=0).to(tl.float8e4nv, bitcast=True)
++        outer = tl.load((raw + 288).to(tl.pointer_type(tl.float32)), mask=valid[:, None], other=0)
++        return tl.where(code < 8, level, -level) * scales.to(tl.float32) * outer
+     kv = tl.load(kv_base + (GROUP * _G + g)[None, :], mask=valid[:, None], other=0.0)
+     if KV_SCALED:
+         scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32)) + GROUP
+@@ -122,6 +135,9 @@
+     KV_SCALED: tl.constexpr,
+ ):
+     dt = tl.arange(0, D_TAIL)
++    if KV_SCALED == 2:
++        ptr = (kv_base + 304).to(tl.pointer_type(tl.bfloat16))
++        return tl.load(ptr + dt[None, :], mask=valid[:, None], other=0.0)
+     if KV_SCALED:
+         # The BF16 tail follows the FP8 NoPE bytes and one FP32 scale per group.
+         tail_base = (kv_base + D_V + 4 * NUM_GROUPS).to(tl.pointer_type(tl.bfloat16))

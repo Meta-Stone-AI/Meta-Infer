@@ -1,0 +1,36 @@
+--- a/srt/layers/layer_boundary/prepare.py
++++ b/srt/layers/layer_boundary/prepare.py
+@@ -309,6 +309,7 @@
+     pending=None,
+     written_step: Optional[Callable] = None,
+     written: bool = False,
++    gather_rows=None,
+     update: ResidualUpdate = PLAIN_ADD,
+     read_context=None,
+     **call,
+@@ -413,6 +414,8 @@
+                 hidden_states = owed.partial
+     if bind is not None:
+         call["read"] = read
++    if gather_rows is not None and getattr(step, "func", None) is _then_attn_cp_gather:
++        call["gather_rows"] = gather_rows
+     return step(hidden_states, residual, forward_batch, norm, update=update, **call)
+ 
+ 
+@@ -572,6 +575,7 @@
+     *,
+     cache=None,
+     gather: Callable,
++    gather_rows: Callable = attn_cp_interleave_gather,
+     update: ResidualUpdate = PLAIN_ADD,
+     **call,
+ ):
+@@ -581,7 +585,7 @@
+     hidden_states, residual = gather(
+         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
+     )
+-    return attn_cp_interleave_gather(hidden_states), residual
++    return gather_rows(hidden_states), residual
+ 
+ 
+ def _move_before_read(

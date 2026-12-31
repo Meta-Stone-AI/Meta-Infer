@@ -1,0 +1,151 @@
+--- a/srt/layers/attention/dsa/dsa_indexer.py
++++ b/srt/layers/attention/dsa/dsa_indexer.py
+@@ -2,6 +2,7 @@
+ 
+ import contextlib
+ import logging
++import os
+ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+ 
+ import torch
+@@ -1168,8 +1169,10 @@
+                     f"_get_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
+                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
+                 )
+-        # Non-fusion path only; self.wk does not exist when fusion is on.
+-        key, _ = self.wk(x)
++        if self.use_dsa_indexer_fusion:
++            key, _ = self._fused_k_weights(x)
++        else:
++            key, _ = self.wk(x)
+         key = self.k_norm(key)
+         if not self.skip_rope:
+             k_rope, _ = torch.split(
+@@ -1454,6 +1457,40 @@
+             local_idxs.clamp_min_(0)
+             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
+         return logits
++
++    def _hy4_dcp_shard_verify_indexer(
++        self, q, kv, weights, contexts, block_tables, metadata, max_seq_len, page_size, width
++    ):
++        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2, topk_transform_paged_v2
++
++        count = q.shape[0] // width
++        assert contexts.shape == (q.shape[0], 1)
++        group = get_parallel().dcp_group
++        per_rank = (count + group.world_size - 1) // group.world_size
++        start = group.rank_in_group * per_rank * width
++        end = min(start + per_rank * width, count * width)
++        rows = per_rank * width
++        output = q.new_full((rows * group.world_size, self.index_topk), -1, dtype=torch.int32)
++        if start < end:
++            context_slice = contexts[start:end]
++            local_score = deepgemm_paged_mqa_logits_split(
++                self._paged_mqa_logits, q[start:end], kv, weights[start:end],
++                context_slice, block_tables[start:end],
++                resolve_paged_mqa_logits_metadata_fn()(context_slice, page_size, self.sm_count),
++                max_seq_len, q_offset=end - start,
++            )
++            lengths = metadata.get_seqlens_expanded()[start:end]
++            topk_transform_paged_v2(
++                local_score, lengths, None, output[start:end], page_size, plan_topk_v2(lengths)
++            )
++        dcp_all_gather_rows_(output, rows, start)
++        # Exchange logical positions. Every rank translates them through its
++        # own MLA page table, including ranks that did not score this row.
++        output = output[:count * width]
++        physical = metadata.attn_metadata.real_page_table
++        row_index = torch.arange(output.shape[0], device=q.device, dtype=torch.int32)
++        topk_page_table_transform_(output, physical, row_index, page_size)
++        return output
+ 
+     def _get_topk_paged(
+         self,
+@@ -1642,6 +1679,37 @@
+                 )
+             return torch.cat(logits_chunks, dim=0)
+ 
++        # HY4 replicates index K over its DCP group. Score contiguous request
++        # shards while preserving every request's native verify-row geometry.
++        mode = os.getenv("METAINFER_HY4_DECODE_INDEX_ROW_SHARDING_MODE", "")
++        shard = None
++        if (
++            mode in ("shadow", "enabled") and get_platform().is_sm120 and dcp_size == 1
++            and forward_batch.forward_mode.is_target_verify() and not use_dg_native
++            and not use_cute_dsl and next_n >= 2
++            and get_parallel().dcp_group.world_size == 4 and B >= 8
++            and self.index_topk == 2048 and q_offset == q_fp8.shape[0] == B * next_n
++            and q_fp8.shape[1:] == (32, 128)
++            and q_fp8.dtype == torch.float8_e4m3fn
++            and self.num_init_tokens == self.num_local_tokens == 0
++            and isinstance(metadata, DSAIndexerMetadata)
++            and envs.SGLANG_DSA_FUSE_TOPK.get() and not metadata.force_unfused_topk
++            and metadata.topk_backend.should_use_topk_v2()
++            and metadata.topk_transform_method == TopkTransformMethod.PAGED
++            and block_tables.shape[0] == metadata.attn_metadata.real_page_table.shape[0] == q_offset
++            and metadata.get_seqlens_expanded().numel() == q_offset
++            and (mode == "enabled" or not torch.cuda.is_current_stream_capturing())
++        ):
++            shard = self._hy4_dcp_shard_verify_indexer(
++                q_fp8, kv_cache_fp8, weights, seqlens_32_2d,
++                block_tables, metadata, max_seq_len, page_size, next_n,
++            )
++            if mode == "enabled":
++                if not getattr(self, "_hy4_verify_sharding_logged", False):
++                    logger.info("HY4 decode indexer row sharding active, layer=%d rows=%d", layer_id, q_offset)
++                    self._hy4_verify_sharding_logged = True
++                return shard
++
+         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
+         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
+             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
+@@ -1757,6 +1825,21 @@
+             # NOTE(dark): logits should be cleaned in topk_transform
+             self._mask_init_and_local_tokens(logits, seqlens_32)
+             topk_result = metadata.topk_transform(logits, self.index_topk)
++        if shard is not None:
++            lengths = metadata.get_seqlens_expanded()
++            # Observe the first representative live verify batches. The
++            # shadow path returns the original result even on disagreement.
++            if (
++                not getattr(self, "_hy4_verify_shadow_logged", False)
++                and lengths.max().item() >= 65536
++            ):
++                exact = torch.equal(shard, topk_result)
++                different = (shard.sort(dim=-1).values != topk_result.sort(dim=-1).values).any(dim=-1)
++                logger.info(
++                    "HY4 indexer row shadow layer=%d rows=%d exact=%s set_mismatches=%d",
++                    layer_id, q_offset, exact, int(different.sum().item()),
++                )
++                self._hy4_verify_shadow_logged = True
+         # Restore possible padding exist in the hidden states.
+         if q_offset < q_fp8.shape[0]:
+             pad_len = q_fp8.shape[0] - q_offset
+@@ -2281,7 +2364,7 @@
+                 act_quant=act_quant,
+                 out_cache_loc=out_cache_loc,
+             )
+-        elif self.use_dsa_indexer_fusion:
++        elif self.use_dsa_indexer_fusion and positions.ndim == 1:
+             key_raw, _ = self._fused_k_weights(x)
+             if num_tokens is not None:
+                 assert num_tokens <= key_raw.shape[0]
+@@ -2296,7 +2379,7 @@
+                 out_cache_loc=out_cache_loc,
+             )
+         else:
+-            key = self._get_k_bf16(x, positions)
++            key = self._get_k_bf16(x, positions, rotate=not self.use_dsa_indexer_fusion)
+             if num_tokens is not None:
+                 assert num_tokens <= key.shape[0]
+                 key = key[:num_tokens]
+@@ -2589,6 +2672,8 @@
+             self.use_dsa_indexer_fusion
+             and not in_piecewise_or_breakable_cuda_graph
+             and forward_batch.attn_cp_metadata is None
++            # The fused rope kernels index the cache with 1-D positions only.
++            and positions.ndim == 1
+         ) or (
+             self._wk_gate_weight is not None
+             and (

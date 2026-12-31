@@ -1,0 +1,19 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+@@ -200,7 +200,15 @@
+     if pattern is None and npattern is None and intra is None:
+         return None
+     pp = backend.post_processor
+-    specials_added = pp.num_special_tokens_to_add(False) if pp is not None else 0
++    if pp is None:
++        specials_added = 0
++    else:
++        count_special_tokens = getattr(pp, "num_special_tokens_to_add", None)
++        if not callable(count_special_tokens):
++            # Fastokens has a compatible encode API, but its PostProcessor
++            # does not expose this method. Use the normal tokenizer call.
++            return None
++        specials_added = count_special_tokens(False)
+     return backend, specials_added, pattern, npattern, intra
+ 
+ 

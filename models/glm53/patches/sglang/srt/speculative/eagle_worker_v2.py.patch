@@ -1,0 +1,60 @@
+--- a/srt/speculative/eagle_worker_v2.py
++++ b/srt/speculative/eagle_worker_v2.py
+@@ -1,3 +1,4 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import contextlib
+ import logging
+ import time
+@@ -627,19 +628,41 @@
+             )
+ 
+             graph_supported_backend_types.append(DeepseekV4AttnBackend)
+-        if _is_cuda:
+-            # FlashAttention is CUDA-only here; import lazily so MUSA and NPU
+-            # builds don't pull sgl_kernel in at import time.
+-            from sglang.srt.layers.attention.flashattention_backend import (
+-                FlashAttentionBackend,
+-            )
++        if _mi_hy4:
++            if _is_cuda:
++                # FlashAttention is CUDA-only here; import lazily so MUSA and NPU
++                # builds don't pull sgl_kernel in at import time.
++                from sglang.srt.layers.attention.flashattention_backend import (
++                    FlashAttentionBackend,
++                )
+ 
+-            graph_supported_backend_types.append(FlashAttentionBackend)
+-            # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
+-            # FlashMLA at import time.
+-            from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
++                graph_supported_backend_types.append(FlashAttentionBackend)
++                # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
++                # FlashMLA at import time.
++                from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+ 
+-            graph_supported_backend_types.append(FlashMLABackend)
++                graph_supported_backend_types.append(FlashMLABackend)
++        else:
++            if _is_cuda:
++                # FlashAttention is CUDA-only here; import lazily so MUSA and NPU
++                # builds don't pull sgl_kernel in at import time.
++                from sglang.srt.layers.attention.flashattention_backend import (
++                    FlashAttentionBackend,
++                )
++
++                graph_supported_backend_types.append(FlashAttentionBackend)
++                # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
++                # FlashMLA at import time. Guarded: images without the flash_mla
++                # wheel would crash here before the isinstance check below, which
++                # can never match an absent backend anyway.
++                try:
++                    from sglang.srt.layers.attention.flashmla_backend import (
++                        FlashMLABackend,
++                    )
++
++                    graph_supported_backend_types.append(FlashMLABackend)
++                except ImportError:
++                    pass
+ 
+         graph_supported_backend = isinstance(
+             self.draft_extend_attn_backend,

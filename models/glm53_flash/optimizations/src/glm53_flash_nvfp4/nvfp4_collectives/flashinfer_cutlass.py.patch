@@ -1,0 +1,41 @@
+--- a/flashinfer_cutlass.py
++++ b/flashinfer_cutlass.py
+@@ -312,7 +312,7 @@
+     if (_TP4_DRAFT_NVFP4 and quant_info.quant_type == "bf16" and runner_config.moe_tp_size == 4
+         and runner_config.moe_ep_size == 1 and not enable_alltoall and runner_config.is_gated
+         and not runner_config.apply_router_weight_on_input and _is_model_graph()
+-        and raw_x.dtype == torch.bfloat16 and 1 <= raw_x.shape[0] <= 24
++        and raw_x.dtype == torch.bfloat16 and 1 <= raw_x.shape[0] <= _TP4_DRAFT_NVFP4_MAX_ROWS
+         and dispatch_output.hidden_states_scale is None
+         and tuple(quant_info.w13_weight.shape) == (288,1024,4096)
+         and tuple(quant_info.w2_weight.shape) == (288,4096,512)
+@@ -429,10 +429,18 @@
+         and tuple(quant_info.w13_weight.shape) == (288, 1024, 2048)
+         and tuple(quant_info.w2_weight.shape) == (288, 4096, 256)
+     ):
+-        for lo, hi, tactic in ((4, 8, 44), (9, 96, 45), (1668, 1668, 44), (2048, 2048, 44), (6672, 6672, 46), (8192, 8192, 42)):
++        _f3_table = (
++            ((1, 2, 45), (3, 8, 44), (9, 1280, 45), (1281, 2200, 44), (2201, 5120, 42), (5121, 7168, 46), (7169, 32768, 42))
++            if _TP4_F3_ALL_SHAPES else
++            ((4, 8, 44), (9, 96, 45), (1668, 1668, 44), (2048, 2048, 44), (6672, 6672, 46), (8192, 8192, 42))
++        )
++        for lo, hi, tactic in _f3_table:
+             if lo <= x.shape[0] <= hi:
+                 if torch.cuda.get_device_capability(x.device) == (12, 0):
+                     profile_ids = [-1, tactic]
++                    if _TP4_F3_ALL_SHAPES and len(_f3_seen) < 48 and (x.shape[0], tactic) not in _f3_seen:
++                        _f3_seen.add((x.shape[0], tactic))
++                        print(f'[tp4-f3] rank={runner_config.moe_tp_rank} rows={x.shape[0]} tactic={tactic}', flush=True)
+                 break
+ 
+     output = flashinfer_cutlass_fused_moe(
+@@ -883,6 +891,9 @@
+ 
+ # Draft-only TP4 route. The target model always uses its original quant_info.
+ _TP4_DRAFT_NVFP4 = os.environ.get("METAINFER_GLM_FLASH_TP4_DRAFT_NVFP4") == "1"
++_TP4_DRAFT_NVFP4_MAX_ROWS = int(os.environ.get("METAINFER_GLM_FLASH_TP4_DRAFT_NVFP4_MAX_ROWS", "24"))
++_TP4_F3_ALL_SHAPES = os.environ.get("METAINFER_GLM_FLASH_ENABLE_TP4_FUSED_MOE_ALL_SHAPES") == "1"
++_f3_seen = set()
+ _draft4_cache = {}
+ 
+ def _draft4_pack_weight(w):

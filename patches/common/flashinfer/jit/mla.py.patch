@@ -1,0 +1,104 @@
+--- a/jit/mla.py
++++ b/jit/mla.py
+@@ -13,6 +13,7 @@
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from . import env as jit_env
+ from .core import JitSpec, current_compilation_context, gen_jit_spec
+@@ -73,34 +74,67 @@
+     return gen_sparse_mla_sm120_module()
+ 
+ 
+-def gen_sparse_mla_sm120_module() -> JitSpec:
+-    """Sparse-MLA paged attention for SM120.
++if _mi_hy4:
++    def gen_sparse_mla_sm120_module() -> JitSpec:
++        """Sparse-MLA paged attention for SM120.
+ 
+     Monolithic module: runtime dispatch on model type, head count, top-k,
+     page block size, and optional extra page block size happens inside the
+     orchestrator.
+     """
+-    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
+-        supported_major_versions=[12]
+-    )
+-    return gen_jit_spec(
+-        "sparse_mla_sm120",
+-        [
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_binding.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv32_decode_dispatch.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/decode_dispatch.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_dispatch.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv41_fp4_cache_ops.cu",
+-            jit_env.FLASHINFER_CSRC_DIR
+-            / "sparse_mla_sm120/cake_dsv41_fp8_cache_ops.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/nvfp4_mma_layout_probe.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_cache_ops.cu",
+-            jit_env.FLASHINFER_CSRC_DIR
+-            / "sparse_mla_sm120/dsv4_nvfp4_attention_binding.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_dispatch.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_resolve.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_binding.cu",
+-            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_resolve.cu",
+-        ],
+-        extra_cuda_cflags=nvcc_flags,
+-    )
++        nvcc_flags = current_compilation_context.get_nvcc_flags_list(
++            supported_major_versions=[12]
++        )
++        return gen_jit_spec(
++            "sparse_mla_sm120_hy4_nvfp4_432_r1",
++            [
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv32_decode_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/decode_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv41_fp4_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR
++                / "sparse_mla_sm120/cake_dsv41_fp8_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/nvfp4_mma_layout_probe.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR
++                / "sparse_mla_sm120/dsv4_nvfp4_attention_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_resolve.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_resolve.cu",
++            ],
++            extra_cuda_cflags=nvcc_flags,
++        )
++else:
++    def gen_sparse_mla_sm120_module() -> JitSpec:
++        """Sparse-MLA paged attention for SM120.
++
++    Monolithic module: runtime dispatch on model type, head count, top-k,
++    page block size, and optional extra page block size happens inside the
++    orchestrator.
++    """
++        nvcc_flags = current_compilation_context.get_nvcc_flags_list(
++            supported_major_versions=[12]
++        )
++        return gen_jit_spec(
++            "sparse_mla_sm120_glm_fp4_worker_r1",
++            [
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv32_decode_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/decode_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv41_fp4_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR
++                / "sparse_mla_sm120/cake_dsv41_fp8_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/nvfp4_mma_layout_probe.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_cache_ops.cu",
++                jit_env.FLASHINFER_CSRC_DIR
++                / "sparse_mla_sm120/dsv4_nvfp4_attention_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_dispatch.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv4_nvfp4_resolve.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_binding.cu",
++                jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/attention_resolve.cu",
++            ],
++            extra_cuda_cflags=[*nvcc_flags, "-DMI_GLM53_KV=1"],
++        )

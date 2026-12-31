@@ -1,0 +1,31 @@
+--- a/eagle_draft_cuda_graph_runner.py
++++ b/eagle_draft_cuda_graph_runner.py
+@@ -21,7 +21,7 @@
+ )
+ from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+-from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
++from sglang.srt.model_executor.forward_context import ForwardContext, draft_graph_rows, forward_context
+ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+ from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
+ from sglang.srt.model_executor.runner import (
+@@ -428,6 +428,7 @@
+         attention_variant: Optional[str] = None,
+     ):
+         num_seqs = size  # EAGLE legacy name
++        graph_rows = draft_graph_rows(size, self.capture_bs)
+         buffers = self.buffers
+         num_tokens = num_seqs * self.captured_req_width
+ 
+@@ -556,7 +557,10 @@
+             hidden_states_backup = forward_batch.spec_info.hidden_states
+             dsa_topk_indices_backup = forward_batch.spec_info.dsa_topk_indices
+ 
+-            ret = self.eagle_worker.draft_forward(forward_batch)
++            if graph_rows and hasattr(self.eagle_worker, "_draft_top1_eligible"):
++                ret = self.eagle_worker.draft_forward(forward_batch, _draft_graph_rows=graph_rows)
++            else:
++                ret = self.eagle_worker.draft_forward(forward_batch)
+ 
+             forward_batch.out_cache_loc = output_cache_loc_backup
+             forward_batch.spec_info.hidden_states = hidden_states_backup

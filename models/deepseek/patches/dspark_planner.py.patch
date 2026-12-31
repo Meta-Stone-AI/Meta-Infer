@@ -1,0 +1,27 @@
+--- a/srt/speculative/dspark_components/dspark_planner.py
++++ b/srt/speculative/dspark_components/dspark_planner.py
+@@ -1077,6 +1077,11 @@
+             forced_budget = max(0, int(float(forced_frac) * full_budget))
+             self.last_decision = VerifyBudgetDecision(budget=forced_budget)
+             return forced_budget
++        from sglang.srt import dsv41_verify_plan as dsk
++        if dsk.MODE==2:
++            decision=dsk.decision(survival,self.cfg,compute_verify_token_budget,VerifyBudgetDecision)
++            self.last_decision=decision
++            return decision.budget
+         decision = compute_verify_token_budget(
+             history_survival_probs=survival,
+             sps_table=self.sps_table,
+@@ -1143,7 +1148,12 @@
+     *,
+     verify_num_draft_tokens: int,
+ ) -> Union[SpsCostTable, SpsAdditiveCostTable]:
++    from sglang.srt import dsv41_verify_plan as dsk
+     sps_table_path = get_spec().speculative_dspark_sps_table_path
++    if dsk.MODE==2:
++        assert verify_num_draft_tokens==6 and not sps_table_path
++        assert get_parallel().tp_size==8 and get_parallel().attn_dp_size==1 and not is_dp_attention_enabled()
++        return dsk.table(150)
+     if sps_table_path:
+         return load_sps_table_from_path(sps_table_path)
+     max_batch_tokens = max(

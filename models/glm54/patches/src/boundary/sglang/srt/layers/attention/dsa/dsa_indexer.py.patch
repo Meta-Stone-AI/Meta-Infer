@@ -1,0 +1,387 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -2,6 +2,7 @@
+ 
+ import contextlib
+ import logging
++import os
+ from enum import Enum
+ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+ 
+@@ -112,6 +113,7 @@
+     is_in_tc_piecewise_cuda_graph,
+ )
+ from sglang.srt.runtime_context import (
++    get_disagg,
+     get_device,
+     get_exec,
+     get_parallel,
+@@ -267,6 +269,7 @@
+     row_hi: int
+     rows_per_rank: List[int]
+     gather: bool = True  # False: rows stay local (backend ShardQ)
++    uniform_gather: bool = False
+ 
+ 
+ if _is_cuda or _is_hip:
+@@ -597,6 +600,8 @@
+         # Prefill extends with at least this many rows split the indexer (logits and
+         # top-k) across the attention-TP ranks; None never splits.
+         self.tp_split_min_rows: Optional[int] = None
++        self._p_split_min_q = int(os.getenv("METAINFER_GLM54_INDEXER_SPLIT_MIN_ROWS", "0"))
++        self._p_split_min_k = int(os.getenv("METAINFER_GLM54_INDEXER_SPLIT_MIN_TOKENS", "32768"))
+         if config is not None:
+             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
+             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
+@@ -2630,12 +2635,17 @@
+                     (row_per * metadata.dcp_size, topk_result.shape[1])
+                 )
+         else:
+-            tp_split = self._indexer_tp_split(
+-                forward_batch=forward_batch,
+-                q_offset=q_offset,
+-                shard_q_bounds=getattr(
+-                    getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
+-                ),
++            # PP2 contains target slots 82..105, plus a separate draft
++            # indexer numbered 0. Leave that draft on its own native path.
++            tp_split = (
++                None
++                if (layer_id == 0 and get_parallel().pp_rank == 2)
++                else self._indexer_tp_split(
++                    forward_batch=forward_batch,
++                    q_offset=q_offset,
++                    max_seq_len=max_seq_len,
++                    shard_q_bounds=getattr(getattr(metadata, "attn_metadata", None), "shard_q_bounds", None),
++                )
+             )
+             if tp_split is None:
+                 row_lo, row_hi = 0, q_offset
+@@ -2805,6 +2815,67 @@
+             max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                 int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+             )
++        # In P0, _with_real_sm_count gives DeepGEMM 155 SMs, not 156.
++        # A block covers 4 queries. 1248 rows start a third wave for two CTAs.
++        # Stay within the per-rank scratch cap and retain one final all-gather.
++        wave_ref = None
++        wave_pending = 0
++        if (
++            tp_split is not None
++            and tp_split.uniform_gather
++            and _is_cuda
++            and self.sm_count == 156
++            and not bf16_logits
++            and not self.fp4_index_k
++            and self.index_topk == 2048
++            and global_topk_offset is not None
++            and (
++                (batch_size == 1 and 98304 <= max_seq_len <= 131072 and k_offset == max_seq_len)
++                or (
++                    98304 <= max_seq_len <= k_offset
++                    and 131072 < k_offset <= 524288
++                    and metadata.topk_transform_method == TopkTransformMethod.RAGGED
++                    and metadata.topk_backend.should_use_topk_v2()
++                    and not metadata.force_unfused_topk
++                    and envs.SGLANG_DSA_FUSE_TOPK.get()
++                    and envs.SGLANG_TOPK_V2_MODE.get() == 2
++                )
++            )
++            and row_hi - row_lo >= 1024
++            and need_chunk
++        ):
++            pp = get_parallel().pp_rank
++            cap = int(
++                os.getenv(
++                    "METAINFER_GLM54_PRELUDE_WAVE_MAX_ROWS"
++                    if pp == 0
++                    else "METAINFER_GLM54_CODA_WAVE_MAX_ROWS",
++                    "0",
++                )
++            )
++            wide = k_offset > 131072
++            if wide:
++                cap = int(
++                    os.getenv(
++                        "METAINFER_GLM54_PRELUDE_WIDE_MAX_ROWS"
++                        if pp == 0
++                        else "METAINFER_GLM54_CODA_WIDE_MAX_ROWS",
++                        "0",
++                    )
++                )
++            wave_key = (
++                ("_glm54_topk_wide_ok" if batch_size == 1 else "_glm54_topk_multi_ok")
++                if wide
++                else "_glm54_wave_ok"
++            )
++            if cap > 0 and cap % 4 == 0 and cap < max_rows:
++                if getattr(self, wave_key, False):
++                    max_rows = cap
++                else:
++                    # First time on this indexer: compute the old local rows
++                    # then repeat at the new cap before the normal gather.
++                    wave_pending = cap
++                    wave_before = max_rows
+         start = row_lo
+         while start < row_hi:
+             end = min(start + max_rows, row_hi)
+@@ -2899,6 +2970,28 @@
+             dst[start - dst_base : end - dst_base] = raw_topk_chunk
+             del logits_chunk
+             start = end
++            if wave_pending and start == row_hi:
++                wave_ref = dst
++                dst = torch.empty_like(wave_ref)
++                max_rows = wave_pending
++                wave_pending = 0
++                start = row_lo
++        if wave_ref is not None:
++            bad = (dst != wave_ref).sum().item()
++            logger.warning(
++                "GLM54 wave pp=%d tp=%d layer=%d K=%d old=%d rows=%d mismatch=%d",
++                pp,
++                get_parallel().attn_tp_rank,
++                layer_id,
++                k_offset,
++                wave_before,
++                max_rows,
++                bad,
++            )
++            if bad:
++                raise RuntimeError("GLM54 wave changed ordered Top-K indices")
++            setattr(self, wave_key, True)
++            del wave_ref
+ 
+         if split:
+             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
+@@ -2908,6 +3001,85 @@
+             dsa_indexer_hip.tp_split_gather_topk(
+                 tp_split, gather_buf, topk_result[:q_offset]
+             )
++        elif tp_split is not None and tp_split.uniform_gather:
++            self._check_split_hit = True
++            # dst is contiguous int32 [q_offset/4, index_topk]. Preserve padding.
++            # Only the collective needs identical row counts. Do not expose
++            # communication padding to MQA, attention, request positions or KV.
++            width = tp_split.rows_per_rank[0]
++            extra = width * 4 - q_offset
++            if extra:
++                assert 0 < extra < 16 and 0 < dst.size(0) <= width
++                if dst.size(0) != width:
++                    dst = torch.nn.functional.pad(dst, (0, 0, 0, width - dst.size(0)), value=-1)
++                out = topk_result.new_empty((width * 4, self.index_topk))
++            else:
++                out = topk_result[:q_offset]
++            self._glm54_topk_tail = bool(extra)
++            self._glm54_topk_true_q = q_offset
++            # V2 GLM54 TP4 only. Gate on replicated shapes and pool metadata,
++            # never on local device data. PAGED physical slots and RAGGED
++            # batch offsets must both fit after the -1 -> 0 shift.
++            mode = os.getenv("METAINFER_GLM54_TOPK_PACK_MODE", "")
++            pool = get_token_to_kv_pool()
++            if (
++                mode in ("1", "check")
++                and self.index_topk == 2048
++                and out.is_contiguous()
++                and dst.is_contiguous()
++                and dst.dtype == out.dtype == torch.int32
++                and tp_split.group.world_size == 4
++                and out.numel() == dst.numel() * 4
++                and max(k_offset, seq_len_sum, max_seq_len) <= 2097151
++                and 0 < getattr(pool, "size", 0) <= 2097151 - page_size
++                and metadata.topk_transform_method in (TopkTransformMethod.PAGED, TopkTransformMethod.RAGGED)
++            ):
++                from metainfer_glm54.topk_bitpack import gather21
++
++                first = not getattr(self, "_glm54_topk21_seen", False)
++                checked = first and mode == "check"
++                if (
++                    os.getenv("METAINFER_GLM54_ENABLE_TOPK_DELTA", "0") == "1"
++                    and batch_size == 1
++                    and 65536 < k_offset <= 131072
++                    and max_seq_len == k_offset
++                    and global_topk_offset is not None
++                    and not extra
++                    and metadata.topk_transform_method == TopkTransformMethod.RAGGED
++                    and metadata.topk_backend.should_use_topk_v2()
++                    and not metadata.force_unfused_topk
++                    and envs.SGLANG_DSA_FUSE_TOPK.get()
++                    and envs.SGLANG_TOPK_V2_MODE.get() == 2
++                ):
++                    from metainfer_glm54.topk_delta import gather12
++
++                    verify = not getattr(self, "_glm54_topk_d12", False)
++                    wire_bytes = gather12(out, dst, tp_split.group.all_gather_into_tensor, verify)
++                    if verify:
++                        self._glm54_topk_d12 = True
++                        logger.warning("GLM54 delta12 verified K=%d rows=%d", k_offset, q_offset)
++                else:
++                    wire_bytes = gather21(out, dst, tp_split.group.all_gather_into_tensor, checked)
++                if first:
++                    logger.warning(
++                        "GLM54 TopK21 pp=%d tp=%d layer=%d rows=%d local_bytes=%d wire=%d verified=%d",
++                        get_parallel().pp_rank,
++                        get_parallel().attn_tp_rank,
++                        layer_id,
++                        q_offset,
++                        dst.numel() * 4,
++                        wire_bytes,
++                        checked,
++                    )
++                    self._glm54_topk21_seen = True
++            elif out.is_contiguous():
++                tp_split.group.all_gather_into_tensor(out, dst)
++            else:
++                buf = torch.empty_like(out, memory_format=torch.contiguous_format)
++                tp_split.group.all_gather_into_tensor(buf, dst)
++                out.copy_(buf)
++            if extra:
++                topk_result[:q_offset].copy_(out[:q_offset])
+         elif tp_split is not None and tp_split.gather:
+             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
+             tp_split.group.all_gatherv(
+@@ -3129,11 +3301,81 @@
+         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
+         return k_fp8.contiguous(), k_scale.contiguous()
+ 
++    def _audit_glm54_tp4_split(
++        self, candidate, forward_batch, layer_id, q_fp8, weights, metadata, x
++    ):
++        # Eager outer PP stages only. The completed gather and q length are
++        # replicated. Audit aligned and padded gathers separately per indexer.
++        tail = self._glm54_topk_tail
++        checked = "_checked_tail_split" if tail else "_checked_split"
++        if getattr(self, checked, False):
++            return candidate
++
++        threshold = self._p_split_min_q
++        try:
++            self._p_split_min_q = 0
++            ref = self._get_topk_ragged(
++                forward_batch, layer_id, q_fp8, weights, metadata, x=x
++            )
++        finally:
++            self._p_split_min_q = threshold
++
++        parallel = get_parallel()
++        group = parallel.attn_tp_group
++
++        def max_rows_across_tp(count):
++            # Never reduce across PP stages. All ranks must make the same
++            # decision before branching, including on a peer-only mismatch.
++            torch.distributed.all_reduce(
++                count, op=torch.distributed.ReduceOp.MAX, group=group.device_group
++            )
++            return count.item()
++
++        differing = max_rows_across_tp(
++            (ref != candidate).any(dim=-1).sum(dtype=torch.int32)
++        )
++        changed_sets = 0
++        if differing:
++            # Bound sort workspace and avoid a host sync per slice. Keep
++            # duplicate and padding multiplicities in the aligned comparison.
++            changed = ref.new_zeros(())
++            for expected, actual in zip(ref.split(256), candidate.split(256)):
++                changed.add_(
++                    (expected.sort(-1).values != actual.sort(-1).values)
++                    .any(dim=-1)
++                    .sum(dtype=torch.int32)
++                )
++            changed_sets = max_rows_across_tp(changed)
++        logger.warning(
++            "GLM54 split check pp=%d tp=%d layer=%d rows=%d differing=%d changed_sets=%d",
++            parallel.pp_rank, parallel.attn_tp_rank, layer_id,
++            ref.shape[0], differing, changed_sets,
++        )
++        if changed_sets or (tail and differing):
++            # Reject this result and bypass this path on all future requests.
++            # Use the TP leader's full reference even if final broadcast is off.
++            setattr(self, "_disabled_tail_split" if tail else "_disabled_split", True)
++            logger.error(
++                "GLM54 disabled TP4 split pp=%d layer=%d tail=%s q=%d; using reference",
++                parallel.pp_rank, layer_id, tail, self._glm54_topk_true_q,
++            )
++            group.broadcast(ref, src=0)
++            return ref
++
++        setattr(self, checked, True)
++        if tail:
++            logger.warning(
++                "GLM54 tail verified pp=%d layer=%d q=%d rows=%d diff=%d",
++                parallel.pp_rank, layer_id, self._glm54_topk_true_q, ref.shape[0], differing,
++            )
++        return candidate
++
+     def _indexer_tp_split(
+         self,
+         forward_batch: ForwardBatch,
+         q_offset: int,
+         shard_q_bounds: Optional[List[int]] = None,
++        max_seq_len: int = 0,
+     ) -> Optional[_IndexerTpSplit]:
+         # Every input is identical across the group, so all ranks take the same
+         # branch and the all-gather cannot diverge.
+@@ -3148,6 +3390,43 @@
+             return _IndexerTpSplit(
+                 group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
+             )
++        # GLM54 outer PP stages have replicated indexer inputs and full K.
++        # Use only rank-invariant gates. Keep CP, ShardQ and Kimi paths intact.
++        if (
++            _is_cuda
++            and self.tp_split_min_rows is None
++            and 0 < self._p_split_min_q <= q_offset
++            and (
++                q_offset % 4 == 0
++                or (
++                    65536 < max_seq_len <= 524288
++                    and q_offset <= 8192
++                    and os.getenv("METAINFER_GLM54_ENABLE_BOUNDARY_SPLIT", "0") == "1"
++                )
++            )
++            and max_seq_len >= self._p_split_min_k
++            and get_disagg().disaggregation_mode == "prefill"
++            and not _is_real_capture_mode()
++        ):
++            p = get_parallel()
++            if (
++                p.pp_size == 3
++                and p.pp_rank in (0, 2)
++                and p.attn_cp_size == 1
++                and p.attn_tp_size == 4
++                and p.attn_tp_group.world_size == 4
++            ):
++                disabled = "_disabled_tail_split" if q_offset % 4 else "_disabled_split"
++                if getattr(self, disabled, False):
++                    return None
++                group = p.attn_tp_group
++                width = q_offset // 4 if q_offset % 4 == 0 else ((q_offset + 15) // 16) * 4
++                lo = group.rank_in_group * width
++                print_info_once(
++                    f"GLM54 P indexer Q split active PP{p.pp_rank} TP4 CP1 "
++                    f"min_q={self._p_split_min_q} min_k={self._p_split_min_k}"
++                )
++                return _IndexerTpSplit(group, lo, min(q_offset, lo + width), [width] * 4, uniform_gather=True)
+         if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
+             return None
+         # Breakable-graph replay keeps get_is_capture_mode() on while eager breaks run.
+@@ -3813,6 +4092,7 @@
+                     "Internal error: in-graph DSA prefill must go through the "
+                     "graph DSA split-op dispatch"
+                 )
++                self._check_split_hit = False
+                 topk_result = self._get_topk_ragged(
+                     forward_batch,
+                     layer_id,
+@@ -3821,6 +4101,10 @@
+                     metadata,
+                     x=x,
+                 )
++                if self._check_split_hit:
++                    topk_result = self._audit_glm54_tp4_split(
++                        topk_result, forward_batch, layer_id, q_fp8, weights, metadata, x
++                    )
+         else:
+             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
+         topk_result = _broadcast_indexer_topk_from_rank0(topk_result)

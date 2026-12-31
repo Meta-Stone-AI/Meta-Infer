@@ -1,0 +1,12 @@
+--- a/kernels/ops/moe/step5_router_topk.py
++++ b/kernels/ops/moe/step5_router_topk.py
+@@ -6,7 +6,8 @@
+ from typing import TYPE_CHECKING, Optional
+ 
+ from sglang.kernels.fused_op import BaseFusedOp
+-from sglang.kernels.spec import CapabilityRequirement, FormatSignature, KernelBackend
++from sglang.kernels.spec import CapabilityRequirement, KernelBackend
++from sglang.kernels.step5_format import FormatSignature
+ 
+ if TYPE_CHECKING:
+     import torch

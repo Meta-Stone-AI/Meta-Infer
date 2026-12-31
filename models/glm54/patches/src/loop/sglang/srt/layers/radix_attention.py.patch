@@ -1,0 +1,25 @@
+--- a/sglang/srt/layers/radix_attention.py
++++ b/sglang/srt/layers/radix_attention.py
+@@ -228,11 +228,17 @@
+                 k = k.to(self.rope_output_dtype)
+         if k is not None:
+             assert v is not None
+-            k = k.view(
+-                -1,
+-                self.tp_k_head_num,
+-                self.v_head_dim if "k_rope" in kwargs else self.qk_head_dim,
+-            )
++            # CP8 sends a strided view of compressed row bytes. Keep its logical
++            # attention dimensions intact, with the physical layout checked here.
++            if k.dtype == torch.uint8 and k.shape[-1] == 288 and "k_rope" in kwargs:
++                assert k.ndim == 3 and self.tp_k_head_num == k.shape[1] == 1 and self.v_head_dim == 512
++                assert k.stride(0) == 416 and kwargs["k_rope"].shape == (k.shape[0], 1, 128)
++            else:
++                k = k.view(
++                    -1,
++                    self.tp_k_head_num,
++                    self.v_head_dim if "k_rope" in kwargs else self.qk_head_dim,
++                )
+             if "k_rope" not in kwargs:
+                 v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
+         breakable_cg = is_in_breakable_cuda_graph()

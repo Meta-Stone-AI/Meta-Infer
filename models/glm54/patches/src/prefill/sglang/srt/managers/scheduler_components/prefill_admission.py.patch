@@ -1,0 +1,43 @@
+--- a/sglang/srt/managers/scheduler_components/prefill_admission.py
++++ b/sglang/srt/managers/scheduler_components/prefill_admission.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import math
+ 
+ import msgspec
+@@ -17,6 +18,11 @@
+ from sglang.srt.utils import is_gfx95_supported, is_hip
+ 
+ logger = logging.getLogger(__name__)
++_GLM54_MIN_PREFIX = int(os.getenv("METAINFER_GLM54_RETAIN_SUFFIX_MIN_PREFIX_TOKENS", "32768"))
++if _GLM54_MIN_PREFIX < 1:
++    raise ValueError("METAINFER_GLM54_RETAIN_SUFFIX_MIN_PREFIX_TOKENS must be positive")
++if _GLM54_MIN_PREFIX != 32768:
++    logger.warning("GLM54 intact suffix min_prefix=%d", _GLM54_MIN_PREFIX)
+ 
+ # Copyright 2023-2024 SGLang Team
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -1224,6 +1230,20 @@
+             chunk_limit -= replay_len
+             if chunk_limit <= 0:
+                 return AddReqResult.OTHER
++        # A small cached continuation can often fit intact in the next batch.
++        # Avoid revisiting its long prefix and delaying its last KV transfer.
++        # Never defer the first request or interfere with a constrained block.
++        if (
++            self.can_run_list
++            and chunk_limit is not None
++            and block is None
++            and not replay_len
++            and not host_hit_length
++            and prefix_len >= _GLM54_MIN_PREFIX
++            and input_tokens <= 8192
++            and 0 < chunk_limit < chunk_fit_tokens
++        ):
++            return AddReqResult.OTHER
+         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
+         branch_cut = None
+         if not has_chunked_req:

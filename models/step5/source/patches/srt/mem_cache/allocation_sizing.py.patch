@@ -1,0 +1,14 @@
+--- a/srt/mem_cache/allocation_sizing.py
++++ b/srt/mem_cache/allocation_sizing.py
+@@ -68,6 +68,11 @@
+             (page_size - 1) + spec_steps + page_size - 1
+         ) // page_size
+         write_len = max(num_new_pages_per_topk * page_size * spec_topk, spec_tokens)
++    # Only Step5 may verify four groups in a single decode step.
++    from mi_runtime import MODEL, ROLE
++    if (MODEL == "step5" and ROLE == "decode" and spec.speculative_algorithm == "EAGLE"
++            and (page_size, spec_topk, spec_steps, spec_tokens) == (64, 1, 3, 4)):
++        write_len = 16
+     return 2 * write_len
+ 
+ 

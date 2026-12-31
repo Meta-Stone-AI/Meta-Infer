@@ -1,0 +1,30 @@
+--- a/srt/disaggregation/common/conn.py
++++ b/srt/disaggregation/common/conn.py
+@@ -438,6 +438,27 @@
+             and StateType.QSA_COMPRESSED in args.state_types
+         )
+ 
++        if self.attn_cp_size > 1:
++            if (not self.is_mla_backend or self.is_hybrid_mla_backend or
++                    self.enable_all_cp_ranks_for_transfer or cp_tp_group_sharing or
++                    self.disaggregation_mode != DisaggregationMode.PREFILL):
++                raise RuntimeError("Flash CP PD requires full, replicated MLA pages")
++            rank = int(self.kv_args.engine_rank)
++            if (self.attn_cp_size != 2 or self.attn_tp_size != 1 or not 0 <= rank < 2
++                    or self.dcp_size != 1 or self.pp_size != 2 or self.attn_dp_size != 1
++                    or get_parallel().enable_dsa_cache_layer_split
++                    or get_parallel().enable_kv_cache_sharding
++                    or getattr(self.kv_args, "mla_compression_ratios", None)):
++                raise RuntimeError("HY4Flash PD requires 2 complete MLA replicas per stage")
++            logger.info("METAINFER_HY41_FLASH_CP_PD cp_rank=%d cp_size=%d attn_tp=%d peer=%d",
++                        self.attn_cp_rank, self.attn_cp_size, self.attn_tp_size, rank)
++            # As CP-TP sharing does on other models: expose each full replica
++            # under the physical TP rank. On Flash, CP gather materializes
++            # complete MLA and indexer pages on every CP/attention-TP member.
++            # Each rank supplies two D ranks with its own 21-layer interval.
++            self.attn_tp_size, self.attn_tp_rank = 2, rank
++            self.attn_cp_size, self.attn_cp_rank = 1, 0
++            self.state_tp_size = 2
+         # bind zmq socket
+         self._zmq_ctx = zmq.Context()
+         # Raise libzmq's per-context socket cap because this manager caches two

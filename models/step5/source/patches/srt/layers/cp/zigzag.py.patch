@@ -1,0 +1,165 @@
+--- a/srt/layers/cp/zigzag.py
++++ b/srt/layers/cp/zigzag.py
+@@ -31,6 +31,13 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
++from mi_runtime import MODEL as _mi_model, ROLE as _mi_role
++
++_STEP5_REORDER = (
++    _mi_model == "step5" and _mi_role == "prefill"
++    and os.environ.get("METAINFER_STEP5_ENABLE_CP_FUSED_REORDER") == "1"
++)
+ from contextlib import nullcontext
+ from dataclasses import dataclass
+ from itertools import accumulate
+@@ -63,6 +70,65 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++# Independent of the router workspace, which can be in a captured graph.
++_kv_ipc = {}
++
++
++def _step5_kv_ipc(group, send, recv):
++    if (
++        group.world_size != 4
++        or not send.is_cuda
++        or send.ndim != 2
++        or send.shape[0] < 256
++        or send.shape[0] > 3072
++        or not send.is_contiguous()
++        or torch.cuda.is_current_stream_capturing()
++        or torch.cuda.get_device_capability(send.device) != (12, 0)
++        or not (
++            (send.dtype == torch.uint8 and send.shape[1] in (864, 1568))
++            or (send.dtype in (torch.bfloat16, torch.float32) and send.shape[1] == 512)
++        )
++    ):
++        return False
++    pg = group.device_group
++    entry = _kv_ipc.get(pg)
++    if entry is None:
++        from flashinfer.comm.pcie_ipc_collectives.all_gather import PcieIpcAllGatherWorkspace
++        work = PcieIpcAllGatherWorkspace(
++            pg, max_numel=3072 * 1024, dtype=torch.bfloat16
++        )
++        entry = dict(work=work, stream=None, event=torch.cuda.Event(), checked=set())
++        _kv_ipc[pg] = entry
++    work = entry["work"]
++    # A contiguous slice can still start at an unaligned byte offset.
++    # FlashInfer requires a 16-byte aligned input, even for uint8 views.
++    if send.data_ptr() % 16:
++        send = send.clone()
++    wire = send.view(torch.bfloat16)
++    if not work.supports(wire):
++        return False
++    stream = torch.cuda.current_stream(send.device)
++    prev = entry["stream"]
++    if prev is not None and prev != stream:
++        entry["event"].record(prev)
++        stream.wait_event(entry["event"])
++        work.rebind_stream()
++    work.all_gather(wire, out=recv.view(torch.bfloat16))
++    entry["stream"] = stream
++    key = (send.dtype, send.shape[1], send.shape[0] >= 2048)
++    if key not in entry["checked"]:
++        reference = torch.empty_like(recv)
++        group.all_gather_into_tensor(reference, send)
++        if not torch.equal(recv.view(torch.uint8), reference.view(torch.uint8)):
++            raise RuntimeError(f"Step5 IPC gather bytes differ for {key}")
++        entry["checked"].add(key)
++        import logging
++        logging.getLogger(__name__).info(
++            "Step5 IPC KV checked shape=%s dtype=%s", tuple(send.shape), send.dtype
++        )
++    return True
++
++
+ @dataclass
+ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
+     # Layout lists have length bs * cp_segment_num (= bs * 2 * cp_size).
+@@ -75,6 +141,9 @@
+     per_rank_actual_token: Optional[List[int]] = None
+     max_rank_len: Optional[List[int]] = None
+     per_rank_logical_token: Optional[List[int]] = None
++
++    if _mi_model == "step5" and _mi_role == "prefill":
++        gather_row_order: Optional[torch.Tensor] = None
+ 
+     # Per-sequence FlashAttention tensors (shape [bs] or [bs + 1]).
+     kv_len_prev_tensor: Optional[Any] = None
+@@ -363,9 +432,36 @@
+         local_positions = torch.cat([chunks[i] for i in metadata.zigzag_index], dim=-1)
+         return pad_local_rows(local_positions, metadata, dim=-1)
+ 
++    def _step5_reorder(
++        self, x: Any, forward_batch, stream: Optional[Any] = None
++    ) -> Any:
++        meta = forward_batch.attn_cp_metadata
++        gathered, rank_lengths = self._all_gather_padded(x, forward_batch)
++        if meta.gather_row_order is None:
++            blocks_per_rank = 2 * meta.bs
++            rank_stride = max(rank_lengths)
++            block_starts = []
++            for rank in range(self.cp_size):
++                offset = rank * rank_stride
++                block = rank * blocks_per_rank
++                for length in meta.reverse_split_len[block : block + blocks_per_rank]:
++                    block_starts.append(offset)
++                    offset += length
++                if offset != rank * rank_stride + rank_lengths[rank]:
++                    raise ValueError("Zigzag block lengths differ from gathered rank rows")
++            rows = []
++            for block in meta.cp_reverse_index:
++                start = block_starts[block]
++                rows.extend(range(start, start + meta.reverse_split_len[block]))
++            meta.gather_row_order = torch.tensor(
++                rows, dtype=torch.long, device=gathered.device
++            )
++        return torch.index_select(gathered, 0, meta.gather_row_order)
+     def gather_hidden_states(
+         self, x: Any, forward_batch, stream: Optional[Any] = None
+     ) -> Any:
++        if _STEP5_REORDER:
++            return self._step5_reorder(x, forward_batch, stream)
+         gathered = self._all_gather_reorganized(x, forward_batch)
+         chunks = torch.split(
+             gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
+@@ -377,6 +473,8 @@
+     def gather_kv_cache(
+         self, x: Any, forward_batch, stream: Optional[Any] = None
+     ) -> Any:
++        if _STEP5_REORDER:
++            return self._step5_reorder(x, forward_batch, stream)
+         gathered = self._all_gather_reorganized(x, forward_batch)
+         chunks = torch.split(
+             gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
+@@ -509,7 +607,7 @@
+             latent_full[..., kv_lora_rank:],
+         )
+ 
+-    def _all_gather_reorganized(self, x: torch.Tensor, forward_batch):
++    def _all_gather_padded(self, x: torch.Tensor, forward_batch):
+         meta = forward_batch.attn_cp_metadata
+         per_rank_token = meta.per_rank_logical_token or meta.per_rank_actual_token
+         max_len = max(per_rank_token)
+@@ -537,7 +635,16 @@
+                 device=x.device,
+                 dtype=x.dtype,
+             )
+-        group.all_gather_into_tensor(gathered, x)
++        # Padding can make only the shorter ranks contiguous. Select the
++        # collective after normalizing every rank, including the longest.
++        x = x.contiguous()
++        if not _step5_kv_ipc(group, x, gathered):
++            group.all_gather_into_tensor(gathered, x)
++        return gathered, per_rank_token
++
++    def _all_gather_reorganized(self, x: torch.Tensor, forward_batch):
++        gathered, per_rank_token = self._all_gather_padded(x, forward_batch)
++        max_len = max(per_rank_token)
+ 
+         chunks = torch.split(gathered, [max_len] * self.cp_size, dim=0)
+         return torch.cat(

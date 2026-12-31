@@ -1,0 +1,75 @@
+--- a/srt/layers/moe/fused_moe_triton/layer.py
++++ b/srt/layers/moe/fused_moe_triton/layer.py
+@@ -345,7 +345,9 @@
+             f"experts, but this layer {reason}. Use a compatible checkpoint or "
+             "--moe-a2a-backend deepep."
+         )
++
+ 
++from mi_runtime import MODEL as _mi_model, ROLE as _mi_role
+ 
+ class FusedMoE(torch.nn.Module):
+     """FusedMoE layer for MoE models.
+@@ -412,7 +414,15 @@
+         quant_method: Optional[FusedMoEMethodBase] = None,
+         uses_expert_location: bool = True,
+         allow_fp8_blockwise_tail: bool = False,
++        *,
++        fp8_use_rn_division: bool = False,
++        silu_clamp_mode: Optional[str] = None,
++        fc1_output_dtype: Optional[str] = None,
+     ):
++        if _mi_model != "step5" and (fp8_use_rn_division or silu_clamp_mode or fc1_output_dtype):
++            raise ValueError("Step5 MoE parameters require METAINFER_MODEL=step5")
++        if fp8_use_rn_division:
++            raise NotImplementedError("Step5 supports CUTLASS NVFP4, not Triton FP8 RN division")
+         super().__init__()
+         if params_dtype is None:
+             params_dtype = torch.get_default_dtype()
+@@ -526,6 +536,8 @@
+             routing_method_type=routing_method_type,
+             gate_up_interleaved=gate_up_interleaved,
+             layer=self,
++            **(dict(fp8_use_rn_division=fp8_use_rn_division, silu_clamp_mode=silu_clamp_mode,
++                    fc1_output_dtype=fc1_output_dtype) if _mi_model == "step5" else {}),
+         )
+ 
+         self.quant_method = quant_method
+@@ -1314,7 +1326,37 @@
+                     if expert_id >= self.quant_method.num_gpu_experts:
+                         continue
+             yield expert_id
++
++    def _weight_loader_physical(
++        self,
++        param: torch.nn.Parameter,
++        loaded_weight: torch.Tensor,
++        weight_name: str,
++        shard_id: str,
++        expert_id: int,
++    ) -> None:
++        # WARN: This makes the `expert_id` mean "local" and "global" in different cases
++        if not getattr(param, "_sglang_require_global_experts", False):
++            expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
++            if expert_id < 0 or expert_id >= self.num_local_experts:
++                return
++
++        if isinstance(
++            self.quant_method,
++            KTEPWrapperMethod,
++        ):
++            if self.quant_method.num_gpu_experts != -1:
++                if expert_id >= self.quant_method.num_gpu_experts:
++                    return
+ 
++        self._weight_loader_impl(
++            param=param,
++            loaded_weight=loaded_weight,
++            weight_name=weight_name,
++            shard_id=shard_id,
++            expert_id=expert_id,
++        )
++
+     def _load_gguf_weight(
+         self,
+         param: torch.nn.Parameter,

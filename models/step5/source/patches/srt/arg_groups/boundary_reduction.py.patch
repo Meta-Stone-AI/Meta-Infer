@@ -1,0 +1,12 @@
+--- a/srt/arg_groups/boundary_reduction.py
++++ b/srt/arg_groups/boundary_reduction.py
+@@ -12,6 +12,9 @@
+     "Step3VLForConditionalGeneration",
+ }
+ _AR_ARCHITECTURES = {
++    "Step5ForCausalLM",
++    "Step5MTP",
++    "Step5ForConditionalGeneration",
+     "KimiK3ForConditionalGeneration",
+     "KimiK31ForConditionalGeneration",
+     "KimiK3LinearForCausalLM",

@@ -1,0 +1,72 @@
+--- a/sglang/srt/layers/attention/dsa_backend.py
++++ b/sglang/srt/layers/attention/dsa_backend.py
+@@ -1023,0 +1024,20 @@
++        # HY4's DFLY target uses physical slots from PAGED top-k v2 and
++        # does not use the MTP draft metadata consumer.
++        self._hy4_compact_dfly_verify = (
++            os.environ.get("METAINFER_HY4_ENABLE_DFLY_COMPACT_VERIFY_METADATA") == "1"
++            and get_spec().speculative_algorithm == "DFLY"
++            and not model_runner.is_draft_worker
++            and getattr(hf_config, "model_type", None) == "hy_v4_vl"
++            and is_cuda()
++            and not _is_hip
++            and self.real_page_span == 64
++            and not self.dsa_shards_index_k
++            and self.dsa_index_kpool == 1
++            and self.hisparse_coordinator is None
++            and self._kv_shard_pool is None
++            and self.use_fused_topk
++            and self.dsa_topk_backend.should_use_topk_v2()
++            and self.dsa_index_topk == 2048
++        )
++        if self._hy4_compact_dfly_verify:
++            logger.info("HY4 DFLY compact verify metadata enabled")
+@@ -1604,6 +1624,23 @@
+-        # [b, max_seqlen_k]
+-        page_table = self._gather_token_table(
+-            self.req_to_token_pool.req_to_token,
+-            forward_batch.req_pool_indices,
+-            max_seqlen_k,
+-        )
++        compact_verify = (
++            self._hy4_compact_dfly_verify
++            and forward_batch.forward_mode.is_target_verify()
++            and self._read_v2p() is None
++        )
++        page_table = None
++        real_page_table = None
++        if compact_verify:
++            # Select just the first slot per indexer page before repeating
++            # rows for the DFLY block. Each lane sees the same physical page.
++            span = self.real_page_span
++            page_bases = self.req_to_token[
++                forward_batch.req_pool_indices, :max_seqlen_k:span
++            ]
++            real_page_table = torch.repeat_interleave(
++                page_bases // span, repeats=draft_token_num, dim=0
++            )
++        else:
++            page_table = self._gather_token_table(
++                self.req_to_token_pool.req_to_token,
++                forward_batch.req_pool_indices,
++                max_seqlen_k,
++            )
+@@ -1679,3 +1716,4 @@
+-            page_table = torch.repeat_interleave(
+-                page_table, repeats=self.speculative_num_draft_tokens, dim=0
+-            )
++            if not compact_verify:
++                page_table = torch.repeat_interleave(
++                    page_table, repeats=self.speculative_num_draft_tokens, dim=0
++                )
+@@ -1916 +1954,4 @@
+-            real_page_table=self._transform_table_1_to_real(page_table),
++            real_page_table=(
++                real_page_table if compact_verify
++                else self._transform_table_1_to_real(page_table)
++            ),
+@@ -2053 +2094,3 @@
+-            and not self.speculative_num_draft_tokens
++            and (
++                not self.speculative_num_draft_tokens or self._hy4_compact_dfly_verify
++            )

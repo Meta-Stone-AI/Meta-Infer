@@ -1,0 +1,36 @@
+--- a/protocol.py
++++ b/protocol.py
+@@ -1457,6 +1457,15 @@
+         return data
+ 
+ 
++def _serialize_chat_usage(data: dict) -> dict:
++    usage = data.get("usage")
++    if usage is not None and usage.get("reasoning_tokens") is not None:
++        usage["completion_tokens_details"] = {
++            "reasoning_tokens": usage["reasoning_tokens"],
++        }
++    return data
++
++
+ class ChatCompletionResponse(BaseModel):
+     id: str
+     object: str = "chat.completion"
+@@ -1472,7 +1481,7 @@
+         data = handler(self)
+         if self.sglext is None:
+             data.pop("sglext", None)
+-        return data
++        return _serialize_chat_usage(data)
+ 
+ 
+ class DeltaMessage(BaseModel):
+@@ -1536,7 +1545,7 @@
+         data = handler(self)
+         if self.sglext is None:
+             data.pop("sglext", None)
+-        return data
++        return _serialize_chat_usage(data)
+ 
+ 
+ class MultimodalEmbeddingInput(BaseModel):

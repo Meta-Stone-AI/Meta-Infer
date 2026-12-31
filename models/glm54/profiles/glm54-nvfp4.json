@@ -1,0 +1,391 @@
+{
+  "engine": "sglang",
+  "release": "glm54-nvfp4-sm120-2p1d",
+  "roles": {
+    "prefill": {
+      "gpus": 8,
+      "port": 30540,
+      "dist_port": 30542,
+      "options": {
+        "--tp-size": [
+          "4"
+        ],
+        "--pp-size": [
+          "3"
+        ],
+        "--attn-cp-size": [
+          "4"
+        ],
+        "--ep-size": [
+          "4"
+        ],
+        "--nnodes": [
+          "2"
+        ],
+        "--disaggregation-mode": [
+          "prefill"
+        ],
+        "--disaggregation-bootstrap-port": [
+          "30541"
+        ],
+        "--attention-backend": [
+          "dsa"
+        ],
+        "--kv-cache-dtype": [
+          "nvfp4"
+        ],
+        "--dsa-prefill-backend": [
+          "flashmla_sparse"
+        ],
+        "--dsa-decode-backend": [
+          "flashmla_sparse"
+        ],
+        "--chunked-prefill-size": [
+          "8192"
+        ],
+        "--max-running-requests": [
+          "32"
+        ],
+        "--context-length": [
+          "1048576"
+        ],
+        "--max-total-tokens": [
+          "1490944"
+        ],
+        "--mem-fraction-static": [
+          "0.955"
+        ],
+        "--disable-prefill-cuda-graph": [],
+        "--cuda-graph-backend-prefill": [
+          "disabled"
+        ],
+        "--cuda-graph-max-bs-decode": [
+          "32"
+        ],
+        "--cuda-graph-bs-decode": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "14",
+          "16",
+          "18",
+          "20",
+          "22",
+          "24",
+          "26",
+          "28",
+          "30",
+          "32"
+        ],
+        "--disable-shared-experts-fusion": [],
+        "--reasoning-parser": [
+          "auto"
+        ],
+        "--tool-call-parser": [
+          "auto"
+        ],
+        "--enable-cache-report": [],
+        "--enable-metrics": [],
+        "--disaggregation-transfer-backend": [
+          "mooncake"
+        ],
+        "--moe-a2a-backend": [
+          "none"
+        ],
+        "--disable-hybrid-swa-memory": [],
+        "--speculative-algorithm": [
+          "EAGLE"
+        ],
+        "--speculative-num-steps": [
+          "1"
+        ],
+        "--speculative-eagle-topk": [
+          "1"
+        ],
+        "--speculative-num-draft-tokens": [
+          "2"
+        ],
+        "--pp-stage-tp-sizes": [
+          "4",
+          "8",
+          "4"
+        ],
+        "--pp-stage-cp-sizes": [
+          "1",
+          "8",
+          "1"
+        ],
+        "--pp-stage-ep-sizes": [
+          "4",
+          "8",
+          "4"
+        ],
+        "--enable-prefill-cp": [],
+        "--cp-strategy": [
+          "interleave"
+        ],
+        "--mm-enable-dp-encoder": [],
+        "--schedule-policy": [
+          "shortest-prefill-first"
+        ],
+        "--enable-hierarchical-cache": [],
+        "--hicache-ratio": [
+          "2.8351648351648353"
+        ],
+        "--hicache-write-policy": [
+          "write_through"
+        ],
+        "--hicache-io-backend": [
+          "kernel"
+        ],
+        "--hicache-mem-layout": [
+          "page_first"
+        ]
+      },
+      "env": {
+        "HF_HUB_OFFLINE": "1",
+        "METAINFER_GLM54_ENABLE_BOUNDED_SHORTEST_PREFILL": "1",
+        "METAINFER_GLM54_ENABLE_DCP_HOST_CACHE": "1",
+        "METAINFER_GLM54_ENABLE_EAGER_SHARED_EXPERTS": "1",
+        "METAINFER_GLM54_ENABLE_NVFP4_KV": "1",
+        "METAINFER_GLM54_ENABLE_ONLINE_FP8_ATTENTION": "1",
+        "METAINFER_GLM54_ENABLE_ONLINE_FP8_SHARED_EXPERTS": "1",
+        "METAINFER_GLM54_ENABLE_PIPELINE_TIMING": "1",
+        "METAINFER_GLM54_PIPELINE_ROUTE_MODE": "both",
+        "METAINFER_GLM54_RETAIN_SUFFIX_MIN_PREFIX_TOKENS": "15360",
+        "METAINFER_GLM54_SHARED_EXPERT_MIN_ROWS": "3072",
+        "METAINFER_GLM54_SHARED_EXPERT_OVERLAP_MODE": "event",
+        "NCCL_P2P_LEVEL": "SYS",
+        "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
+        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
+        "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
+        "SGLANG_PP_LAYER_PARTITION": "26,56,24",
+        "SGLANG_RUST_SERVER": "0"
+      },
+      "rank_env": {
+        "0": {
+          "METAINFER_GLM54_ALL_REDUCE_GROUP_SIZE": "64",
+          "METAINFER_GLM54_BOUNDARY_COLLECTIVE_MODE": "quarter",
+          "METAINFER_GLM54_BOUNDARY_VALIDATION_MODE": "first",
+          "METAINFER_GLM54_CODA_WAVE_MAX_ROWS": "312",
+          "METAINFER_GLM54_CODA_WIDE_MAX_ROWS": "156",
+          "METAINFER_GLM54_ENABLE_BOUNDARY_ALL_REDUCE": "1",
+          "METAINFER_GLM54_ENABLE_BOUNDARY_NORM": "1",
+          "METAINFER_GLM54_ENABLE_BOUNDARY_SPLIT": "1",
+          "METAINFER_GLM54_ENABLE_DEVICE_CALIBRATION": "1",
+          "METAINFER_GLM54_ENABLE_LONG_CONTEXT_CALIBRATION": "1",
+          "METAINFER_GLM54_ENABLE_TOPK_DELTA": "1",
+          "METAINFER_GLM54_INDEXER_SPLIT_MIN_ROWS": "1024",
+          "METAINFER_GLM54_INDEXER_SPLIT_MIN_TOKENS": "32768",
+          "METAINFER_GLM54_PEER_COPY_MIN_ROWS": "3072",
+          "METAINFER_GLM54_PEER_COPY_MODE": "duo2",
+          "METAINFER_GLM54_PEER_COPY_VALIDATION_MODE": "first",
+          "METAINFER_GLM54_PRELUDE_WAVE_MAX_ROWS": "152",
+          "METAINFER_GLM54_PRELUDE_WIDE_MAX_ROWS": "308",
+          "METAINFER_GLM54_SHARED_EXPERT_MAX_ROWS": "6528",
+          "METAINFER_GLM54_SPARSE_MLA_CORRECTION": "0",
+          "METAINFER_GLM54_SPARSE_MLA_HEAD16_MODE": "check",
+          "METAINFER_GLM54_SPARSE_MLA_MAX_RELATIVE_ERROR": "0.045",
+          "METAINFER_GLM54_SPARSE_MLA_RESIDUAL_MODE": "sample",
+          "METAINFER_GLM54_SPARSE_MLA_TILE_CONFIG": "16,32,2,4",
+          "METAINFER_GLM54_TOPK_PACK_MODE": "check",
+          "SGLANG_TOPK_V2_MODE": "2"
+        },
+        "1": {
+          "METAINFER_GLM54_CP_KV_PACK_MODE": "check",
+          "METAINFER_GLM54_ENABLE_LOCAL_ROUTING": "1",
+          "METAINFER_GLM54_KV_LOOKAHEAD_MODE": "first",
+          "METAINFER_GLM54_LOOP_ALL_GATHER_MODE": "dual",
+          "METAINFER_GLM54_LOOP_COLLECTIVE_MIN_ROWS": "3072",
+          "METAINFER_GLM54_LOOP_REDUCE_SCATTER_MODE": "skew",
+          "METAINFER_GLM54_LOOP_VALIDATION_MODE": "first",
+          "METAINFER_GLM54_PREFIX_REUSE_MIB": "5760",
+          "METAINFER_GLM54_REDUCE_SCATTER_GROUP_SIZE": "64",
+          "METAINFER_GLM54_SHARED_EXPERT_MAX_ROWS": "8192",
+          "METAINFER_GLM54_SPARSE_MLA_BLOCK_HEADS": "32"
+        }
+      }
+    },
+    "decode": {
+      "gpus": 8,
+      "port": 30540,
+      "options": {
+        "--tp-size": [
+          "8"
+        ],
+        "--pp-size": [
+          "1"
+        ],
+        "--dcp-size": [
+          "4"
+        ],
+        "--disaggregation-mode": [
+          "decode"
+        ],
+        "--disaggregation-bootstrap-port": [
+          "30541"
+        ],
+        "--attention-backend": [
+          "dsa"
+        ],
+        "--kv-cache-dtype": [
+          "nvfp4"
+        ],
+        "--dsa-prefill-backend": [
+          "flashmla_sparse"
+        ],
+        "--dsa-decode-backend": [
+          "flashmla_sparse"
+        ],
+        "--chunked-prefill-size": [
+          "8192"
+        ],
+        "--max-running-requests": [
+          "32"
+        ],
+        "--context-length": [
+          "1048576"
+        ],
+        "--max-total-tokens": [
+          "339968"
+        ],
+        "--mem-fraction-static": [
+          "0.975"
+        ],
+        "--disable-prefill-cuda-graph": [],
+        "--cuda-graph-backend-prefill": [
+          "disabled"
+        ],
+        "--cuda-graph-max-bs-decode": [
+          "32"
+        ],
+        "--cuda-graph-bs-decode": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "14",
+          "16",
+          "18",
+          "20",
+          "22",
+          "24",
+          "26",
+          "28",
+          "30",
+          "32"
+        ],
+        "--disable-shared-experts-fusion": [],
+        "--reasoning-parser": [
+          "auto"
+        ],
+        "--tool-call-parser": [
+          "auto"
+        ],
+        "--enable-cache-report": [],
+        "--enable-metrics": [],
+        "--disaggregation-transfer-backend": [
+          "mooncake"
+        ],
+        "--moe-a2a-backend": [
+          "none"
+        ],
+        "--disable-hybrid-swa-memory": [],
+        "--speculative-algorithm": [
+          "EAGLE"
+        ],
+        "--speculative-num-steps": [
+          "1"
+        ],
+        "--speculative-eagle-topk": [
+          "1"
+        ],
+        "--speculative-num-draft-tokens": [
+          "2"
+        ],
+        "--dcp-comm-backend": [
+          "a2a"
+        ],
+        "--dcp-replicate-q-proj": [],
+        "--disaggregation-decode-enable-radix-cache": []
+      },
+      "env": {
+        "HF_HUB_OFFLINE": "1",
+        "METAINFER_GLM54_DCP_INT8_MIN_ROWS": "12",
+        "METAINFER_GLM54_DCP_REDUCE_MODE": "check",
+        "METAINFER_GLM54_DECODE_CUTLASS_MODE": "trace",
+        "METAINFER_GLM54_DECODE_INDEXER_MIN_ROWS": "32",
+        "METAINFER_GLM54_DECODE_INDEXER_MODE": "both",
+        "METAINFER_GLM54_DECODE_SILU_FP8_MODE": "check",
+        "METAINFER_GLM54_ENABLE_BOUNDED_SHORTEST_PREFILL": "1",
+        "METAINFER_GLM54_ENABLE_NVFP4_KV": "1",
+        "METAINFER_GLM54_ENABLE_ONLINE_FP8_ATTENTION": "1",
+        "METAINFER_GLM54_ENABLE_ONLINE_FP8_SHARED_EXPERTS": "1",
+        "METAINFER_GLM54_ENABLE_REPLICA_CHECK": "1",
+        "METAINFER_GLM54_GEMM_TILE16_STAGES": "3",
+        "METAINFER_GLM54_GEMM_TILE8_STAGES": "4",
+        "METAINFER_GLM54_NVFP4_MOE_GROUP_MIN_ROWS": "20",
+        "METAINFER_GLM54_NVFP4_MOE_MAX_ROWS": "64",
+        "METAINFER_GLM54_NVFP4_MOE_MIN_ROWS": "2",
+        "METAINFER_GLM54_NVFP4_MOE_MODE": "verified",
+        "METAINFER_GLM54_NVFP4_MOE_VARIANT_MIN_ROWS": "20",
+        "METAINFER_GLM54_NVFP4_MOE_VARIANT_MODE": "pairhint",
+        "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
+        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
+        "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
+        "SGLANG_ENABLE_PCIE_IPC_ALLREDUCE": "1",
+        "SGLANG_PP_LAYER_PARTITION": "26,56,24",
+        "SGLANG_RUST_SERVER": "0"
+      }
+    },
+    "router": {
+      "gpus": 0,
+      "port": 30452,
+      "options": {
+        "--no-tokenizer": [],
+        "--chat-routing": [
+          "legacy"
+        ],
+        "--policy": [
+          "round_robin"
+        ],
+        "--decode-policy": [
+          "power_of_two"
+        ],
+        "--retry-max-attempts": [
+          "1"
+        ],
+        "--request-timeout-secs": [
+          "1800"
+        ],
+        "--stream-idle-timeout-secs": [
+          "1800"
+        ],
+        "--stale-request-timeout-secs": [
+          "1800"
+        ],
+        "--log-level": [
+          "info"
+        ]
+      },
+      "env": {}
+    }
+  }
+}

@@ -1,0 +1,16 @@
+--- a/srt/entrypoints/openai/parallel_prompt_encode.py
++++ b/srt/entrypoints/openai/parallel_prompt_encode.py
+@@ -349,6 +349,13 @@
+ 
+ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
++    from mi_runtime import MODEL
++    if (MODEL == "step5" and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
++            and os.environ.get("METAINFER_STEP5_ENABLE_EXACT_CHAT_CHUNKS", "1") == "1"):
++        from sglang.srt.entrypoints.openai.exact_chat_chunks import try_encode
++        ids = try_encode(tokenizer, text, encode_kwargs)
++        if ids is not None:
++            return ids
+     global _parallel_ok, _parallel_pid
+     pid = os.getpid()
+     if pid != _parallel_pid:

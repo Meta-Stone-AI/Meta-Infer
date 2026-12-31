@@ -1,0 +1,43 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+@@ -685,6 +685,7 @@
+             born_q_backend = self._q8kv8_born_fp8_q_backend(
+                 forward_batch, llama_4_scaling
+             )
++        direct_q = None
+         if q_nope_out_alt is not None:
+             q_nope_out = q_nope_out_alt
+         elif q_replicate_active:
+@@ -771,7 +772,20 @@
+                         torch.bfloat16,
+                     )
+             else:
+-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
++                from sglang.srt.models.hy4_prefill_alignment import ARM
++                if (
++                    "qdirect" in ARM.get() and kv_b_lora is None
++                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
++                    and not get_is_capture_mode()
++                    and getattr(get_attn_backend(), "hyv4_flashinfer_prefill", False)
++                    and not self._fuse_rope_for_trtllm_mla(forward_batch)
++                ):
++                    from sglang.srt.models.hy4_alignment_extra import make_direct_q
++                    direct_q = make_direct_q(q_nope, self.w_kc)
++                if direct_q is None:
++                    q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
++                else:
++                    q_nope_out = direct_q[..., :512].transpose(0, 1)
+ 
+             q_nope_out = q_nope_out.transpose(0, 1)
+             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+@@ -832,6 +846,10 @@
+             q_nope_out = born_q_backend.q8kv8_born_q_sentinel(
+                 num_tokens, self.num_local_heads, self.kv_lora_rank, q_nope.device
+             )
++
++        if direct_q is not None:
++            from sglang.srt.models.hy4_alignment_extra import finish_direct_q
++            q_nope_out, q_pe = finish_direct_q(direct_q, q_pe)
+ 
+         if cp_overlap is not None:
+             q_nope_out, q_pe, k_nope, k_pe, topk_indices = cp_overlap.prepare_qkv(

@@ -1,0 +1,207 @@
+--- a/srt/layers/attention/dsa/dsa_indexer.py
++++ b/srt/layers/attention/dsa/dsa_indexer.py
+@@ -1,7 +1,9 @@
++# Modified by the Meta-Infer authors for SM120 inference. See NOTICE.
+ from __future__ import annotations
+ 
+ import contextlib
+ import logging
++import os
+ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+ 
+ import torch
+@@ -1168,8 +1170,10 @@
+                     f"_get_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
+                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
+                 )
+-        # Non-fusion path only; self.wk does not exist when fusion is on.
+-        key, _ = self.wk(x)
++        if self.use_dsa_indexer_fusion:
++            key, _ = self._fused_k_weights(x)
++        else:
++            key, _ = self.wk(x)
+         key = self.k_norm(key)
+         if not self.skip_rope:
+             k_rope, _ = torch.split(
+@@ -1891,6 +1895,141 @@
+         token_to_batch_idx = metadata.get_token_to_batch_idx()
+         q_offset = ks.shape[0]
+         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
++        from sglang.srt.models.hy4_prefill_alignment import ARM
++        from sglang.srt.models.hy4_prefill_alignment import mark_path
++        aligned_indexer = "indexer" in ARM.get()
++        if aligned_indexer and not self.logits_with_pp_recv and 98304 <= max_seq_len < 524288:
++            mark_path("indexer-threshold")
++        control = os.environ.get("METAINFER_HY4_PREFILL_FUSED_INDEXER_CONTROL_FILE")
++        singleton = aligned_indexer and batch_size == forward_batch.batch_size == 1
++        if (
++            os.environ.get("METAINFER_HY4_ENABLE_PREFILL_FUSED_INDEXER") == "1"
++            and (not control or os.path.isfile(control))
++            and torch.cuda.get_device_capability(device) == (12, 0)
++            and self.dsa_enable_prefill_cp
++            and is_cp_active(forward_batch)
++            and not get_is_capture_mode()
++            and not torch.cuda.is_current_stream_capturing()
++            and isinstance(metadata, DSAIndexerMetadata)
++            and metadata.dcp_size == 1
++            and metadata.topk_backend.is_sgl_kernel()
++            and (metadata.topk_transform_method.name == "PAGED"
++                 or (singleton and metadata.force_unfused_topk))
++            and metadata.attn_metadata.indexer_logical_page_table is None
++            and 1 <= batch_size <= 8
++            and max_seq_len >= (524288 if aligned_indexer and not self.logits_with_pp_recv else 98304)
++            and q_offset >= 128
++            and self.index_topk == 2048
++            and self.num_init_tokens == self.num_local_tokens == 0
++            and not self.fp4_index_k
++            and not bf16_logits
++            and q_fp8.shape[1:] == (32, 128)
++            and q_fp8.dtype == k_fp8.dtype == torch.float8_e4m3fn
++            and weights.dtype == k_scale.dtype == torch.float32
++        ):
++            from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
++
++            cp_size = get_parallel().attn_cp_size
++            counts = metadata.get_dsa_extend_len_cpu()
++            attn = metadata.attn_metadata
++            if (
++                cp_size in (2, 4)
++                and isinstance(get_cp_strategy(), InterleaveCPStrategy)
++                and seq_len_sum == k_offset
++                and token_to_batch_idx.numel() == q_offset
++                and (singleton or (
++                    len(counts) == batch_size and min(counts) > 0
++                    and sum(counts) == q_offset
++                    and attn.cu_seqlens_q.numel() == batch_size + 1
++                    and attn.cu_seqlens_k.numel() == batch_size + 1
++                ))
++            ):
++                from sglang.srt.layers.attention.dsa.fused_sm120._api import (
++                    dsa_indexer_det_topk,
++                )
++
++                if singleton:
++                    mark_path("indexer-singleton")
++                    cu_q = ks.new_tensor([0, q_offset])
++                    cu_k = ks.new_tensor([0, k_offset])
++                    offsets = (ke[:1] - ks[:1] - 1).long()
++                else:
++                    cu_q = attn.cu_seqlens_q
++                    cu_k = attn.cu_seqlens_k
++                    first_rows = cu_q[:-1].long()
++                    offsets = (ke[first_rows] - ks[first_rows] - 1).long()
++                out = topk_result[:q_offset]
++                dsa_indexer_det_topk(
++                    q_fp8[:q_offset],
++                    k_fp8,
++                    weights[:q_offset],
++                    cu_q,
++                    cu_k,
++                    k_scale=k_scale,
++                    q_causal_offsets=offsets,
++                    query_stride=cp_size,
++                    reserved_sms=int(self.logits_with_pp_recv),
++                    top_k=self.index_topk,
++                    max_seqlen_k=max_seq_len,
++                    indices=out,
++                    return_scores=False,
++                )
++                if envs.SGLANG_DSA_FUSE_TOPK.get() and not metadata.force_unfused_topk:
++                    topk_page_table_transform_(
++                        out,
++                        metadata.get_page_table_64(),
++                        token_to_batch_idx,
++                        attn.page_size,
++                    )
++                log_key = (
++                    "_logged_hy4_fused_prefill_batch"
++                    if batch_size > 1
++                    else "_logged_hy4_fused_prefill_single"
++                )
++                if not getattr(self, log_key, False):
++                    logger.info(
++                        "HY4 fused Prefill Indexer layer=%d cp=%d rows=%d segments=%d",
++                        layer_id,
++                        cp_size,
++                        q_offset,
++                        batch_size,
++                    )
++                    setattr(self, log_key, True)
++                return topk_result
++        if (
++            os.environ.get("METAINFER_HY4_ENABLE_B12X_INDEXER") == "1"
++            and q_offset >= 256
++            and self.index_topk == 2048
++            and self.num_init_tokens == self.num_local_tokens == 0
++            and not self.fp4_index_k
++            and not bf16_logits
++            and forward_batch.batch_size == batch_size == 1
++            and metadata.dcp_size == 1
++            and metadata.topk_transform_method.name == "PAGED"
++            and torch.cuda.get_device_capability(q_fp8.device) == (12, 0)
++        ):
++            from flashinfer.experimental.b12x.attention.dsa_indexer._impl import (
++                IndexerContiguousMetadata, contiguous_tiled_topk,
++            )
++
++            # _cal_indexer_k_start_end starts the sole request at zero, including
++            # interleaved CP shards. The native output already holds logical positions.
++            out = topk_result[:q_offset]
++            contiguous_tiled_topk(
++                q_fp8=q_fp8[:q_offset], weights=weights[:q_offset], kv_fp8=kv_fp8,
++                metadata=IndexerContiguousMetadata(ks, ke), topk=self.index_topk,
++                output_indices=out,
++            )
++            logical = metadata.force_unfused_topk or not envs.SGLANG_DSA_FUSE_TOPK.get()
++            if not logical:
++                topk_page_table_transform_(
++                    out, metadata.get_page_table_64(), token_to_batch_idx[:q_offset],
++                    metadata.attn_metadata.page_size,
++                )
++            if not getattr(self, "_logged_official_b12x", False):
++                logger.info("HY4 official B12x indexer active, layer=%d logical=%s", layer_id, logical)
++                self._logged_official_b12x = True
++            return topk_result
+         # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
+         # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
+         if (
+@@ -1993,6 +2132,12 @@
+             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
+             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
+             max_rows = min(max_rows, q_offset)
++            if (aligned_indexer and k_offset >= 32768 and not bf16_logits
++                    and q_fp8.shape[1:] == (32, 128)
++                    and torch.cuda.get_device_capability(device) == (12, 0)):
++                sms = torch.cuda.get_device_properties(device).multi_processor_count
++                mark_path("indexer-wave-limit")
++                max_rows = min(max_rows, 1024, 4 * max(1, sms - int(self.logits_with_pp_recv)))
+ 
+         global_topk_offset = metadata.attn_metadata.topk_indices_offset
+         cu_seqlens_q_full = None
+@@ -2281,7 +2426,7 @@
+                 act_quant=act_quant,
+                 out_cache_loc=out_cache_loc,
+             )
+-        elif self.use_dsa_indexer_fusion:
++        elif self.use_dsa_indexer_fusion and positions.ndim == 1:
+             key_raw, _ = self._fused_k_weights(x)
+             if num_tokens is not None:
+                 assert num_tokens <= key_raw.shape[0]
+@@ -2296,7 +2441,7 @@
+                 out_cache_loc=out_cache_loc,
+             )
+         else:
+-            key = self._get_k_bf16(x, positions)
++            key = self._get_k_bf16(x, positions, rotate=not self.use_dsa_indexer_fusion)
+             if num_tokens is not None:
+                 assert num_tokens <= key.shape[0]
+                 key = key[:num_tokens]
+@@ -2589,6 +2734,8 @@
+             self.use_dsa_indexer_fusion
+             and not in_piecewise_or_breakable_cuda_graph
+             and forward_batch.attn_cp_metadata is None
++            # The fused rope kernels index the cache with 1-D positions only.
++            and positions.ndim == 1
+         ) or (
+             self._wk_gate_weight is not None
+             and (

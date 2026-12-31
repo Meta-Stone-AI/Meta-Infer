@@ -1,0 +1,64 @@
+--- a/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
++++ b/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+@@ -15,6 +15,11 @@
+ from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
+ from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
++from sglang.srt.layers.attention.glm53_prefill import (
++    QPREP_DIRECT as _GLM53_QPREP_DIRECT,
++    finish_direct_q,
++    make_direct_q,
++)
+ from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
+ from sglang.srt.layers.cp.interleave import (
+     DSAInterleaveCPIndexerOverlap,
+@@ -490,6 +495,7 @@
+             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+ 
+         _kvb_q = None
++        direct_q_buffer = None
+         born_q_backend = None
+         if (
+             _ENABLE_DSA_Q8KV8_BORN_FP8_Q
+@@ -583,7 +589,27 @@
+                         torch.bfloat16,
+                     )
+             else:
+-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
++                if _GLM53_QPREP_DIRECT and q_nope.shape[0] >= 2048:
++                    direct_q_buffer = make_direct_q(
++                        q_nope,
++                        self.w_kc,
++                        eligible=(
++                            cp_overlap is not None
++                            and not self.is_nextn
++                            and self.hidden_size == 6144
++                            and self.q_lora_rank == 2048
++                            and not get_is_capture_mode()
++                            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
++                            and not kv_b_lora
++                            and not is_kv_b_lora_active(self)
++                            and not self._fuse_rope_for_trtllm_mla(forward_batch)
++                        ),
++                    )
++                q_nope_out = (
++                    direct_q_buffer[..., :512].transpose(0, 1)
++                    if direct_q_buffer is not None
++                    else torch.bmm(q_nope.transpose(0, 1), self.w_kc)
++                )
+ 
+             q_nope_out = q_nope_out.transpose(0, 1)
+             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+@@ -610,6 +636,12 @@
+         ):
+             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+ 
++        if direct_q_buffer is not None:
++            q_nope_out, q_pe = finish_direct_q(direct_q_buffer, q_pe)
++            if not getattr(self, "_glm53_direct_q_logged", False):
++                logger.info("GLM53 direct Q enabled: layer=%s rows=%s", self.layer_id, q_nope.shape[0])
++                self._glm53_direct_q_logged = True
++
+         if born_q_backend is not None:
+             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
+             # kernel replaces bmm -> bf16 q_nope_out ->

@@ -1,0 +1,309 @@
+{
+  "/opt/meta-infer/glm_flash/reduced_greedy_head.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/patches/0002-guard-greedy-head.patch",
+      "method": "patch",
+      "source_sha256": "30905ec1ef50cc808630825d9a860771ed3cdb8d07a79d3f258f99c8fa969768",
+      "base_sha256": "19f35a3d52936c81bb1d6899138f0f247f159e1d7085948f3a5d8acc76b9b106",
+      "output_sha256": "f231f5493c401ce57ea48fafa65b1f63acd4b15756736098c8ce21582c8ff906"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/build.sh": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/build.sh",
+      "method": "overlay",
+      "source_sha256": "e68763c533d1b9dac05e4f7589497c8f477b388b6f950a6d4aca45805acd8406",
+      "base_sha256": null,
+      "output_sha256": "e68763c533d1b9dac05e4f7589497c8f477b388b6f950a6d4aca45805acd8406"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/nvfp4_collectives.cu": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/nvfp4_collectives.cu",
+      "method": "overlay",
+      "source_sha256": "09e33d369342515368b2909e730d6ee2713c98bc5d57dc8913950fed5f2ddba5",
+      "base_sha256": null,
+      "output_sha256": "09e33d369342515368b2909e730d6ee2713c98bc5d57dc8913950fed5f2ddba5"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/owner.cu": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/owner.cu",
+      "method": "overlay",
+      "source_sha256": "3dc571431cf27fcf7ffb43dfdc92394493801a8d586c209bacd38d621440556b",
+      "base_sha256": null,
+      "output_sha256": "3dc571431cf27fcf7ffb43dfdc92394493801a8d586c209bacd38d621440556b"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/vocab.cu": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/vocab.cu",
+      "method": "overlay",
+      "source_sha256": "a2d4c8a5db64250be1cfb6bf5b8991b6fe1b63da3085ea385a6740bbdbdf246a",
+      "base_sha256": null,
+      "output_sha256": "a2d4c8a5db64250be1cfb6bf5b8991b6fe1b63da3085ea385a6740bbdbdf246a"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/wire.cuh": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/wire.cuh",
+      "method": "overlay",
+      "source_sha256": "62bc566a46b556590bf0406c368f819969108980a266515a480ffe5b6bbc8f01",
+      "base_sha256": null,
+      "output_sha256": "62bc566a46b556590bf0406c368f819969108980a266515a480ffe5b6bbc8f01"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/pcie_complete_configs.json": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/pcie_complete_configs.json",
+      "method": "overlay",
+      "source_sha256": "3d572732b1e0c4d0bc52596c0e52f7d9b65409a0a5762f2a4b7e403c642fa87f",
+      "base_sha256": "4421aaa861c97af432578eb59870e7ee3fe6b59a4a929480b29ea613baeab883",
+      "output_sha256": "3d572732b1e0c4d0bc52596c0e52f7d9b65409a0a5762f2a4b7e403c642fa87f"
+    }
+  ],
+  "/opt/meta-infer/glm_flash/sm12x/pcie_complete_hook.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/pcie_complete_hook.py.patch",
+      "method": "patch",
+      "source_sha256": "608bd4ff9a256d145fac24a29812299a5858f7c7db76db38ae86e64297510506",
+      "base_sha256": "e7cb80a5f309902f5197f91af16e82f6e036b38840f55481e07d584277f0f4a6",
+      "output_sha256": "bb748f2dcbc5ac8b36fc4263009a376a1f5b2b4e18bda6425577b5da06d60b85"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/flash_fp4_reader.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/flash_fp4_reader.py",
+      "method": "overlay",
+      "source_sha256": "47c5a315ca3a214077f07c84ba419e1ef06a5a5eb31bd3f278d568dc683b17db",
+      "base_sha256": null,
+      "output_sha256": "47c5a315ca3a214077f07c84ba419e1ef06a5a5eb31bd3f278d568dc683b17db"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/tilelang_kernel.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0002-tilelang-kernel.patch",
+      "method": "patch",
+      "source_sha256": "d8f7893fa5a39e30762b0ef4aaf1a4c76265833ccc8faddddf78f159a9dce7c8",
+      "base_sha256": "22fbc5e06358346b601efe8f6d3d2c05560b515ec3f026bd6f125c79cffca4e2",
+      "output_sha256": "b3011cfbe4868d042e2d58c3450d6c1e76450a0351b1b8c8ee8e15c2aa4f0a6c"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/kvcache/glm_flash_fp4.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/glm_flash_fp4.py",
+      "method": "overlay",
+      "source_sha256": "35f95058d603cf4bc497252b2c02f7642261526fdc192e7709a08860099b467e",
+      "base_sha256": null,
+      "output_sha256": "35f95058d603cf4bc497252b2c02f7642261526fdc192e7709a08860099b467e"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/anthropic/protocol.py": [
+    {
+      "source": "shared:src/glm53_anthropic_stream_usage/patches/0002-document-usage-event-fields.patch",
+      "method": "patch",
+      "source_sha256": "dcec8bee39f4106e610f0ffae1a0f3ff60c4de082abbdaa672ad26270ca5884f",
+      "base_sha256": "e0b6bcbcacb1bb23e35c07c1b584ff77ec610da11863ff37f552cbf203088a9f",
+      "output_sha256": "abbda31a6621b99d3fd46346647c1f857c13c7893d50dfd4ce03713357d4a21b"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/anthropic/serving.py": [
+    {
+      "source": "shared:src/glm53_anthropic_stream_usage/patches/0001-align-stream-usage-with-glm.patch",
+      "method": "patch",
+      "source_sha256": "ee4ab2c9463048f96a4ed12fd51361de35fb691f99e0f5d07704b3f4d38eda22",
+      "base_sha256": "eb3ed556a419769762a62683741d08d709964ad50a477a8a3ae291400b66b84a",
+      "output_sha256": "ab2f4479cc2d89299ee0bbc1243cadf64259b6c02658b49e4791cd99b83979b9"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/protocol.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0002-protocol.patch",
+      "method": "patch",
+      "source_sha256": "a03cfe665f88554912940bfd1b7164bc3dfdbeaf1ab0be719b0acb1a5d236f47",
+      "base_sha256": "282ecfd38537b22059c813b852cb145900031d9c413c5288faeaec6bdf93e473",
+      "output_sha256": "efb5d0ec1aa5d3b2fd257a56ed7d80f48b4f22eb43688a8c7501fde6579f66f1"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0003-serving-chat.patch",
+      "method": "patch",
+      "source_sha256": "2a026db63d41fff625789741deb204363c4bac8dce8ee36c12d832ea05f77c4a",
+      "base_sha256": "9a610a1a9a9264fa3236eba7c44b1f43ffab97cf7dd4984c5ce1608d932f11a9",
+      "output_sha256": "d8ccad3de70b7f82b33a18b21bb90e4169894197316c43e1971bdc5d094d8024"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_responses.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0004-serving-responses.patch",
+      "method": "patch",
+      "source_sha256": "39b3830c1f2421bbe6ef80271687328253abc2bf3f8c7a24eec98cb41b07a8f4",
+      "base_sha256": "5fb3032ef7cf5480145adce5ba714eb0e48a1e63fdc299915663f5ab9a7059f0",
+      "output_sha256": "74b47962614a3ac2f73fa085c7f44cc183ef1ecc20b520f04a1150b223c545c0"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/attention/index_topk_share.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/index_topk_share.py.patch",
+      "method": "patch",
+      "source_sha256": "10fb3ffa7effaee06a236fe0a1095c77db7ff73c51c8dbe0898ea1f5ff29b9bd",
+      "base_sha256": "c66979b1a295344ff70c68db5531c84b86828412224b80c41b2af0921b5e5174",
+      "output_sha256": "7dd1526fc06c47fc41a9f54975aa9999cecf64eb49a8e9df5cf05e52c4a059f5"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/layer_boundary/ops.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0001-ops.patch",
+      "method": "patch",
+      "source_sha256": "06927923851ed7b47f32dd0baec7d566962596ac2adad040279c93a7e74199e5",
+      "base_sha256": "4fbe104527b10117b9109a500ff7f412e1a3fd60f8ab378210a607c7c623ac72",
+      "output_sha256": "9aac6aaa55d1754788b9680d4535d3c99139ff7230a9ce0d5002c4dceeef36bf"
+    },
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/ops.py.patch",
+      "method": "patch",
+      "source_sha256": "010a00926c00a0bd28f9fe19e2ef8d3574f65384e76b2a9ad9f460ffb80d186e",
+      "base_sha256": "9aac6aaa55d1754788b9680d4535d3c99139ff7230a9ce0d5002c4dceeef36bf",
+      "output_sha256": "9f7b201ce6863999ac3e1fa197c235175dbfd099b2311478449b2ac48c097687"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/logits_processor.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/logits_processor.py.patch",
+      "method": "patch",
+      "source_sha256": "67339732e7c6a73aac2ab4af3bc015a094e19c824dcb446b62ec29b1ae572435",
+      "base_sha256": "f990ac2dfc345b7b2c9cbef9d8d7e96ddcc3f59528c612cb5912eb79be1d126e",
+      "output_sha256": "faa2c29a3eca95d70c8498fb0674e437941e1e609bd305b0fa22692631e661e7"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/patches/0003-nvfp4-b12x-fp8-draft.patch",
+      "method": "patch",
+      "source_sha256": "3939edcec055c073636858b175a9ee894abed1e03cbde0036c90df58869f8883",
+      "base_sha256": "9acfeb358751ba0b6066247be27cb3186f8dcc265482dfa20cbeb445913da76e",
+      "output_sha256": "db2a07fb76ea333d13b7088036e58ea3dca29e4fa10a582f715154fb2c75929b"
+    },
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0002-flashinfer-cutlass.patch",
+      "method": "patch",
+      "source_sha256": "37a0fda776f8c53b518342ee4e63a18f1d8b4c8b172ab34ee912c90126435a61",
+      "base_sha256": "db2a07fb76ea333d13b7088036e58ea3dca29e4fa10a582f715154fb2c75929b",
+      "output_sha256": "7c5c185923fc886d99e7fe52d2084f03a14783272f7f5e9a9ac4dcce0b0f5ab9"
+    },
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/flashinfer_cutlass.py.patch",
+      "method": "patch",
+      "source_sha256": "c3ab28c8885aa634a002d9934c7120d74a7dc2fb85d890584313e958f11297fe",
+      "base_sha256": "7c5c185923fc886d99e7fe52d2084f03a14783272f7f5e9a9ac4dcce0b0f5ab9",
+      "output_sha256": "284355a25eaeadff4da6d6fad756b7689c4b2b1caa739e6a4cb3582d1c24bdcc"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/vocab_parallel_embedding.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/vocab_parallel_embedding.py.patch",
+      "method": "patch",
+      "source_sha256": "70cd7091cf71164f6b3014ceadb88e40ceaaaef404dd12f8e1ff66b7773638ff",
+      "base_sha256": "b819e9841a0dbadde511f76ce433347fe55c855903daac2a23d5021c1c7ffd18",
+      "output_sha256": "614cbef461d241b922fc6ad7d100c488e295e57abb7794b044f80675bad6c969"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/scheduler_components/batch_result_processor.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0005-batch-result-processor.patch",
+      "method": "patch",
+      "source_sha256": "02fba63f1cc4df0e81518697f41f5c25494d5d89e3a201e6af9cc6e5de3266ef",
+      "base_sha256": "87e74841c7e9e298858304ef387cd14a98b733bb988d60cc88afaf8d5b249e7a",
+      "output_sha256": "7c610fd2272fb4800667dd4227590f1cb0590af60cbd623c0c2748d3a9aac617"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/managers/scheduler_components/weight_updater.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0003-weight-updater.patch",
+      "method": "patch",
+      "source_sha256": "423ce64b1a662401594c1967a68ab8010b815a06ca13f92284895e80b7d45c6a",
+      "base_sha256": "b96347c7cb2bf01f34d74bc7c9df16e8724fbefcd687307cdcb17d37d5218d1c",
+      "output_sha256": "d9853056c8a59aee152f6c30e7024cba2e978f30ef7ed13362b1d099c2c7b074"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/mem_cache/kv_cache_configurator.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0004-kv-cache-configurator.patch",
+      "method": "patch",
+      "source_sha256": "8f79cf61250eaf663dc7b8365554dfea7695eb7215c66f5ddda0a512a9e8df5b",
+      "base_sha256": "fd29f36fe54048434605728a4ef3651268e66d215c6361ac8e535a677d16afdc",
+      "output_sha256": "3d85c3f92d203b55785b24ce63962eb33bfca1f174ff1fad17f80ffe9da8a689"
+    },
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/kv_cache_configurator.py.patch",
+      "method": "patch",
+      "source_sha256": "9789dcfe0964ba63e73f10e6509d0427942529f6280236a49a652f55315becaa",
+      "base_sha256": "3d85c3f92d203b55785b24ce63962eb33bfca1f174ff1fad17f80ffe9da8a689",
+      "output_sha256": "2e0a3d155f31ac20cf305490661c19a391ac481751c1231aae4e90898515256a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/mem_cache/memory_pool.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/0005-memory-pool.patch",
+      "method": "patch",
+      "source_sha256": "317ae8209d37f2ffef9f1ac26863bd18aa8c0422b1c4b7760f224334ad238e69",
+      "base_sha256": "aea935b46c5a7f93954203b1ca7d82cd7c779ddb44793436df1ba4d10a1149f4",
+      "output_sha256": "4737da693890a527c5ad1dc8f5ef0e08a768cb2f05a611f3ab7e8571b0aec0c8"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/model_executor/forward_context.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/forward_context.py.patch",
+      "method": "patch",
+      "source_sha256": "c93768117ff3b1dcad01ce900e8a896ee1458fa4374e53a211832675300b17be",
+      "base_sha256": "2e2bb281f575c5f8e5e9dec93251d199cffc1911ed4807e378e047ce2cbf3938",
+      "output_sha256": "0f6b39f28cf57323aefde028e976e9a7d2ff5d2a28777bae7351fc32a3b9facb"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/glm5_next.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/glm5_next.py.patch",
+      "method": "patch",
+      "source_sha256": "2d22647d33557bed00c5e8a74ad813eb76be068b46eb0ecf1114f926b931afcd",
+      "base_sha256": "d753f68f335013a7e7fc9b6cbbe206a82f8b7c1d610ef942d8cf175e11c97844",
+      "output_sha256": "2804f46e03040578701cbec3da80ff51db315aee88c479be012f72217b484731"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/eagle_draft_cuda_graph_runner.py.patch",
+      "method": "patch",
+      "source_sha256": "c40ac2bc8a6bd22c85c4819dd6fbd3a882d1b8c9b57f1addea0475ab40fbe629",
+      "base_sha256": "33b86ceca82f3c91eb79d7665b52fa68a58e7610258c7bd2691b18d53fa6769b",
+      "output_sha256": "b9513accfef8f6497eb7bf6c3ab3561ce2ca146efadd6e52a355a58b55366b28"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/eagle_draft_extend_cuda_graph_runner.py.patch",
+      "method": "patch",
+      "source_sha256": "3f1c158866c3bfcb49cad53f0b42053d761767d64e891251913853cfb2ae5f63",
+      "base_sha256": "ff43d631744358f94e009e9c274cd435a0a315c01ac5d54d6f554ff0b7cc8da8",
+      "output_sha256": "c910f3dbedc3f40a3eb00c1a7036f7299669651534213c9edf39fd1dd6426b68"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py": [
+    {
+      "source": "src/glm53_flash_nvfp4/nvfp4_collectives/eagle_worker_v2.py.patch",
+      "method": "patch",
+      "source_sha256": "9d5079a9436555df747b260657e1f25c85d48aecb56f36cdfab9b465857b4827",
+      "base_sha256": "3c9198ff15ede4d7de13fa244b13a5e36c17c40f25b53d0afd698bcac662a4bc",
+      "output_sha256": "05557e49459460dd899c5557294e713002c9ca172c9adb067ac66786c762e15a"
+    }
+  ],
+  "/usr/share/licenses/metainfer-glm53-flash-tp4-c/LICENSE-BSD-3-Clause": [
+    {
+      "source": "src/glm53_flash_nvfp4/tp4_c/LICENSE-BSD-3-Clause",
+      "method": "overlay",
+      "source_sha256": "f4aab76db9a256e7602e336f7569315cf21dc952ce140a35802540c77d8bf305",
+      "base_sha256": null,
+      "output_sha256": "f4aab76db9a256e7602e336f7569315cf21dc952ce140a35802540c77d8bf305"
+    }
+  ]
+}

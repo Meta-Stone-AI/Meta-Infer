@@ -1,0 +1,47 @@
+--- a/srt/layers/cp/cp_decode_attn_tp.py
++++ b/srt/layers/cp/cp_decode_attn_tp.py
+@@ -173,7 +173,8 @@
+             return
+         is_param = isinstance(tensor, torch.nn.Parameter)
+         raw = tensor.data if is_param else tensor
+-        if not isinstance(raw, torch.Tensor) or raw.dim() <= dim:
++        swizzled = attr_name == "weight_scale_inv_swizzled"
++        if not isinstance(raw, torch.Tensor) or (not swizzled and raw.dim() <= dim):
+             raise ValueError(
+                 f"CP decode attn TP: {type(obj).__name__}.{attr_name} "
+                 f"is not sliceable along dimension {dim}"
+@@ -182,7 +183,23 @@
+         cache_key = (id(obj), attr_name)
+         cache = self._slice_cache.get(cache_key)
+         if cache is None:
+-            if (
++            if swizzled:
++                # FlashInfer stores 128 rows by 4 MXFP8 scales (128 weight
++                # columns) per tile. A K shard spans every row of tiles.
++                n, k = obj.weight.shape
++                if (
++                    n % 128 or k % 128
++                    or raw.dtype != torch.uint8
++                    or not raw.is_contiguous()
++                    or raw.shape != (n * k // 32,)
++                ):
++                    raise ValueError(
++                        f"CP decode attn TP: invalid MXFP8 swizzled scale "
++                        f"{raw.shape} for weight {(n, k)}"
++                    )
++                tiles = raw.view(n // 128, k // 128, 512)
++                sliced = self._slice(tiles, dim).view(-1)
++            elif (
+                 attr_name == "weight"
+                 and dim == 1
+                 and getattr(obj, "aiter_bpreshuffled", False)
+@@ -225,6 +242,9 @@
+             return []
+ 
+         attrs = [(linear_instance, "weight", dim)]
++        # The tile grid needs the original weight shape, before TP slicing.
++        if getattr(linear_instance, "weight_scale_inv_swizzled", None) is not None:
++            attrs.insert(0, (linear_instance, "weight_scale_inv_swizzled", dim))
+         for scale_name in ("weight_scale_inv", "weight_scale"):
+             scale = getattr(linear_instance, scale_name, None)
+             if scale is not None:

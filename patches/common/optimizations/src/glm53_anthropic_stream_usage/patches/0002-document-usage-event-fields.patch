@@ -1,0 +1,15 @@
+--- a/protocol.py
++++ b/protocol.py
+@@ -39,9 +39,9 @@
+ class AnthropicUsage(BaseModel):
+     """Token usage information.
+ 
+-    ``input_tokens``/``output_tokens`` are ``Optional`` because Anthropic's
+-    streaming ``message_delta`` event omits ``input_tokens`` (the spec
+-    requires it only on ``message_start``). Non-streaming responses set both.
++    The optional fields let the adapter control which counters appear on
++    each event. GLM streams start with zero input and output counters, then
++    report cumulative input, output and cache reads in the final delta.
+     """
+ 
+     input_tokens: Optional[NonNegativeInt] = None

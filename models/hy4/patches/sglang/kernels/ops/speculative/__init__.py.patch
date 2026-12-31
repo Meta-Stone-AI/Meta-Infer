@@ -1,0 +1,24 @@
+--- a/kernels/ops/speculative/__init__.py
++++ b/kernels/ops/speculative/__init__.py
+@@ -4,6 +4,7 @@
+ import them from there. Their ``KernelSpec`` metadata is registered below for
+ inventory.
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from sglang.kernels.registry import register_kernel
+ from sglang.kernels.spec import (
+@@ -101,3 +102,13 @@
+ )
+ 
+ __all__ = []
++
++if _mi_hy4:
++    register_kernel(
++        KernelSpec(
++            op="speculative.plan_dfly_inputs",
++            backend=KernelBackend.TRITON,
++            target="sglang.kernels.ops.speculative.dfly:plan_dfly_inputs",
++            capabilities=CUDA_ONLY,
++        )
++    )

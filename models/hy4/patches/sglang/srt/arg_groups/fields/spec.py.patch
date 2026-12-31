@@ -1,0 +1,22 @@
+--- a/srt/arg_groups/fields/spec.py
++++ b/srt/arg_groups/fields/spec.py
+@@ -1,6 +1,7 @@
+ """Config fields of the ``spec`` namespace."""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import argparse
+ from typing import (
+@@ -76,6 +77,11 @@
+         int,
+         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
+     ] = 2048
++    if _mi_hy4:
++        speculative_dfly_block_size: A[
++            Optional[int],
++            "DFLY only. Block size (verify window length: the bonus token plus the drafts). Sets --speculative-num-draft-tokens. Omit to read it from the checkpoint config, else 6.",
++        ] = None
+     speculative_dspark_block_size: A[
+         Optional[int],
+         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",

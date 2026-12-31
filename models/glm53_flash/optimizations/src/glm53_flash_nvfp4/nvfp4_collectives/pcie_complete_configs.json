@@ -1,0 +1,203 @@
+{
+  "source": "TP4 PCIe switch-pairs CUDA graph calibration, 4 to 192 rows",
+  "profile": "pcieswitch-pairs",
+  "max_numel": 786432,
+  "baseline_table_sha256": "4421aaa861c97af432578eb59870e7ee3fe6b59a4a929480b29ea613baeab883",
+  "l1_qualification_sha256": "d2542819d9aaa67b1a6d90e9ca868860c75ec3e2a7f22f7f0a883de600c72902",
+  "rows": [
+    {
+      "M": 4,
+      "config": {
+        "blocks": 128,
+        "threads": 128,
+        "variant": 1
+      }
+    },
+    {
+      "M": 8,
+      "config": {
+        "blocks": 128,
+        "threads": 64,
+        "variant": 1
+      }
+    },
+    {
+      "M": 12,
+      "config": {
+        "blocks": 128,
+        "threads": 64,
+        "variant": 1
+      }
+    },
+    {
+      "M": 16,
+      "config": {
+        "blocks": 128,
+        "threads": 64,
+        "variant": 1
+      }
+    },
+    {
+      "M": 20,
+      "config": {
+        "blocks": 96,
+        "threads": 256,
+        "variant": 1
+      }
+    },
+    {
+      "M": 24,
+      "config": {
+        "blocks": 96,
+        "threads": 256,
+        "variant": 1
+      }
+    },
+    {
+      "M": 28,
+      "config": {
+        "blocks": 128,
+        "threads": 256,
+        "variant": 1
+      }
+    },
+    {
+      "M": 32,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 40,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 44,
+      "config": {
+        "blocks": 128,
+        "threads": 256,
+        "variant": 1
+      }
+    },
+    {
+      "M": 48,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 56,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 64,
+      "config": {
+        "blocks": 128,
+        "threads": 256,
+        "variant": 1
+      }
+    },
+    {
+      "M": 72,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 80,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 88,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 96,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 104,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 112,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 120,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 128,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 160,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 176,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 1
+      }
+    },
+    {
+      "M": 192,
+      "config": {
+        "blocks": 128,
+        "threads": 512,
+        "variant": 1
+      }
+    }
+  ],
+  "frozen_before_formal": true,
+  "other_shapes_use_original_dispatch": true
+}

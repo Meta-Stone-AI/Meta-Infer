@@ -1,0 +1,29 @@
+--- a/opt/meta-infer/hy4-decode/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/opt/meta-infer/hy4-decode/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -4,6 +4,7 @@
+ from __future__ import annotations
+
+ import logging
++import os
+ import re
+ from contextlib import suppress
+ from typing import (
+@@ -1595,6 +1596,18 @@
+     def create_moe_runner(
+         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+     ):
++        if (
++            os.getenv("METAINFER_HY4_ENABLE_NVFP4_ROUTED_SCALE_CORRECTION") == "1"
++            and isinstance(layer.scheme, CompressedTensorsW4A4Nvfp4MoE)
++            and not layer.scheme.use_flashinfer_trtllm
++        ):
++            # CUTLASS FP4 and B12x consume the router weights without applying
++            # a separate routed output scale.
++            self.fuse_routed_scaling_factor_in_topk = True
++            logger.info_once(
++                "Applying HY4 NVFP4 routed factor in TopK: %s",
++                moe_runner_config.routed_scaling_factor,
++            )
+         return layer.scheme.create_moe_runner(layer, moe_runner_config)
+
+     def get_moe_runner_backend(self, layer):

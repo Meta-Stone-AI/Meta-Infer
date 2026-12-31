@@ -1,0 +1,419 @@
+--- a/sglang/srt/distributed/device_communicators/custom_all_reduce.py
++++ b/sglang/srt/distributed/device_communicators/custom_all_reduce.py
+@@ -4,6 +4,7 @@
+ 
+ import ctypes
+ import logging
++import os
+ from contextlib import contextmanager
+ from functools import partial
+ from typing import Any, List, Optional, Union
+@@ -35,6 +36,221 @@
+ _is_musa = is_musa()
+ 
+ logger = logging.getLogger(__name__)
++os.environ.setdefault("SGLANG_CUSTOM_ALLREDUCE_ALGO", "2stage")  # MetaInfer-PATCH: C++ dispatch no-ops when full_nvlink=False; force kernel launch
++# METAINFER_QUANT_HOOK_R6: int8 quantized AR sizing (bytes of the bf16 payload)
++_METAINFER_MIN_BYTES = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_MIN_MIB", "16")) * 1024 * 1024
++_METAINFER_MAX_TOKENS = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_MAX_TOKENS", "8192"))
++_METAINFER_MAX_BYTES = _METAINFER_MAX_TOKENS * 6144 * 2
++# Explicit shapes instead of inferring them from the first call: a mismatch now
++# disables the path (NCCL fallback) rather than using mis-sized buffers.
++_METAINFER_HIDDEN = int(os.environ.get("METAINFER_INT8_ALL_REDUCE_HIDDEN_SIZE", "6144"))
++# METAINFER_PINNED: self-test is ON by default. It is the only check that catches a
++# mismatched .so / world size before the first real collective runs.
++_METAINFER_SELFTEST = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_SELF_TEST", "1") == "1"
++# METAINFER_PINNED: the int8 2-stage kernel is the production default on the 8x RTX PRO 6000
++# (sm120, PCIe-only, TP8) box. Set METAINFER_ENABLE_INT8_ALL_REDUCE=0 to fall back to NCCL.
++_METAINFER_QUANT_AR_ENABLED = os.environ.get("METAINFER_ENABLE_INT8_ALL_REDUCE", "1") == "1"
++# The CUDA kernel is templated on the world size and TORCH_CHECKs it
++# (int8_all_reduce.cu: `TORCH_CHECK(ngpus == 2 || ngpus == 4 || ngpus == 8, ...)`).
++# Keep the check here too: the wrapper used to accept any world size and only blow up
++# inside the first collective, where the call sites have no try/except and the
++# RuntimeError takes the whole server down (SIGQUIT -> kill_process_tree).
++# This list has to stay in step with the kernel's dispatch and with the wrapper's
++# _SUPPORTED_WORLD: a world the kernel can run but this one declines is silently
++# routed to NCCL on the custom-allreduce route instead of using the quant path.
++_METAINFER_SUPPORTED_WORLD = (2, 4, 8)
++import time  # METAINFER_QUANT_HOOK_R6
++
++
++_METAINFER_GLOBAL = None
++
++
++def _metainfer_nccl_fallback(inp, reason):
++    """Fall back to plain NCCL for one collective, loudly.
++
++    Every failure mode on the int8 quant path must land here. The call sites have no
++    try/except above them, so anything that escapes -- a RuntimeError from the .so, a
++    ValueError from `eligible()`, a size the kernel rejects -- reaches the scheduler
++    and takes the whole server down (SIGQUIT -> kill_process_tree).
++    """
++    logger.warning("METAINFER_QUANT_PATH_INELIGIBLE %s n=%d -> NCCL" % (reason, inp.numel()))
++    from sglang.srt.distributed.parallel_state import get_tp_group
++
++    out = inp.clone()
++    torch.distributed.all_reduce(out, group=get_tp_group().device_group)
++    return out
++
++
++def _metainfer_cap():
++    try:
++        return bool(torch.cuda.is_current_stream_capturing())
++    except Exception:
++        return "?"
++
++
++def _metainfer_piecewise():
++    try:
++        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
++            is_in_tc_piecewise_cuda_graph,
++        )
++
++        return bool(is_in_tc_piecewise_cuda_graph())
++    except Exception as e:  # noqa: BLE001
++        return "err:%r" % (e,)
++
++
++def int8_all_reduce_global(inp):
++    """METAINFER_QUANT_HOOK_R6G: int8 quantized AR usable without a CustomAllreduce instance.
++
++    Returns None when not applicable so callers can fall back to their normal path.
++    The symmetric-memory state is created lazily on all ranks at the same call,
++    which is the case for every TP all-reduce in this server.
++    """
++    global _METAINFER_GLOBAL
++    if not _METAINFER_QUANT_AR_ENABLED:
++        return None
++    if _METAINFER_GLOBAL is False:
++        return None
++    try:
++        if inp.dtype != torch.bfloat16 or inp.dim() != 2:
++            return None
++        if not inp.is_contiguous():
++            return None
++        n = inp.numel()
++        bytes_ = n * inp.element_size()
++        _capturing = torch.cuda.is_current_stream_capturing()
++        # METAINFER_QUANT_AR_INIT_FIRST: any eager call (even a tiny one) is enough to create
++        # the collective state; captured calls can never initialize.
++        if _METAINFER_GLOBAL is None and not _capturing:
++            try:
++                from sglang.srt.distributed.parallel_state import get_tp_group
++                from .int8_all_reduce import Int8AllReduce
++
++                _t0 = time.time()
++                if int(inp.shape[-1]) != _METAINFER_HIDDEN:
++                    logger.error(
++                        "METAINFER_AR_HIDDEN_MISMATCH got %d expected %d (METAINFER_INT8_ALL_REDUCE_HIDDEN_SIZE) "
++                        "-> quant AR disabled, using NCCL" % (int(inp.shape[-1]), _METAINFER_HIDDEN)
++                    )
++                    _METAINFER_GLOBAL = False
++                    return None
++                _METAINFER_GLOBAL = Int8AllReduce(
++                    get_tp_group().device_group,
++                    inp.device,
++                    max_tokens=_METAINFER_MAX_TOKENS,
++                    hidden=_METAINFER_HIDDEN,
++                )
++                logger.warning(
++                    "METAINFER_QUANT_AR_INIT(first-eager) ok hidden=%d max_tokens=%d in %.2fs"
++                    % (_METAINFER_HIDDEN, _METAINFER_MAX_TOKENS, time.time() - _t0)
++                )
++                if _METAINFER_SELFTEST:
++                    _ok, _err = _METAINFER_GLOBAL.self_test()
++                    if not _ok:
++                        logger.error(
++                            "METAINFER_AR_SELFTEST_FAIL rel_err=%s -> quant AR disabled, using NCCL"
++                            % (_err,)
++                        )
++                        _METAINFER_GLOBAL = False
++                        return None
++            except Exception:
++                import traceback as _tb
++
++                logger.error("METAINFER_QUANT_AR_INIT(first-eager) FAILED:\n%s" % _tb.format_exc())
++                _METAINFER_GLOBAL = False
++                return None
++        # METAINFER_AR_BIG: record the large-A/R sizes actually seen (first few per process)
++        if bytes_ >= _METAINFER_MIN_BYTES and getattr(int8_all_reduce_global, "_big_n", 0) < 6:
++            int8_all_reduce_global._big_n = getattr(int8_all_reduce_global, "_big_n", 0) + 1
++            logger.warning(
++                "METAINFER_AR_BIG#%d bytes=%d shape=%s max=%d verdict=%s"
++                % (
++                    int8_all_reduce_global._big_n,
++                    bytes_,
++                    tuple(inp.shape),
++                    _METAINFER_MAX_BYTES,
++                    "ok" if bytes_ <= _METAINFER_MAX_BYTES else "too-big",
++                )
++            )
++        if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _METAINFER_MIN_BYTES:
++            logger.warning(
++                "METAINFER_AR_T_GLOBAL n=%d bytes=%d cap=%s pw=%s verdict=%s"
++                % (n, bytes_, _metainfer_cap(), _metainfer_piecewise(),
++                   "ok" if bytes_ <= _METAINFER_MAX_BYTES else "too-big")
++            )
++        if bytes_ < _METAINFER_MIN_BYTES or bytes_ > _METAINFER_MAX_BYTES:
++            return None
++        if torch.cuda.is_current_stream_capturing():
++            # METAINFER_CAP_GUARD: recording the barrier kernel into a CUDA graph would
++            # deadlock on replay; let the caller use its normal collective instead.
++            return None
++        if n % 256 != 0:  # METAINFER_TAIL_KERNEL: only vector alignment required
++            if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1":
++                logger.warning("METAINFER_AR_T_GLOBAL_DIV n=%d" % n)
++            return None
++        if _METAINFER_GLOBAL is None:
++            return None
++            from sglang.srt.distributed.parallel_state import get_tp_group
++            from .int8_all_reduce import Int8AllReduce
++
++            t0 = time.time()
++            try:
++                _probe = Int8AllReduce(
++                get_tp_group().device_group,
++                inp.device,
++                    max_tokens=_METAINFER_MAX_TOKENS,
++                    hidden=inp.shape[-1],
++                )
++            except Exception:
++                import traceback as _tb
++
++                logger.error(
++                    "METAINFER_QUANT_AR_INIT(global) FAILED hidden=%d max_tokens=%d:\n%s"
++                    % (inp.shape[-1], _METAINFER_MAX_TOKENS, _tb.format_exc())
++                )
++                raise
++            _METAINFER_GLOBAL = _probe
++            logger.warning(
++                "METAINFER_QUANT_AR_INIT(global) ok hidden=%d max_tokens=%d in %.2fs"
++                % (inp.shape[-1], _METAINFER_MAX_TOKENS, time.time() - t0)
++            )
++        st = _METAINFER_GLOBAL
++        if not st.eligible(inp):
++            if os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _METAINFER_MIN_BYTES:
++                logger.warning("METAINFER_AR_T_GLOBAL_INELIG n=%d bytes=%d" % (n, bytes_))
++            return None
++        _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1" and bytes_ >= _METAINFER_MIN_BYTES
++        if _tr:
++            logger.warning("METAINFER_AR_T_GLAUNCH n=%d bytes=%d cap=%s pw=%s" % (n, bytes_, _metainfer_cap(), _metainfer_piecewise()))
++        try:
++            out = st.run(inp)
++        except Exception as e:  # noqa: BLE001
++            logger.error("MetaInfer quant AR kernel rejected the payload (%r), falling back" % (e,))
++            return None
++        if _tr:
++            logger.warning("METAINFER_AR_T_GDONE n=%d" % n)
++        st._n = getattr(st, "_n", 0) + 1
++        if st._n in (1, 100, 1000, 5000, 20000):
++            logger.warning(
++                "METAINFER_QUANT_AR_USED n=%d bytes=%d capturing=%s"
++                % (st._n, bytes_, _capturing)
++            )
++        if _capturing and not getattr(st, "_cap_logged", False):
++            st._cap_logged = True
++            logger.warning(
++                "METAINFER_QUANT_AR_IN_CAPTURE n=%d bytes=%d shape=%s"
++                % (n, bytes_, tuple(inp.shape))
++            )
++        if not getattr(st, "_logged", False):
++            st._logged = True
++            logger.warning(
++                "METAINFER_QUANT_AR_FIRST_RUN(global) n=%d bytes=%d" % (n, bytes_)
++            )
++        return out
++    except Exception as e:  # noqa: BLE001
++        logger.error("MetaInfer quant AR (global) unavailable: %r" % (e,))
++        _METAINFER_GLOBAL = False
++        return None
+ 
+ 
+ class CustomAllreduce:
+@@ -141,6 +357,7 @@
+ 
+         self.disabled = False
+         self.original_disabled = False  # Ensure original_disabled == disabled
++        logger.warning(f"METAINFER_CAR_PATCH_ACTIVE ws={self.world_size} full_nvlink={self.full_nvlink}")
+         self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+ 
+     @staticmethod
+@@ -266,10 +483,21 @@
+             return False
+         if not is_weak_contiguous(inp):
+             return False
++        # METAINFER_QUANT_HOOK: large (prefill-sized) payloads are handled by the int8 quantized
++        # 2-stage kernel in the same class (see _metainfer_quant_path). Static eligibility only.
++        if inp_size > self.max_size:
++            # METAINFER_GUARD_R7: only tile-aligned payloads (multiple of 512 threads x 16
++            # elements) are safe; other sizes spin forever in the barrier.
++            return (
++                _METAINFER_QUANT_AR_ENABLED
++                and self.world_size in _METAINFER_SUPPORTED_WORLD
++                and inp.element_size() * 256 <= inp_size <= 2 * 8192 * 6144
++                and inp.numel() % 256 == 0  # METAINFER_TAIL_KERNEL: any size is safe now
++            )
+         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
+         # little performance improvement over NCCL.
+         if not _is_hip:
+-            if self.world_size == 2 or self.full_nvlink:
++            if True:
+                 return inp_size <= self.max_size
+             return False
+ 
+@@ -340,6 +568,10 @@
+         # When custom allreduce is disabled, this will be None.
+         if self.disabled or not self.should_custom_ar(input):
+             return None
++        # METAINFER_QUANT_HOOK
++        _ib = input.numel() * input.element_size()
++        if _ib > self.max_size:
++            return self._metainfer_quant_path(input)
+         if self._IS_CAPTURING:
+             if torch.cuda.is_current_stream_capturing():
+                 return self._all_reduce_impl(input, registered=not self.tms_cudagraph)
+@@ -357,6 +589,144 @@
+         else:
+             return self._all_reduce_impl(input, registered=False)
+ 
++    def try_int8_all_reduce(self, inp: torch.Tensor):
++        """METAINFER_QUANT_HOOK_R6: int8 quantized 2-stage AR entry for large payloads.
++
++        Returns None when not applicable so the caller can run its normal path.
++        Safe to call from any rank-synchronous code path (never during capture).
++        """
++        # Deliberately not gated on self.disabled: the piecewise-graph runner
++        # flips that flag while split ops still run eagerly; the quant kernel is a
++        # self-contained launch that does not use CAR's buffers.
++        #
++        # But a communicator that returned early from __init__ (custom allreduce
++        # unavailable for this group) never set world_size, and the DSV4.1 line
++        # does hand such an object to this hook. Read it defensively: an
++        # uninitialised communicator is not a candidate for this fast path.
++        if not _METAINFER_QUANT_AR_ENABLED:
++            return None
++        if getattr(self, "world_size", None) not in _METAINFER_SUPPORTED_WORLD:
++            return None
++        # METAINFER_AR_DIAG: report the first calls (sizes/reasons) once per process
++        _d = getattr(self, "_metainfer_diag_n", 0)
++        self._metainfer_diag_n = _d + 1
++        _report = _d < 6
++        try:
++            if inp.dtype != torch.bfloat16 or inp.dim() != 2:
++                if _report:
++                    logger.warning("METAINFER_AR_DIAG#%d dtype=%s dim=%d -> reject" % (_d, inp.dtype, inp.dim()))
++                return None
++            _bytes = inp.numel() * inp.element_size()
++            if _report:
++                logger.warning(
++                    "METAINFER_AR_DIAG#%d bytes=%d shape=%s min=%d max=%d -> %s"
++                    % (_d, _bytes, tuple(inp.shape), _METAINFER_MIN_BYTES, _METAINFER_MAX_BYTES,
++                       "candidate" if _METAINFER_MIN_BYTES <= _bytes <= _METAINFER_MAX_BYTES else "size-reject")
++                )
++            if not inp.is_contiguous():
++                return None
++            n = inp.numel()
++            bytes_ = n * inp.element_size()
++            if bytes_ < _METAINFER_MIN_BYTES or bytes_ > _METAINFER_MAX_BYTES:
++                return None
++            if n % 256 != 0:  # METAINFER_TAIL_KERNEL: only vector alignment required
++                return None
++            if torch.cuda.is_current_stream_capturing():
++                return None
++            st = getattr(self, "_metainfer", None)
++            if st is None:
++                from sglang.srt.distributed.parallel_state import get_tp_group
++                from .int8_all_reduce import Int8AllReduce
++
++                t0 = time.time()
++                self._metainfer = Int8AllReduce(
++                    get_tp_group().device_group,
++                    inp.device,
++                    max_tokens=_METAINFER_MAX_TOKENS,
++                    hidden=inp.shape[-1],
++                )
++                logger.warning(
++                    "METAINFER_QUANT_AR_INIT ok hidden=%d max_tokens=%d in %.2fs"
++                    % (inp.shape[-1], _METAINFER_MAX_TOKENS, time.time() - t0)
++                )
++                st = self._metainfer
++        except Exception as e:  # noqa: BLE001
++            logger.error("MetaInfer quant AR unavailable, falling back to NCCL: %r" % (e,))
++            self._metainfer = False
++            return None
++        if st is False:
++            return None
++        if not st.eligible(inp):
++            if not getattr(self, "_metainfer_inelig_logged", False):
++                self._metainfer_inelig_logged = True
++                logger.warning(
++                    "METAINFER_QUANT_AR_INELIGIBLE shape=%s dtype=%s contig=%s"
++                    % (tuple(inp.shape), inp.dtype, inp.is_contiguous())
++                )
++            return None
++        _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1"
++        if _tr:
++            logger.warning(
++                "METAINFER_AR_T_CLASS_LAUNCH n=%d bytes=%d cap=%s pw=%s rank=%s"
++                % (n, bytes_, _metainfer_cap(), _metainfer_piecewise(), getattr(st, "rank", -1))
++            )
++        t0 = time.time()
++        try:
++            out = st.run(inp)
++        except Exception as e:  # noqa: BLE001
++            logger.error("MetaInfer quant AR kernel rejected the payload (%r), falling back" % (e,))
++            return None
++        if _tr:
++            logger.warning("METAINFER_AR_T_CLASS_DONE n=%d" % n)
++        if not getattr(self, "_metainfer_first_run", False):
++            self._metainfer_first_run = True
++            logger.warning(
++                "METAINFER_QUANT_AR_FIRST_RUN n=%d bytes=%d wall=%.1fms"
++                % (n, bytes_, 1000 * (time.time() - t0))
++            )
++        return out
++
++    def _metainfer_quant_path(self, inp: torch.Tensor) -> torch.Tensor:
++        """int8 quantized 2-stage AR for payloads larger than the CAR buffer (METAINFER_QUANT_HOOK)."""
++        st = getattr(self, "_metainfer", None)
++        if st is None:
++            try:
++                from sglang.srt.distributed.parallel_state import get_tp_group
++                from .int8_all_reduce import Int8AllReduce
++
++                if torch.cuda.is_current_stream_capturing():
++                    raise RuntimeError("refusing to init during graph capture")
++                self._metainfer = Int8AllReduce(get_tp_group().device_group, inp.device)
++                st = self._metainfer
++            except Exception as e:  # noqa: BLE001
++                logger.error(f"MetaInfer quant AR unavailable, falling back to NCCL: {e!r}")
++                self._metainfer = False
++                st = False
++        if st is False:
++            return _metainfer_nccl_fallback(inp, "no-quant-ar")
++        try:
++            _ok = st.eligible(inp)
++        except Exception as e:  # noqa: BLE001  (eligible() raises on a shape mismatch)
++            self._metainfer = False  # sticky: this shape contract will not fix itself
++            return _metainfer_nccl_fallback(inp, "eligible-raised %r" % (e,))
++        if not _ok:  # METAINFER_TAIL_KERNEL: fall back only if the kernel cannot take it
++            return _metainfer_nccl_fallback(inp, "ineligible")
++        _tr = os.environ.get("METAINFER_INT8_ALL_REDUCE_ENABLE_TRACE", "0") == "1"
++        if _tr:
++            logger.warning(
++                "METAINFER_AR_T_QPATH_LAUNCH n=%d bytes=%d cap=%s pw=%s rank=%s"
++                % (inp.numel(), inp.numel() * inp.element_size(), _metainfer_cap(), _metainfer_piecewise(),
++                   getattr(st, "rank", -1))
++            )
++        try:
++            _o = st.run(inp)
++        except Exception as e:  # noqa: BLE001
++            self._metainfer = False  # sticky: a broken kernel stays broken
++            return _metainfer_nccl_fallback(inp, "run-raised %r" % (e,))
++        if _tr:
++            logger.warning("METAINFER_AR_T_QPATH_DONE n=%d" % inp.numel())
++        return _o
++
+     def close(self):
+         if not self.disabled and self._ptr:
+             if ops is not None:

@@ -1,0 +1,82 @@
+site_name: Meta-Infer
+site_description: Build, deploy, and validate long-context inference on PCIe-connected NVIDIA SM120 GPUs.
+use_directory_urls: false
+strict: true
+theme:
+  name: material
+  language: en
+  font: false
+  logo: docs/assets/icon.svg
+  favicon: docs/assets/icon.svg
+  palette:
+    - scheme: default
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - scheme: slate
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - search.suggest
+extra:
+  version:
+    provider: mike
+plugins:
+  - search:
+      lang: en
+      separator: '[\s\u200b\-.,，。！？、：；（）()]+'
+markdown_extensions:
+  - md_in_html
+  - tables
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+nav:
+  - Overview: README.md
+  - Documentation: docs/README.md
+  - Get started:
+      - Quickstart: docs/getting-started/quickstart.md
+      - Build an image: docs/getting-started/build.md
+      - Dependencies and offline builds: docs/getting-started/dependencies.md
+      - Troubleshooting: docs/getting-started/troubleshooting.md
+  - Deploy:
+      - Model selection: docs/deployment/routing.md
+      - Workers and routers: docs/deployment/serving.md
+      - Step5 on two hosts: docs/deployment/step5.md
+      - Benchmarking: benchmarks/README.md
+  - Reference:
+      - Environment variables: docs/reference/environment-variables.md
+      - Profiles and operators: docs/reference/optimizations.md
+      - KV cache layout: docs/reference/kv-cache-layout.md
+      - DeepSeek V4.1 Flash: docs/reference/deepseek-v41-flash.md
+      - GLM-5.3 Flash: docs/reference/glm53-flash.md
+      - Flash FP8 build: models/glm53_flash/fp8/README.md
+      - Flash NVFP4 build: models/glm53_flash/nvfp4/README.md
+      - SM120 indexer: kernels/attention/fused_sm120/README.md
+  - Development:
+      - Contributing: CONTRIBUTING.md
+      - Add a model: models/README.md
+      - Naming conventions: docs/developer-guide/naming.md
+      - Model and engine extensions: docs/developer-guide/extensions.md
+      - Validation: docs/developer-guide/validation.md
+      - Release and rollback: docs/developer-guide/release.md
+      - Changelog: CHANGELOG.md
+      - Security: SECURITY.md
+      - Third-party notices: THIRD_PARTY_NOTICES.md
+  - 简体中文:
+      - 项目首页: README.zh-CN.md
+      - 文档导航: docs/README.zh-CN.md
+      - 快速开始: docs/getting-started/quickstart.zh-CN.md
+      - 部署指南: docs/deployment/serving.zh-CN.md
+      - 接入模型: models/README.zh-CN.md
+      - 贡献指南: CONTRIBUTING.zh-CN.md

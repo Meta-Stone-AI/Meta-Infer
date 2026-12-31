@@ -1,0 +1,36 @@
+--- a/srt/model_executor/model_runner.py
++++ b/srt/model_executor/model_runner.py
+@@ -18,7 +18,6 @@
+ 
+ import contextlib
+ import inspect
+-import os
+ import logging
+ import time
+ from dataclasses import dataclass
+@@ -1191,14 +1190,6 @@
+         self.attn_backend = backends.attn_backend
+         self.runner_ids.bind_and_verify_backends([self.attn_backend])
+ 
+-        if (_mi_hy4 and not _mi_prefill and os.getenv("METAINFER_HY4_ENABLE_DCP4_OPTIMIZATIONS") == "1"
+-            and get_parallel().dcp_enabled and not self.is_draft_worker
+-            and not get_parallel().dcp_replicate_q_proj and torch.cuda.is_available()
+-            and torch.cuda.get_device_capability()[0] == 12
+-            and self.model_config.hf_config.model_type == 'hy_v4_vl'):
+-            from sglang.srt.layers.dcp.comm import init_hy4_dcp_q_ipc
+-            init_hy4_dcp_q_ipc(get_parallel().dcp_group)
+-
+         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
+             self._prepare_replicated_q_proj()
+ 
+@@ -1737,6 +1728,10 @@
+                 )
+             )
+ 
++            # Step5 quantizes the private FULL pool. Generic SWA/MTP sees model dtype.
++            from mi_runtime import MODEL
++            if MODEL == "step5" and getattr(self.model, "kv_cache_dtype_full_attention_only", False):
++                self.kv_cache_dtype_str, self.kv_cache_dtype = "auto", self.dtype
+             if (
+                 self.kv_cache_dtype_str == "nvfp4"
+                 and self.model_config.hf_config.model_type == "glm_moe_dsa"

@@ -1,0 +1,36 @@
+--- a/srt/disaggregation/prefill.py
++++ b/srt/disaggregation/prefill.py
+@@ -113,6 +113,7 @@
+     get_spec,
+ )
+ from sglang.srt.utils import is_npu, rank_consensus_checker
++from sglang.srt.utils.request_lifecycle_logger import log_request_lifecycle
+ from sglang.srt.utils.device import async_d2h
+ 
+ if TYPE_CHECKING:
+@@ -542,6 +543,7 @@
+         num_pages = self._num_pages_to_send(req, decode_prefix_len)
+         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
+         req.pending_bootstrap = False
++        log_request_lifecycle("prefill.bootstrap.finished", req)
+         return True
+ 
+     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
+@@ -1429,7 +1431,9 @@
+                 req.disagg_kv_sender.clear()
+                 done_reqs.append(req)
+                 req.time_stats.set_prefill_kv_transfer_finish_time()
++                log_request_lifecycle("prefill.kv_transfer.finished", req)
+             elif poll == KVPoll.Failed:
++                log_request_lifecycle("prefill.kv_transfer.error", req)
+                 self.handle_inflight_transfer_failure(req)
+                 done_reqs.append(req)
+             else:
+@@ -1519,6 +1523,7 @@
+         return True
+ 
+     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
++        log_request_lifecycle("prefill.bootstrap.error", req)
+         error_message = (
+             f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
+             f"{req.rid=} {req.bootstrap_room=}"

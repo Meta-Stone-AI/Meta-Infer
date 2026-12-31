@@ -1,0 +1,13 @@
+--- a/srt/layers/logits_processor.py
++++ b/srt/layers/logits_processor.py
+@@ -1211,6 +1211,10 @@
+         if self.logit_scale is not None:
+             logits.mul_(self.logit_scale)
+ 
++        from sglang.srt import dsv41_target_verify
++        if dsv41_target_verify.CAPTURE is not None and dsv41_target_verify.project(self, lm_head, logits_metadata, logits):
++            return None
++
+         if self._can_gather_softcap_fused(
+             logits, local_hidden_states, lm_head, logits_metadata
+         ):

@@ -1,0 +1,672 @@
+--- a/kernels/ops/attention/dsa/metadata.py
++++ b/kernels/ops/attention/dsa/metadata.py
+@@ -1,3 +1,4 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ from typing import Optional
+ 
+ import torch
+@@ -236,153 +237,485 @@
+     )
+ 
+ 
+-@triton.jit(
+-    do_not_specialize=[
+-        "page_table_stride_0",
+-        "real_page_table_stride_0",
+-        "max_seqlen_k",
+-    ]
+-)
+-def _fused_dsa_target_verify_metadata_kernel(
+-    seq_lens,
+-    req_pool_indices,
+-    req_to_token,
+-    cache_seqlens,
+-    cu_seqlens_k,
+-    page_table_1,
+-    seqlens_expanded,
+-    dsa_cache_seqlens,
+-    dsa_cu_seqlens_k,
+-    real_page_table,
+-    paged_mqa_ctx_lens_2d,
+-    v2p,
+-    num_v_pages,
+-    seq_lens_stride: tl.constexpr,
+-    req_pool_indices_stride: tl.constexpr,
+-    req_to_token_stride_0: tl.constexpr,
+-    req_to_token_stride_1: tl.constexpr,
+-    page_table_stride_0,
+-    page_table_stride_1: tl.constexpr,
+-    real_page_table_stride_0,
+-    real_page_table_stride_1: tl.constexpr,
+-    paged_mqa_ctx_lens_stride_0: tl.constexpr,
+-    paged_mqa_ctx_lens_stride_1: tl.constexpr,
+-    bs: tl.constexpr,
+-    max_seqlen_k,
+-    max_splits,
+-    dsa_index_topk: tl.constexpr,
+-    physical_page_size: tl.constexpr,
+-    next_n: tl.constexpr,
+-    HAS_REAL_PAGE_TABLE: tl.constexpr,
+-    HAS_PAGED_MQA_CTX_LENS: tl.constexpr,
+-    HAS_PAGE_TABLE_1: tl.constexpr,
+-    HAS_V2P: tl.constexpr,
+-    BLOCK_BS: tl.constexpr,
+-    BLOCK_EXPANDED: tl.constexpr,
+-    BLOCK_N: tl.constexpr,
+-):
+-    pid = tl.program_id(0)
+-    expanded_size: tl.constexpr = bs * next_n
+-
+-    if pid == 0:
+-        offs_b = tl.arange(0, BLOCK_BS)
+-        mask_b = offs_b < bs
+-        seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
+-        cache_seq = seq.to(tl.int32) + next_n
+-        cu = tl.cumsum(cache_seq, 0)
+-
+-        tl.store(cache_seqlens + offs_b, cache_seq, mask=mask_b)
+-        tl.store(cu_seqlens_k, tl.full((), 0, tl.int32))
+-        tl.store(cu_seqlens_k + 1 + offs_b, cu, mask=mask_b)
+-
+-        offs_e = tl.arange(0, BLOCK_EXPANDED)
+-        mask_e = offs_e < expanded_size
+-        req_row = offs_e // next_n
+-        draft_off = offs_e - req_row * next_n
+-        base_seq = tl.load(
+-            seq_lens + req_row * seq_lens_stride,
+-            mask=mask_e,
+-            other=0,
+-        ).to(tl.int32)
+-        expanded_seq = base_seq + draft_off + 1
+-        expanded_seq = tl.where(mask_e, expanded_seq, 0)
+-        dsa_seq = tl.minimum(expanded_seq, dsa_index_topk)
+-        dsa_cu = tl.cumsum(dsa_seq, 0)
+-
+-        tl.store(seqlens_expanded + offs_e, expanded_seq, mask=mask_e)
+-        tl.store(dsa_cache_seqlens + offs_e, dsa_seq, mask=mask_e)
+-        tl.store(dsa_cu_seqlens_k, tl.full((), 0, tl.int32))
+-        tl.store(dsa_cu_seqlens_k + 1 + offs_e, dsa_cu, mask=mask_e)
++if _mi_hy4:
++    if _mi_prefill:
++        @triton.jit(
++            do_not_specialize=[
++                "page_table_stride_0",
++                "real_page_table_stride_0",
++                "max_seqlen_k",
++            ]
++        )
++        def _fused_dsa_target_verify_metadata_kernel(
++            seq_lens,
++            req_pool_indices,
++            req_to_token,
++            cache_seqlens,
++            cu_seqlens_k,
++            page_table_1,
++            seqlens_expanded,
++            dsa_cache_seqlens,
++            dsa_cu_seqlens_k,
++            real_page_table,
++            paged_mqa_ctx_lens_2d,
++            v2p,
++            num_v_pages,
++            seq_lens_stride: tl.constexpr,
++            req_pool_indices_stride: tl.constexpr,
++            req_to_token_stride_0: tl.constexpr,
++            req_to_token_stride_1: tl.constexpr,
++            page_table_stride_0,
++            page_table_stride_1: tl.constexpr,
++            real_page_table_stride_0,
++            real_page_table_stride_1: tl.constexpr,
++            paged_mqa_ctx_lens_stride_0: tl.constexpr,
++            paged_mqa_ctx_lens_stride_1: tl.constexpr,
++            bs: tl.constexpr,
++            max_seqlen_k,
++            max_splits,
++            dsa_index_topk: tl.constexpr,
++            physical_page_size: tl.constexpr,
++            next_n: tl.constexpr,
++            HAS_REAL_PAGE_TABLE: tl.constexpr,
++            HAS_PAGED_MQA_CTX_LENS: tl.constexpr,
++            HAS_PAGE_TABLE_1: tl.constexpr,
++            HAS_V2P: tl.constexpr,
++            BLOCK_BS: tl.constexpr,
++            BLOCK_EXPANDED: tl.constexpr,
++            BLOCK_N: tl.constexpr,
++        ):
++            pid = tl.program_id(0)
++            expanded_size: tl.constexpr = bs * next_n
+ 
+-        if HAS_PAGED_MQA_CTX_LENS:
+-            tl.store(
+-                paged_mqa_ctx_lens_2d
+-                + req_row * paged_mqa_ctx_lens_stride_0
+-                + draft_off * paged_mqa_ctx_lens_stride_1,
+-                base_seq + next_n,
+-                mask=mask_e,
+-            )
+-        return
++            if pid == 0:
++                offs_b = tl.arange(0, BLOCK_BS)
++                mask_b = offs_b < bs
++                seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
++                cache_seq = seq.to(tl.int32) + next_n
++                cu = tl.cumsum(cache_seq, 0)
++
++                tl.store(cache_seqlens + offs_b, cache_seq, mask=mask_b)
++                tl.store(cu_seqlens_k, tl.full((), 0, tl.int32))
++                tl.store(cu_seqlens_k + 1 + offs_b, cu, mask=mask_b)
++
++                offs_e = tl.arange(0, BLOCK_EXPANDED)
++                mask_e = offs_e < expanded_size
++                req_row = offs_e // next_n
++                draft_off = offs_e - req_row * next_n
++                base_seq = tl.load(
++                    seq_lens + req_row * seq_lens_stride,
++                    mask=mask_e,
++                    other=0,
++                ).to(tl.int32)
++                expanded_seq = base_seq + draft_off + 1
++                expanded_seq = tl.where(mask_e, expanded_seq, 0)
++                dsa_seq = tl.minimum(expanded_seq, dsa_index_topk)
++                dsa_cu = tl.cumsum(dsa_seq, 0)
++
++                tl.store(seqlens_expanded + offs_e, expanded_seq, mask=mask_e)
++                tl.store(dsa_cache_seqlens + offs_e, dsa_seq, mask=mask_e)
++                tl.store(dsa_cu_seqlens_k, tl.full((), 0, tl.int32))
++                tl.store(dsa_cu_seqlens_k + 1 + offs_e, dsa_cu, mask=mask_e)
++
++                if HAS_PAGED_MQA_CTX_LENS:
++                    tl.store(
++                        paged_mqa_ctx_lens_2d
++                        + req_row * paged_mqa_ctx_lens_stride_0
++                        + draft_off * paged_mqa_ctx_lens_stride_1,
++                        base_seq + next_n,
++                        mask=mask_e,
++                    )
++                return
+ 
+-    # A bounded number of programs per row walks only its live KV prefix.
+-    # Launching one program per max-context block otherwise costs millions of
+-    # empty CTAs for short requests in a long-context server. max_splits grows
+-    # when there are few rows, so a small batch of long requests keeps the grid busy.
+-    num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
+-    page_pid = pid - 1
+-    out_row = page_pid // num_col_blocks
+-    col_block = page_pid - out_row * num_col_blocks
+-    req_row = out_row // next_n
+-    req_idx = tl.load(
+-        req_pool_indices + req_row * req_pool_indices_stride,
+-        mask=out_row < expanded_size,
+-        other=0,
++            # A bounded number of programs per row walks only its live KV prefix.
++            # Launching one program per max-context block otherwise costs millions of
++            # empty CTAs for short requests in a long-context server. max_splits grows
++            # when there are few rows, so a small batch of long requests keeps the grid busy.
++            num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
++            page_pid = pid - 1
++            out_row = page_pid // num_col_blocks
++            col_block = page_pid - out_row * num_col_blocks
++            req_row = out_row // next_n
++            req_idx = tl.load(
++                req_pool_indices + req_row * req_pool_indices_stride,
++                mask=out_row < expanded_size,
++                other=0,
++            )
++            # Skip column blocks past the request's kv length (seq_len + next_n): no
++            # consumer reads there (attention and the indexer stay within cache_seqlens).
++            # Loaded after req_idx so the two scalar loads pipeline (no added latency
++            # when live).
++            kv_len = (
++                tl.load(
++                    seq_lens + req_row * seq_lens_stride,
++                    mask=out_row < expanded_size,
++                    other=0,
++                ).to(tl.int32)
++                + next_n
++            )
++            for start in range(
++                col_block * BLOCK_N, tl.minimum(kv_len, max_seqlen_k), num_col_blocks * BLOCK_N
++            ):
++                offs_n = start + tl.arange(0, BLOCK_N)
++                mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
++                vals = tl.load(
++                    req_to_token
++                    + req_idx * req_to_token_stride_0
++                    + offs_n * req_to_token_stride_1,
++                    mask=mask,
++                    other=0,
++                ).to(tl.int32)
++                if HAS_V2P:
++                    vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
++                if HAS_PAGE_TABLE_1:
++                    tl.store(
++                        page_table_1
++                        + out_row.to(tl.int64) * page_table_stride_0
++                        + offs_n * page_table_stride_1,
++                        vals,
++                        mask=mask,
++                    )
++
++                if HAS_REAL_PAGE_TABLE:
++                    real_mask = mask & ((offs_n % physical_page_size) == 0)
++                    real_cols = offs_n // physical_page_size
++                    tl.store(
++                        real_page_table
++                        + out_row.to(tl.int64) * real_page_table_stride_0
++                        + real_cols * real_page_table_stride_1,
++                        vals // physical_page_size,
++                        mask=real_mask,
++                    )
++    else:
++        @triton.jit(
++            do_not_specialize=[
++                "page_table_stride_0",
++                "real_page_table_stride_0",
++                "max_seqlen_k",
++            ]
++        )
++        def _fused_dsa_target_verify_metadata_kernel(
++            seq_lens,
++            req_pool_indices,
++            req_to_token,
++            cache_seqlens,
++            cu_seqlens_k,
++            page_table_1,
++            seqlens_expanded,
++            dsa_cache_seqlens,
++            dsa_cu_seqlens_k,
++            real_page_table,
++            paged_mqa_ctx_lens_2d,
++            v2p,
++            num_v_pages,
++            seq_lens_stride: tl.constexpr,
++            req_pool_indices_stride: tl.constexpr,
++            req_to_token_stride_0: tl.constexpr,
++            req_to_token_stride_1: tl.constexpr,
++            page_table_stride_0,
++            page_table_stride_1: tl.constexpr,
++            real_page_table_stride_0,
++            real_page_table_stride_1: tl.constexpr,
++            paged_mqa_ctx_lens_stride_0: tl.constexpr,
++            paged_mqa_ctx_lens_stride_1: tl.constexpr,
++            bs: tl.constexpr,
++            max_seqlen_k,
++            max_splits,
++            dsa_index_topk: tl.constexpr,
++            physical_page_size: tl.constexpr,
++            next_n: tl.constexpr,
++            HAS_REAL_PAGE_TABLE: tl.constexpr,
++            HAS_PAGED_MQA_CTX_LENS: tl.constexpr,
++            HAS_PAGE_TABLE_1: tl.constexpr,
++            HAS_V2P: tl.constexpr,
++            BLOCK_BS: tl.constexpr,
++            BLOCK_EXPANDED: tl.constexpr,
++            BLOCK_N: tl.constexpr,
++        ):
++            pid = tl.program_id(0)
++            expanded_size: tl.constexpr = bs * next_n
++
++            if pid == 0:
++                offs_b = tl.arange(0, BLOCK_BS)
++                mask_b = offs_b < bs
++                seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
++                cache_seq = seq.to(tl.int32) + next_n
++                cu = tl.cumsum(cache_seq, 0)
++
++                tl.store(cache_seqlens + offs_b, cache_seq, mask=mask_b)
++                tl.store(cu_seqlens_k, tl.full((), 0, tl.int32))
++                tl.store(cu_seqlens_k + 1 + offs_b, cu, mask=mask_b)
++
++                offs_e = tl.arange(0, BLOCK_EXPANDED)
++                mask_e = offs_e < expanded_size
++                req_row = offs_e // next_n
++                draft_off = offs_e - req_row * next_n
++                base_seq = tl.load(
++                    seq_lens + req_row * seq_lens_stride,
++                    mask=mask_e,
++                    other=0,
++                ).to(tl.int32)
++                expanded_seq = base_seq + draft_off + 1
++                expanded_seq = tl.where(mask_e, expanded_seq, 0)
++                dsa_seq = tl.minimum(expanded_seq, dsa_index_topk)
++                dsa_cu = tl.cumsum(dsa_seq, 0)
++
++                tl.store(seqlens_expanded + offs_e, expanded_seq, mask=mask_e)
++                tl.store(dsa_cache_seqlens + offs_e, dsa_seq, mask=mask_e)
++                tl.store(dsa_cu_seqlens_k, tl.full((), 0, tl.int32))
++                tl.store(dsa_cu_seqlens_k + 1 + offs_e, dsa_cu, mask=mask_e)
++
++                if HAS_PAGED_MQA_CTX_LENS:
++                    tl.store(
++                        paged_mqa_ctx_lens_2d
++                        + req_row * paged_mqa_ctx_lens_stride_0
++                        + draft_off * paged_mqa_ctx_lens_stride_1,
++                        base_seq + next_n,
++                        mask=mask_e,
++                    )
++                return
++
++            if not HAS_PAGE_TABLE_1:
++                # A column now represents one indexer page. Reuse its slot across
++                # the verification lanes for the request.
++                page_width = tl.cdiv(max_seqlen_k, physical_page_size)
++                column_blocks = tl.minimum(tl.cdiv(page_width, BLOCK_N), max_splits)
++                req_row = (pid - 1) // column_blocks
++                block = (pid - 1) % column_blocks
++                req_idx = tl.load(req_pool_indices + req_row * req_pool_indices_stride)
++                seq_len = tl.load(seq_lens + req_row * seq_lens_stride).to(tl.int32)
++                live_pages = tl.cdiv(tl.minimum(seq_len + next_n, max_seqlen_k), physical_page_size)
++                for start in range(block * BLOCK_N, live_pages, column_blocks * BLOCK_N):
++                    pages = start + tl.arange(0, BLOCK_N)
++                    mask = pages < live_pages
++                    slots = tl.load(
++                        req_to_token
++                        + req_idx * req_to_token_stride_0
++                        + pages * physical_page_size * req_to_token_stride_1,
++                        mask=mask,
++                        other=0,
++                    ).to(tl.int32)
++                    if HAS_V2P:
++                        slots = _physical_token_ids(slots, v2p, num_v_pages, physical_page_size)
++                    physical_pages = slots // physical_page_size
++                    for lane in tl.static_range(next_n):
++                        row = req_row * next_n + lane
++                        tl.store(
++                            real_page_table
++                            + row.to(tl.int64) * real_page_table_stride_0
++                            + pages * real_page_table_stride_1,
++                            physical_pages,
++                            mask=mask,
++                        )
++                return
++
++            # A bounded number of programs per row walks only its live KV prefix.
++            # Launching one program per max-context block otherwise costs millions of
++            # empty CTAs for short requests in a long-context server. max_splits grows
++            # when there are few rows, so a small batch of long requests keeps the grid busy.
++            num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
++            page_pid = pid - 1
++            out_row = page_pid // num_col_blocks
++            col_block = page_pid - out_row * num_col_blocks
++            req_row = out_row // next_n
++            req_idx = tl.load(
++                req_pool_indices + req_row * req_pool_indices_stride,
++                mask=out_row < expanded_size,
++                other=0,
++            )
++            # Skip column blocks past the request's kv length (seq_len + next_n): no
++            # consumer reads there (attention and the indexer stay within cache_seqlens).
++            # Loaded after req_idx so the two scalar loads pipeline (no added latency
++            # when live).
++            kv_len = (
++                tl.load(
++                    seq_lens + req_row * seq_lens_stride,
++                    mask=out_row < expanded_size,
++                    other=0,
++                ).to(tl.int32)
++                + next_n
++            )
++            for start in range(
++                col_block * BLOCK_N, tl.minimum(kv_len, max_seqlen_k), num_col_blocks * BLOCK_N
++            ):
++                offs_n = start + tl.arange(0, BLOCK_N)
++                mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
++                vals = tl.load(
++                    req_to_token
++                    + req_idx * req_to_token_stride_0
++                    + offs_n * req_to_token_stride_1,
++                    mask=mask,
++                    other=0,
++                ).to(tl.int32)
++                if HAS_V2P:
++                    vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
++                if HAS_PAGE_TABLE_1:
++                    tl.store(
++                        page_table_1
++                        + out_row.to(tl.int64) * page_table_stride_0
++                        + offs_n * page_table_stride_1,
++                        vals,
++                        mask=mask,
++                    )
++
++                if HAS_REAL_PAGE_TABLE:
++                    real_mask = mask & ((offs_n % physical_page_size) == 0)
++                    real_cols = offs_n // physical_page_size
++                    tl.store(
++                        real_page_table
++                        + out_row.to(tl.int64) * real_page_table_stride_0
++                        + real_cols * real_page_table_stride_1,
++                        vals // physical_page_size,
++                        mask=real_mask,
++                    )
++else:
++    @triton.jit(
++        do_not_specialize=[
++            "page_table_stride_0",
++            "real_page_table_stride_0",
++            "max_seqlen_k",
++        ]
+     )
+-    # Skip column blocks past the request's kv length (seq_len + next_n): no
+-    # consumer reads there (attention and the indexer stay within cache_seqlens).
+-    # Loaded after req_idx so the two scalar loads pipeline (no added latency
+-    # when live).
+-    kv_len = (
+-        tl.load(
+-            seq_lens + req_row * seq_lens_stride,
++    def _fused_dsa_target_verify_metadata_kernel(
++        seq_lens,
++        req_pool_indices,
++        req_to_token,
++        cache_seqlens,
++        cu_seqlens_k,
++        page_table_1,
++        seqlens_expanded,
++        dsa_cache_seqlens,
++        dsa_cu_seqlens_k,
++        real_page_table,
++        paged_mqa_ctx_lens_2d,
++        v2p,
++        num_v_pages,
++        seq_lens_stride: tl.constexpr,
++        req_pool_indices_stride: tl.constexpr,
++        req_to_token_stride_0: tl.constexpr,
++        req_to_token_stride_1: tl.constexpr,
++        page_table_stride_0,
++        page_table_stride_1: tl.constexpr,
++        real_page_table_stride_0,
++        real_page_table_stride_1: tl.constexpr,
++        paged_mqa_ctx_lens_stride_0: tl.constexpr,
++        paged_mqa_ctx_lens_stride_1: tl.constexpr,
++        bs: tl.constexpr,
++        max_seqlen_k,
++        max_splits,
++        dsa_index_topk: tl.constexpr,
++        physical_page_size: tl.constexpr,
++        next_n: tl.constexpr,
++        HAS_REAL_PAGE_TABLE: tl.constexpr,
++        HAS_PAGED_MQA_CTX_LENS: tl.constexpr,
++        HAS_PAGE_TABLE_1: tl.constexpr,
++        HAS_V2P: tl.constexpr,
++        BLOCK_BS: tl.constexpr,
++        BLOCK_EXPANDED: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++    ):
++        pid = tl.program_id(0)
++        expanded_size: tl.constexpr = bs * next_n
++
++        if pid == 0:
++            offs_b = tl.arange(0, BLOCK_BS)
++            mask_b = offs_b < bs
++            seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
++            cache_seq = seq.to(tl.int32) + next_n
++            cu = tl.cumsum(cache_seq, 0)
++
++            tl.store(cache_seqlens + offs_b, cache_seq, mask=mask_b)
++            tl.store(cu_seqlens_k, tl.full((), 0, tl.int32))
++            tl.store(cu_seqlens_k + 1 + offs_b, cu, mask=mask_b)
++
++            offs_e = tl.arange(0, BLOCK_EXPANDED)
++            mask_e = offs_e < expanded_size
++            req_row = offs_e // next_n
++            draft_off = offs_e - req_row * next_n
++            base_seq = tl.load(
++                seq_lens + req_row * seq_lens_stride,
++                mask=mask_e,
++                other=0,
++            ).to(tl.int32)
++            expanded_seq = base_seq + draft_off + 1
++            expanded_seq = tl.where(mask_e, expanded_seq, 0)
++            dsa_seq = tl.minimum(expanded_seq, dsa_index_topk)
++            dsa_cu = tl.cumsum(dsa_seq, 0)
++
++            tl.store(seqlens_expanded + offs_e, expanded_seq, mask=mask_e)
++            tl.store(dsa_cache_seqlens + offs_e, dsa_seq, mask=mask_e)
++            tl.store(dsa_cu_seqlens_k, tl.full((), 0, tl.int32))
++            tl.store(dsa_cu_seqlens_k + 1 + offs_e, dsa_cu, mask=mask_e)
++
++            if HAS_PAGED_MQA_CTX_LENS:
++                tl.store(
++                    paged_mqa_ctx_lens_2d
++                    + req_row * paged_mqa_ctx_lens_stride_0
++                    + draft_off * paged_mqa_ctx_lens_stride_1,
++                    base_seq + next_n,
++                    mask=mask_e,
++                )
++            return
++
++        # A bounded number of programs per row walks only its live KV prefix.
++        # Launching one program per max-context block otherwise costs millions of
++        # empty CTAs for short requests in a long-context server. max_splits grows
++        # when there are few rows, so a small batch of long requests keeps the grid busy.
++        num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
++        page_pid = pid - 1
++        out_row = page_pid // num_col_blocks
++        col_block = page_pid - out_row * num_col_blocks
++        req_row = out_row // next_n
++        req_idx = tl.load(
++            req_pool_indices + req_row * req_pool_indices_stride,
+             mask=out_row < expanded_size,
+             other=0,
+-        ).to(tl.int32)
+-        + next_n
+-    )
+-    for start in range(
+-        col_block * BLOCK_N, tl.minimum(kv_len, max_seqlen_k), num_col_blocks * BLOCK_N
+-    ):
+-        offs_n = start + tl.arange(0, BLOCK_N)
+-        mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
+-        vals = tl.load(
+-            req_to_token
+-            + req_idx * req_to_token_stride_0
+-            + offs_n * req_to_token_stride_1,
+-            mask=mask,
+-            other=0,
+-        ).to(tl.int32)
+-        if HAS_V2P:
+-            vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
+-        if HAS_PAGE_TABLE_1:
+-            tl.store(
+-                page_table_1
+-                + out_row.to(tl.int64) * page_table_stride_0
+-                + offs_n * page_table_stride_1,
+-                vals,
+-                mask=mask,
+-            )
++        )
++        # Skip column blocks past the request's kv length (seq_len + next_n): no
++        # consumer reads there (attention and the indexer stay within cache_seqlens).
++        # Loaded after req_idx so the two scalar loads pipeline (no added latency
++        # when live).
++        kv_len = (
++            tl.load(
++                seq_lens + req_row * seq_lens_stride,
++                mask=out_row < expanded_size,
++                other=0,
++            ).to(tl.int32)
++            + next_n
++        )
++        for start in range(
++            col_block * BLOCK_N, tl.minimum(kv_len, max_seqlen_k), num_col_blocks * BLOCK_N
++        ):
++            offs_n = start + tl.arange(0, BLOCK_N)
++            mask = (out_row < expanded_size) & (offs_n < max_seqlen_k)
++            vals = tl.load(
++                req_to_token
++                + req_idx * req_to_token_stride_0
++                + offs_n * req_to_token_stride_1,
++                mask=mask,
++                other=0,
++            ).to(tl.int32)
++            if HAS_V2P:
++                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
++            if HAS_PAGE_TABLE_1:
++                tl.store(
++                    page_table_1
++                    + out_row.to(tl.int64) * page_table_stride_0
++                    + offs_n * page_table_stride_1,
++                    vals,
++                    mask=mask,
++                )
+ 
+-        if HAS_REAL_PAGE_TABLE:
+-            real_mask = mask & ((offs_n % physical_page_size) == 0)
+-            real_cols = offs_n // physical_page_size
+-            tl.store(
+-                real_page_table
+-                + out_row.to(tl.int64) * real_page_table_stride_0
+-                + real_cols * real_page_table_stride_1,
+-                vals // physical_page_size,
+-                mask=real_mask,
+-            )
++            if HAS_REAL_PAGE_TABLE:
++                real_mask = mask & ((offs_n % physical_page_size) == 0)
++                real_cols = offs_n // physical_page_size
++                tl.store(
++                    real_page_table
++                    + out_row.to(tl.int64) * real_page_table_stride_0
++                    + real_cols * real_page_table_stride_1,
++                    vals // physical_page_size,
++                    mask=real_mask,
++                )
+ 
+ 
+ def fused_dsa_target_verify_metadata(
+@@ -450,11 +783,32 @@
+     expanded_size = bs * next_n
+     block_bs = triton.next_power_of_2(bs)
+     block_expanded = triton.next_power_of_2(expanded_size)
+-    block_n = 512
+-    # At least 16 programs per row; with few rows, spread about 8192 programs.
+-    max_splits = max(16, triton.cdiv(8192, expanded_size))
+-    num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
+-    grid = (1 + expanded_size * num_col_blocks,)
++    if _mi_hy4:
++        if _mi_prefill:
++            block_n = 512
++            # At least 16 programs per row; with few rows, spread about 8192 programs.
++            max_splits = max(16, triton.cdiv(8192, expanded_size))
++            num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
++            grid = (1 + expanded_size * num_col_blocks,)
++        else:
++            if has_page_table_1:
++                block_n = 512
++                # Keep the legacy schedule when the caller consumes token slots.
++                max_splits = max(16, triton.cdiv(8192, expanded_size))
++                num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
++                grid = (1 + expanded_size * num_col_blocks,)
++            else:
++                block_n = 128
++                max_splits = min(64, max(4, triton.cdiv(512, bs)))
++                page_width = triton.cdiv(max_seqlen_k, physical_page_size)
++                num_col_blocks = min(triton.cdiv(page_width, block_n), max_splits)
++                grid = (1 + bs * num_col_blocks,)
++    else:
++        block_n = 512
++        # At least 16 programs per row; with few rows, spread about 8192 programs.
++        max_splits = max(16, triton.cdiv(8192, expanded_size))
++        num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
++        grid = (1 + expanded_size * num_col_blocks,)
+ 
+     _fused_dsa_target_verify_metadata_kernel[grid](
+         seq_lens,

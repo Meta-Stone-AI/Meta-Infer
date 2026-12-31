@@ -1,0 +1,38 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -6,6 +6,8 @@
+ import torch
+ 
+ from sglang.srt.environ import envs
++from sglang.srt.layers.attention.glm53_prefill import TOPK_PAGE_VIEW, singleton_page_table_view
++from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+ from sglang.srt.runtime_context import get_exec, get_spec
+ from sglang.srt.utils import is_hip
+ 
+@@ -196,11 +198,21 @@
+             )
+ 
+             if topk_transform_method == TopkTransformMethod.PAGED:
+-                page_table_size_1 = (
+-                    attn_metadata.page_table_1[batch_idx_list]
+-                    if batch_idx_list is not None
+-                    else attn_metadata.page_table_1
+-                )
++                page_table_size_1 = None
++                if TOPK_PAGE_VIEW:
++                    page_table_size_1 = singleton_page_table_view(
++                        attn_metadata.page_table_1, batch_idx_list,
++                        plan=getattr(attn_metadata, "glm53_indexer_plan", None),
++                        eligible=(logits.is_cuda and not get_is_capture_mode()
++                                  and not torch.cuda.is_current_stream_capturing()
++                                  and torch.cuda.get_device_capability(logits.device) == (12, 0)),
++                    )
++                if page_table_size_1 is None:
++                    page_table_size_1 = (
++                        attn_metadata.page_table_1[batch_idx_list]
++                        if batch_idx_list is not None
++                        else attn_metadata.page_table_1
++                    )
+                 return fast_topk_transform_fused(
+                     score=logits,
+                     lengths=lengths,

@@ -1,0 +1,28 @@
+--- a/srt/arg_groups/overrides.py
++++ b/srt/arg_groups/overrides.py
+@@ -543,7 +543,16 @@
+ 
+     kv_cache_dtype = view.kv_cache_dtype
+     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
+-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
++    import os
++    hy4_packed = (
++        os.getenv("METAINFER_HY41_FLASH_SM120_PREFILL") == "1"
++        and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
++        and torch.cuda.get_device_capability() == (12, 0)
++        and kv_cache_dtype == "fp8_e4m3"
++        and view.dsa_prefill_backend in (None, "flashmla_sparse")
++        and view.dsa_decode_backend in (None, "flashmla_sparse")
++    )
++    if has_attention_sinks and not hy4_packed and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+         raise ValueError(
+             "Learnable DSA attention sinks require a bfloat16 KV cache; "
+             f"got kv_cache_dtype={kv_cache_dtype}."
+@@ -887,6 +896,7 @@
+         "Glm5NextForConditionalGeneration",
+         "HYV4ForCausalLM",
+         "HYV4ForCausalLMNextN",
++        "HYV4FlashForConditionalGeneration",
+         "LongcatFlashForCausalLM",
+         "LongcatFlashForCausalLMNextN",
+         "Dots3NoteForCausalLM",

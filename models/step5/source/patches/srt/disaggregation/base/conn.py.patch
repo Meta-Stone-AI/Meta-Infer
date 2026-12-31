@@ -1,0 +1,11 @@
+--- a/srt/disaggregation/base/conn.py
++++ b/srt/disaggregation/base/conn.py
+@@ -15,6 +15,8 @@
+ 
+ 
+ class StateType(str, enum.Enum):
++    STEP5_COMPRESSED_INDEX_KEY = "step5_compressed_index_key"
++    STEP5_DSA_TAIL = "step5_dsa_tail"
+     MAMBA = "mamba"
+     QSA_PENDING = "qsa_pending"
+     QSA_COMPRESSED = "qsa_compressed"

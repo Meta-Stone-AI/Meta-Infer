@@ -1,0 +1,20 @@
+--- a/flashinfer/data/csrc/sparse_mla_sm120/attention_binding.cu
++++ b/flashinfer/data/csrc/sparse_mla_sm120/attention_binding.cu
+@@ -293,7 +293,7 @@
+       << " model_type=" << model_type;
+ 
+   const PagedKVLayout kv_layout =
+-      parse_paged_kv_layout(kv_cache, bytes_per_token(mt), /*inline_scale=*/true, "kv_cache");
++      parse_paged_kv_layout(kv_cache, glm_packed_bytes(kv_cache, mt), /*inline_scale=*/true, "kv_cache");
+ 
+   const int* topk_len_ptr =
+       topk_length.has_value() ? static_cast<const int*>(topk_length.value().data_ptr()) : nullptr;
+@@ -388,7 +388,7 @@
+       << "execution plan tensor metadata mismatch";
+   const auto mt = static_cast<ModelType>(m.model);
+   TVM_FFI_ICHECK_EQ(q.size(2), format.query_dim) << "execution plan query width mismatch";
+-  const auto layout = parse_paged_kv_layout(cache, bytes_per_token(mt), inline_scale, "kv_cache");
++  const auto layout = parse_paged_kv_layout(cache, glm_packed_bytes(cache, mt), inline_scale, "kv_cache");
+   TVM_FFI_ICHECK(layout.page_block_size == m.page_size &&
+                  layout.stride_kv_block == m.page_stride_bytes &&
+                  layout.stride_kv_row == size_t(m.row_stride_bytes))

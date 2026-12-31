@@ -1,0 +1,25 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/layers/attention/dsa_backend.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/layers/attention/dsa_backend.py
+@@ -2817,7 +2817,10 @@
+             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
+ 
+         if q_rope is not None:
+-            q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
++            q_nope = (
++                q if getattr(q, "_hy4_packed_query", None) is not None
++                else q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
++            )
+             q_rope = q_rope.view(
+                 q_nope.shape[0],
+                 layer.tp_q_head_num,
+@@ -4339,7 +4342,9 @@
+             _sparse_mla_sm120_paged_attention,
+         )
+ 
+-        q = concat_mla_absorb_q_general(q_nope, q_rope)
++        from sglang.srt.models.hy4_alignment_extra import reuse_direct_q
++        packed = reuse_direct_q(q_nope, q_rope)
++        q = packed if packed is not None else concat_mla_absorb_q_general(q_nope, q_rope)
+         num_rows, num_heads, _ = q.shape
+         if num_heads < 16:
+             q = torch.nn.functional.pad(q, (0, 0, 0, 16 - num_heads))

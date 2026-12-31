@@ -1,0 +1,20 @@
+--- a/srt/hf_transformers/common.py
++++ b/srt/hf_transformers/common.py
+@@ -47,6 +47,8 @@
+     Glm5NextTextConfig,
+     GraniteMoeHybridConfig,
+     HYV4Config,
++    HYV4FlashConfig,
++    HYV4FlashTextConfig,
+     InklingAudioConfig,
+     InklingMMConfig,
+     InklingModelConfig,
+@@ -156,6 +158,8 @@
+         GigaChat35Config,
+         GraniteMoeHybridConfig,
+         HYV4Config,
++        HYV4FlashConfig,
++        HYV4FlashTextConfig,
+         DotsVLMConfig,
+         DotsOCRConfig,
+         Dots3Config,

@@ -1,0 +1,206 @@
+--- a/sglang/srt/layers/attention/dsa_backend.py
++++ b/sglang/srt/layers/attention/dsa_backend.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import math
+ from dataclasses import dataclass
+ from typing import (
+     TYPE_CHECKING,
+@@ -210,6 +211,9 @@
+     The 128-head kernel is taken only when the local heads exceed 64: the
+     64-head one does half the work, and the two round differently.
+     """
++    if sm_major == 12 and num_heads <= 32:
++        # The SM120 Triton kernel masks native heads and needs no legacy tile.
++        return num_heads
+     return 128 if sm_major >= 10 and num_heads > 64 else 64
+ 
+ 
+@@ -1107,6 +1111,9 @@
+             self.local_num_q_heads * self.attn_dcp_size
+         )
+         self._dcp_page_table_cache = DcpPageTableCache()
++        # The two loop banks have different page tables and cache identities;
++        # never let the prefix Top-K reuse the current window's localization.
++        self._dcp_loop_prefix_page_table_cache = DcpPageTableCache()
+         self.kv_cache_dim = model_runner.token_to_kv_pool.kv_cache_dim
+         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
+         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
+@@ -3827,10 +3834,27 @@
+                     sm_scale=layer.scaling,
+                     v_head_dim=layer.v_head_dim,
+                     ragged=ragged,
++                    topk_indices=shared_topk_indices,
+                 )
+             if not ragged and dsa_loop.is_packed_kv(self, kv_cache):
+-                kv_cache, page_table_1 = dsa_loop.dequant_selected(
+-                    kv_cache, page_table_1
++                if self.attn_dcp_size == 1:
++                    kv_cache, page_table_1 = dsa_loop.dequant_selected(kv_cache, page_table_1)
++            if self.attn_dcp_size > 1 and not dcp_gathered:
++                if ragged or dsa_impl != "flashmla_sparse" or attn_sink is not None:
++                    raise NotImplementedError(
++                        "GLM LoopLM DCP4 requires PAGED flashmla_sparse "
++                        "extend/verify rows without attention sinks"
++                    )
++                return self._forward_flashmla_sparse_dcp(
++                    q_all=q_all,
++                    q_nope=q_nope,
++                    q_rope=q_rope,
++                    kv_cache=kv_cache,
++                    page_table_1=page_table_1,
++                    layer=layer,
++                    metadata=metadata,
++                    topk_indices=shared_topk_indices,
++                    query_assembled=query_assembled,
+                 )
+             if dsa_impl == "triton_sparse_mla":
+                 if q_all is None:
+@@ -4093,6 +4117,10 @@
+             )
+ 
+         if dsa_impl == "flashmla_sparse":
++            if self.attn_dcp_size > 1 and (attn_sink is not None or self.dsa_shards_index_k):
++                raise NotImplementedError(
++                    "GLM LoopLM DCP4 flashmla_sparse does not cover attention sinks or sharded index-K"
++                )
+             if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
+                 return self._forward_triton_sink_decode(
+                     q_nope=q_nope,
+@@ -4134,10 +4162,22 @@
+                     prefix_slots=page_table_1,
+                     sm_scale=layer.scaling,
+                     v_head_dim=layer.v_head_dim,
++                    topk_indices=shared_topk_indices,
+                 )
+             if dsa_loop.is_packed_kv(self, kv_cache):
+-                kv_cache, page_table_1 = dsa_loop.dequant_selected(
+-                    kv_cache, page_table_1
++                if self.attn_dcp_size == 1:
++                    kv_cache, page_table_1 = dsa_loop.dequant_selected(kv_cache, page_table_1)
++            if self.attn_dcp_size > 1:
++                return self._forward_flashmla_sparse_dcp(
++                    q_all=q_all,
++                    q_nope=q_nope,
++                    q_rope=q_rope,
++                    kv_cache=kv_cache,
++                    page_table_1=page_table_1,
++                    layer=layer,
++                    metadata=metadata,
++                    topk_indices=shared_topk_indices,
++                    query_assembled=query_assembled,
+                 )
+             out = self._forward_flashmla_sparse(
+                 q_all=q_all,
+@@ -4350,6 +4390,63 @@
+             return 64
+         return 128 if device_sm_major >= 10 else 64
+ 
++    @staticmethod
++    def _mask_empty_dcp_partial(
++        out: torch.Tensor, lse: torch.Tensor, owned_counts: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """Mask [rows,heads,dim] output and [rows,heads] LSE by [rows] counts."""
++        nonempty = owned_counts > 0
++        out = torch.where(nonempty[:, None, None], out, 0)
++        lse = torch.where(nonempty[:, None], lse, -torch.inf)
++        return out, lse
++
++    def _forward_flashmla_sparse_dcp(
++        self,
++        *,
++        q_all: Optional[torch.Tensor],
++        q_nope: torch.Tensor,
++        q_rope: Optional[torch.Tensor],
++        kv_cache: torch.Tensor,
++        page_table_1: torch.Tensor,
++        layer: RadixAttention,
++        metadata: DSAMetadata,
++        topk_indices: Optional[torch.Tensor],
++        query_assembled: bool,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """One owned sparse partial for PAGED extend/verify or ordinary decode."""
++        rows = page_table_1.shape[0]
++        valid_lengths = metadata.dsa_cache_seqlens_int32[:rows] > 0
++        local_page_table, owned_counts = localize_dcp_page_table(
++            self._dcp_page_table_cache,
++            metadata=metadata,
++            layer_id=layer.layer_id,
++            topk_indices=topk_indices,
++            page_table=torch.where(valid_lengths.reshape(-1, 1), page_table_1, -1).contiguous(),
++            dcp_size=self.attn_dcp_size,
++            dcp_rank=self.attn_dcp_rank,
++        )
++        # Do not dequantize widened global slots on the DCP-local pool.
++        if dsa_loop.is_packed_kv(self, kv_cache):
++            kv_cache, local_page_table = dsa_loop.dequant_selected(kv_cache, local_page_table)
++        out, lse = self._forward_flashmla_sparse(
++            q_all=q_all,
++            kv_cache=kv_cache,
++            page_table_1=local_page_table,
++            sm_scale=layer.scaling,
++            v_head_dim=layer.v_head_dim,
++            topk_length=owned_counts,
++            q_parts=(q_nope, q_rope) if q_all is None else None,
++            return_lse=True,
++        )
++        out, lse = self._mask_empty_dcp_partial(out, lse, owned_counts)
++        if self.device_sm_major == 12 and kv_cache.dtype == torch.bfloat16:
++            # SM120 Triton reports natural-log LSE; replicated DSA DCP
++            # reduction retains its established base-2 contract.
++            lse = lse * math.log2(math.e)
++        if query_assembled:
++            return out[:, : layer.tp_q_head_num], lse[:, : layer.tp_q_head_num]
++        return out, lse
++
+     def _forward_flashmla_sparse(
+         self,
+         q_all: torch.Tensor,
+@@ -4454,7 +4551,32 @@
+             # width of valid indices; don't scan past it.
+             topk_length = topk_length.clamp(max=page_table_1.shape[-1])
+ 
+-        if use_small_heads:
++        use_sm120_triton = (
++            _is_cuda
++            and self.device_sm_major == 12
++            and kv_cache.dtype == torch.bfloat16
++            and q_dtype == torch.bfloat16
++        )
++        if use_sm120_triton:
++            from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
++                sparse_mla_prefill,
++            )
++
++            result = sparse_mla_prefill(
++                q_input,
++                kv_cache,
++                indices_input,
++                sm_scale,
++                d_v=v_head_dim,
++                topk_length=topk_length,
++                union=0,
++                return_lse=return_lse,
++            )
++            if return_lse:
++                o, lse = result
++            else:
++                o, lse = result, None
++        elif use_small_heads:
+             o, _, _ = self._call_flash_mla_sparse_fwd_small_heads(
+                 q_input,
+                 kv_cache,
+@@ -6630,7 +6752,10 @@
+     def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
+         return (
+             get_platform().is_cuda
+-            and self.device_capability == (9, 0)
++            and (
++                self.device_capability == (9, 0)
++                or (self.device_sm_major == 12 and self.dsa_kv_cache_store_fp8)
++            )
+             and can_dsa_prefill_cp_interleave(forward_batch)
+         )
+ 

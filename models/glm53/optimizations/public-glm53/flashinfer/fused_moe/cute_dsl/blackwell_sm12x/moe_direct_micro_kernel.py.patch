@@ -1,0 +1,12 @@
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_direct_micro_kernel.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_direct_micro_kernel.py
+@@ -4559,6 +4559,9 @@
+                                 up_red = limit
+                             if up_red < neg_limit:
+                                 up_red = neg_limit
++                        if cutlass.const_expr(self.activation == "silu"):
++                            gate_red = Float32(BFloat16(gate_red))
++                            up_red = Float32(BFloat16(up_red))
+                         sigmoid_arg = gate_red
+                         up_term = up_red
+                         if cutlass.const_expr(self.is_swigluoai):

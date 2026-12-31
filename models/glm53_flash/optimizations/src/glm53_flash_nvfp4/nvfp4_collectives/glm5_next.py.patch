@@ -1,0 +1,54 @@
+--- a/glm5_next.py
++++ b/glm5_next.py
+@@ -1078,13 +1078,45 @@
+         else:
+             _mlp_ctx = nullcontext()
+ 
++        fuse = False
++        if (
++            not torch.compiler.is_compiling()
++            and isinstance(self.mlp, Glm5NextMoE)
++            and forward_batch.forward_mode.is_context_parallel_extend()
++            and hidden_states.shape[0] >= 512
++            and forward_batch.attn_cp_metadata is not None
++            and not self.mlp._shared_expert_tp1
++            and not self.mlp.reduce_results
++            and not self.mlp._enable_a2a_moe
++        ):
++            from sglang.srt.layers.layer_boundary import ops as wire
++
++            fuse = (
++                self.mlp.experts.quant_method.__class__.__name__ == "ModelOptNvFp4FusedMoEMethod"
++                and wire.get_parallel().attn_cp_size == 4
++                and wire._nvfp4_defer_add(hidden_states)
++            )
++        token=None
+         with _mlp_ctx:
+-            hidden_states = self.mlp(
+-                hidden_states,
+-                forward_batch,
+-                gemm_output_zero_allocator,
+-            )
+-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
++            if fuse:
++                pair=self.mlp(hidden_states,forward_batch,gemm_output_zero_allocator,return_moe_output=True)
++                if (isinstance(pair.routed,torch.Tensor) and pair.shared is not None
++                    and not pair.shared_is_replicated and pair.routed.shape==pair.shared.shape==hidden_states.shape
++                    and pair.shared.is_contiguous() and pair.routed.is_contiguous()
++                    and pair.shared.dtype==pair.routed.dtype==torch.bfloat16):
++                    hidden_states=pair.routed
++                    pending=[pair.routed,pair.shared]
++                    token=wire._nvfp4_pair_state.set(pending)
++                else:
++                    hidden_states=pair.get_merged()
++            else:
++                hidden_states=self.mlp(hidden_states,forward_batch,gemm_output_zero_allocator)
++        try:
++            hidden_states=self.ffn_boundary.finish(hidden_states,forward_batch)
++            if token is not None and pending:
++                raise RuntimeError('deferred shared output was not packed by CP4 ReduceScatter')
++        finally:
++            if token is not None:wire._nvfp4_pair_state.reset(token)
+ 
+         return (hidden_states, topk_indices)
+ 

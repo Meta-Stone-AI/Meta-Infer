@@ -1,0 +1,54 @@
+--- a/srt/speculative/base_spec_worker.py
++++ b/srt/speculative/base_spec_worker.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from abc import ABC, abstractmethod
+ from dataclasses import dataclass
+@@ -206,18 +207,33 @@
+             return []
+         return [("draft", runner) for runner in self.draft_worker.draft_runners]
+ 
+-    def _draft_model_runners(self) -> tuple[ModelRunner, ...]:
+-        spec_algorithm = self.target_worker.model_runner.spec_algorithm
+-        draft_worker = self.draft_worker
+-        if (
+-            draft_worker is None
+-            or spec_algorithm.is_ngram()
+-            or spec_algorithm.is_frozen_kv_mtp()
+-        ):
+-            return ()
+-        if spec_algorithm.is_dflash_family():
+-            return (draft_worker.model_runner,)
+-        return tuple(draft_worker.draft_runners)
++    if _mi_hy4:
++        def _draft_model_runners(self) -> tuple[ModelRunner, ...]:
++            spec_algorithm = self.target_worker.model_runner.spec_algorithm
++            draft_worker = self.draft_worker
++            if (
++                draft_worker is None
++                or spec_algorithm.is_ngram()
++                or spec_algorithm.is_frozen_kv_mtp()
++                or spec_algorithm.is_dfly()
++            ):
++                return ()
++            if spec_algorithm.is_dflash_family():
++                return (draft_worker.model_runner,)
++            return tuple(draft_worker.draft_runners)
++    else:
++        def _draft_model_runners(self) -> tuple[ModelRunner, ...]:
++            spec_algorithm = self.target_worker.model_runner.spec_algorithm
++            draft_worker = self.draft_worker
++            if (
++                draft_worker is None
++                or spec_algorithm.is_ngram()
++                or spec_algorithm.is_frozen_kv_mtp()
++            ):
++                return ()
++            if spec_algorithm.is_dflash_family():
++                return (draft_worker.model_runner,)
++            return tuple(draft_worker.draft_runners)
+ 
+     @property
+     def primary_draft_kv_pool(self) -> Optional[object]:

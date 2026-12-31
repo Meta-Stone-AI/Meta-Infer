@@ -1,0 +1,12 @@
+--- a/_api.py
++++ b/_api.py
+@@ -482,6 +482,9 @@
+     extra_fp4: bool = False,
+ ) -> int:
+     bytes_per_token = 288 if extra_fp4 else _bytes_per_token_for_model_type(model_type)
++    if not extra_fp4 and model_type == _MODEL_TYPE_GLM_NSA and kv_cache.ndim >= 3:
++        if kv_cache.shape[-1] == 432:
++            bytes_per_token = 432
+     if kv_cache.ndim == 2:
+         block_bytes = int(kv_cache.shape[1])
+         if block_bytes % bytes_per_token != 0:

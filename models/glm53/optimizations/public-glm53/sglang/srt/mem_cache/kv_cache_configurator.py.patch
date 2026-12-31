@@ -1,0 +1,34 @@
+--- a/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3,6 +3,7 @@
+ import gc
+ import logging
+ import math
++import os
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, Optional
+ 
+@@ -138,7 +139,10 @@
+     if _is_npu and memory_config.enable_hierarchical_cache:
+         return False
+     return (
+-        not memory_config.enable_hisparse
++        (
++            not memory_config.enable_hisparse
++            or os.environ.get("METAINFER_GLM53_ENABLE_HISPARSE_COMPACT_INDEX_K") == "1"
++        )
+         and not is_draft_worker
+         and not memory_config.enable_unified_cache_external_linker
+     )
+@@ -3390,6 +3394,11 @@
+     if not is_dsa_model:
+         return kv_cache_dim
+ 
++    if kv_cache_dtype == torch.uint8 and model_config.hf_config.model_type == "glm_moe_dsa":
++        from sglang.kernels.ops.kvcache.glm_fp4_cache import ROW_BYTES
++
++        return ROW_BYTES
++
+     # TRTLLM uses the raw MLA KV layout. In disaggregated serving only the
+     # backend for the local role determines the local pool layout; the
+     # inactive role may legitimately have a different default backend.

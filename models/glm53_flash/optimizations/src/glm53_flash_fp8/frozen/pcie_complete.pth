@@ -1,0 +1,1 @@
+import sys; sys.path.insert(0, '/opt/meta-infer/glm_flash/sm12x'); import pcie_complete_hook; pcie_complete_hook.install()

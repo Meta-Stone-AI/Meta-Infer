@@ -1,0 +1,16 @@
+--- a/srt/model_executor/model_runner.py
++++ b/srt/model_executor/model_runner.py
+@@ -1580,6 +1580,13 @@
+             if resolved_kv_cache_dtype is not None
+             else get_model().kv_cache_dtype
+         )
++
++        if (
++            self.kv_cache_dtype_str == "nvfp4"
++            and self.model_config.hf_config.model_type == "glm_moe_dsa"
++        ):
++            # Each token is a byte record including scales and BF16 RoPE.
++            self.kv_cache_dtype = torch.uint8
+ 
+     def _get_attention_backend(self, init_new_workspace: bool = False):
+         return get_attention_backend(

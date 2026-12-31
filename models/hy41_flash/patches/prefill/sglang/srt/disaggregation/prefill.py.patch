@@ -1,0 +1,12 @@
+--- a/srt/disaggregation/prefill.py
++++ b/srt/disaggregation/prefill.py
+@@ -1767,7 +1767,8 @@
+         state_types = ()
+         if last_chunk:
+             try:
+-                self.disagg_metadata_buffers.set_buf(req)
++                from sglang.srt.disaggregation.utils import flash_tail_pack
++                flash_tail_pack(self.disagg_metadata_buffers, self.req_to_token_pool, req, transfer_input_len)
+             except CustomizedInfoError as exc:
+                 # customized_info may be unserializable or exceed the transfer buffer.
+                 req.customized_info = None

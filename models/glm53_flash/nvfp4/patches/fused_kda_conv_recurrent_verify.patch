@@ -1,0 +1,27 @@
+--- a/fused_kda_conv_recurrent_verify.py
++++ b/fused_kda_conv_recurrent_verify.py
+@@ -503,6 +503,17 @@
+         and 3 <= B <= 16
+     ):
+         BV = KDA_VERIFY_BLOCK_V_HIP
++    if (
++        cache_ring and mixed_qkv.is_cuda
++        and torch.cuda.get_device_capability(mixed_qkv.device) == (12, 0)
++        and H == HV == 8 and K == V == 128 and T == 4 and 1 <= B <= 64
++    ):
++        BV = 8 if B <= 4 else 16
++        if B not in _reported_sm120_ring_batches:
++            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
++            capture = torch.cuda.is_current_stream_capturing()
++            print(f"[KDA ReplaySSM SM120] rank={rank} batch={B} BV={BV} capture={capture}", flush=True)
++            _reported_sm120_ring_batches.add(B)
+     NV = triton.cdiv(V, BV)
+ 
+     a2 = a.reshape(seq_len, HV * K)
+@@ -637,3 +648,6 @@
+         **pdl_kwargs,
+     )
+     return o.view(1, seq_len, HV, V)
++
++
++_reported_sm120_ring_batches: set[int] = set()

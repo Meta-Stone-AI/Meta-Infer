@@ -1,0 +1,35 @@
+--- a/srt/arg_groups/overrides.py
++++ b/srt/arg_groups/overrides.py
+@@ -536,6 +536,16 @@
+         logger.warning(
+             f"Setting KV cache dtype to {kv_cache_dtype} for DeepSeek DSA on SM{major} device."
+         )
++    if kv_cache_dtype == "nvfp4" and hf_config.model_type == "glm_moe_dsa":
++        if (
++            major != 12 or not get_platform().is_cuda
++            or getattr(hf_config, "kv_lora_rank", None) != 512
++            or getattr(hf_config, "qk_rope_head_dim", None) != 64
++            or getattr(hf_config, "index_topk", None) != 2048
++            or view.enable_hisparse or view.enable_unified_memory
++        ):
++            raise ValueError("GLM DSA packed NVFP4 requires SM120/121 and 512+64 sparse MLA")
++        return {}
+     if kv_cache_dtype == "bf16":
+         kv_cache_dtype = "bfloat16"
+     assert kv_cache_dtype in [
+@@ -661,6 +671,15 @@
+             f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
+         )
+         return declared
++
++    if kv_cache_dtype == "nvfp4" and hf_config.model_type == "glm_moe_dsa":
++        backend = "flashinfer_sparse_mla"
++        if any(
++            value not in (None, backend)
++            for value in (view.dsa_prefill_backend, view.dsa_decode_backend)
++        ):
++            raise ValueError("GLM DSA packed NVFP4 requires both sparse MLA backends")
++        return {"dsa_prefill_backend": backend, "dsa_decode_backend": backend}
+ 
+     if is_glm_sm12_fp8:
+         backend = "flashinfer_sparse_mla"

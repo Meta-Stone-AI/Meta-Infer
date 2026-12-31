@@ -1,0 +1,41 @@
+--- a/sglang/srt/layers/dp_attention.py
++++ b/sglang/srt/layers/dp_attention.py
+@@ -1678,6 +1678,38 @@
+ 
+ 
+ def attn_cp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
++    group = get_parallel().attn_cp_group
++    if (
++        group.world_size == 8
++        and input.ndim == 2
++        and input.shape[1] == 6144
++        and input.dtype == torch.bfloat16
++        and input.is_cuda
++        and input.is_contiguous()
++        and 1536 <= input.shape[0] <= 8192
++        and input.shape[0] == output.shape[0] * 8
++        and not torch.compiler.is_compiling()
++        and not torch.cuda.is_current_stream_capturing()
++        and __import__("os").getenv("METAINFER_GLM54_REDUCE_SCATTER_GROUP_SIZE") in ("32", "64", "128")
++    ):
++        from metainfer_glm54.int8_reduce_scatter import rs
++
++        def scatter(y, x):
++            torch.distributed.all_to_all_single(y, x, group=group.device_group)
++
++        from metainfer_glm54.loop_collectives import maybe_rs
++
++        g = int(__import__("os").getenv("METAINFER_GLM54_REDUCE_SCATTER_GROUP_SIZE"))
++        y = maybe_rs(group, input, g, lambda: rs(input, scatter, g))
++        if getattr(group, "_glm54_rs_checks", 0) < 4:
++            group.reduce_scatter_tensor(output, input)
++            err = float((output.float() - y.float()).norm() / output.float().norm().clamp_min(1e-8))
++            group._glm54_rs_checks = getattr(group, "_glm54_rs_checks", 0) + 1
++            print("GLM54 RS8", group._glm54_rs_checks, "rows", input.shape[0], "rel", err, flush=True)
++            if not err < 0.06:
++                raise RuntimeError("GLM54 large RS8 difference")
++        output.copy_(y)
++        return output
+     return get_parallel().attn_cp_group.reduce_scatter_tensor(output, input)
+ 
+ 

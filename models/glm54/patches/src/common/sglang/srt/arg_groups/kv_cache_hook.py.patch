@@ -1,0 +1,38 @@
+--- a/sglang/srt/arg_groups/kv_cache_hook.py
++++ b/sglang/srt/arg_groups/kv_cache_hook.py
+@@ -50,6 +50,21 @@
+ 
+     cfg = resolving_view(server_args)
+     requested_dtype = cfg.prefill_kv_cache_dequant_dtype
++    if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1":
++        from sglang.srt.configs.glm_loop import is_glm_loop_config
++
++        if not (
++            cfg.kv_cache_dtype == "nvfp4"
++            and requested_dtype == "auto"
++            and get_platform().is_cuda
++            and get_platform().is_sm120
++            and is_glm_loop_config(model_config_of(server_args).hf_config)
++            and attention_backends_of(cfg) == ("dsa", "dsa")
++        ):
++            raise ValueError(
++                "METAINFER_GLM54_ENABLE_NVFP4_KV requires SM120 GLM Loop DSA with nvfp4 KV and auto dequant"
++            )
++        return
+     if cfg.kv_cache_dtype != "nvfp4":
+         if requested_dtype != "auto":
+             raise ValueError(
+@@ -278,7 +293,12 @@
+             )
+ 
+         if (
+-            cfg.kv_cache_dtype == "fp4_mx_block16"
++            cfg.kv_cache_dtype
++            == (
++                "nvfp4"
++                if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++                else "fp4_mx_block16"
++            )
+             and prefill_backend == decode_backend == "dsa"
+         ):
+             from sglang.srt.configs.glm_loop import is_glm_loop_config

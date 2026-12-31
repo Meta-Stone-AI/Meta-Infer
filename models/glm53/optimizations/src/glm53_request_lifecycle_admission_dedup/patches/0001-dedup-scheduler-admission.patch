@@ -1,0 +1,22 @@
+--- a/srt/managers/scheduler.py
++++ b/srt/managers/scheduler.py
+@@ -367,6 +367,7 @@
+     resolve_image_processor_backend,
+ )
+ from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
++from sglang.srt.utils.request_lifecycle_admission import newly_admitted_requests
+ from sglang.srt.utils.request_lifecycle_logger import (
+     REQUEST_LIFECYCLE_LOG_ENABLED,
+     log_request_lifecycle,
+@@ -4367,9 +4368,10 @@
+         if self.chunked_req is not None:
+             self.chunked_req.inflight_middle_chunks += 1
+ 
++        newly_admitted_reqs = newly_admitted_requests(can_run_list)
+         set_time_batch(can_run_list, "set_forward_entry_time")
+         if REQUEST_LIFECYCLE_LOG_ENABLED:
+-            for req in can_run_list:
++            for req in newly_admitted_reqs:
+                 log_request_lifecycle(
+                     "scheduler.admitted",
+                     req,

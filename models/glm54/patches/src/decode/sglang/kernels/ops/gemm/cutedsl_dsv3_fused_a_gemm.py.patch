@@ -1,0 +1,26 @@
+--- a/sglang/kernels/ops/gemm/cutedsl_dsv3_fused_a_gemm.py
++++ b/sglang/kernels/ops/gemm/cutedsl_dsv3_fused_a_gemm.py
+@@ -294,6 +294,12 @@
+ 
+ 
+ _compiled: dict[tuple[int, int, int], object] = {}
++import os as _glm54_os
++
++_GLM54_A = {
++    8: int(_glm54_os.getenv("METAINFER_GLM54_GEMM_TILE8_STAGES", "0")),
++    16: int(_glm54_os.getenv("METAINFER_GLM54_GEMM_TILE16_STAGES", "0")),
++}
+ 
+ 
+ def _pick_nstage(num_kt: int, tile_n: int) -> int:
+@@ -310,6 +316,10 @@
+         raise RuntimeError("dsv3_fused_a_gemm requires SM90 (Hopper) or later")
+     if (num_kt, gemm_m, tile_n) not in _compiled:
+         nstage = _pick_nstage(num_kt, tile_n)
++        if num_kt == 24 and gemm_m == 2624 and current_arch().is_sm(12, 0) and 2 <= _GLM54_A[tile_n] < nstage:
++            nstage = _GLM54_A[tile_n]
++            print(f"GLM54 D fused A tile={tile_n} nstage={nstage}", flush=True)
++
+         smem_bytes = (_BAR_I32 + nstage * _stage_i32(tile_n)) * 4
+         k = num_kt * TILE_K
+         w = torch.empty(gemm_m, k, dtype=torch.bfloat16, device="cuda")

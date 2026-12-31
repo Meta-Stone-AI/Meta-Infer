@@ -1,0 +1,29 @@
+--- a/srt/speculative/eagle_utils.py
++++ b/srt/speculative/eagle_utils.py
+@@ -346,9 +346,16 @@
+     """
+     if spec_algorithm.is_standalone():
+         return None, None
+-    return model_config.spec_hidden_size, model_config.dtype
++    return model_config.spec_hidden_size, get_draft_hidden_state_dtype(model_config)
+ 
+ 
++def get_draft_hidden_state_dtype(model_config):
++    from mi_runtime import MODEL
++    if MODEL == "step5" and model_config.hf_config.architectures[0] == "Step5MTP":
++        return torch.float32
++    return model_config.dtype
++
++
+ def get_draft_recurrent_hidden_state_spec(
+     model_runner: ModelRunner,
+ ) -> tuple[Optional[int], Optional[torch.dtype]]:
+@@ -403,7 +410,7 @@
+         # backend's replay page-table copies in mirrorless mode without a D2H sync.
+         batch.max_seq_len_host = (
+             max((req.seqlen for req in batch.reqs), default=0)
+-            + verify_input.draft_token_num
++            + verify_input.draft_token_num + getattr(batch, "_step5_extra_extent", 0)
+         )
+         batch.input_ids = verify_input.draft_token
+         maybe_detect_oob(

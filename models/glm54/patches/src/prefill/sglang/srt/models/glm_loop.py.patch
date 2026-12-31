@@ -1,0 +1,282 @@
+--- a/sglang/srt/models/glm_loop.py
++++ b/sglang/srt/models/glm_loop.py
+@@ -37,6 +37,7 @@
+     GlmLoopTextConfig,
+     normalize_glm_loop_weight_name,
+     resolve_glm_loop_layout,
++    resolve_glm_loop_pipeline_cuts,
+ )
+ from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+@@ -56,6 +57,9 @@
+     Glm5NextForConditionalGeneration,
+     Glm5NextModel,
+ )
++from sglang.srt.models.glm54_online_fp8 import (
++    validate_model as validate_online_fp8_model,
++)
+ from sglang.srt.runtime_context import get_parallel, get_platform
+ 
+ logger = logging.getLogger(__name__)
+@@ -459,6 +463,131 @@
+         trimmed,
+         target_rows,
+         fill_value=_TOKEN_ROW_PAD_VALUES.get(name, 0),
++    )
++
++
++# Static GLM-5.4 eager P, PP widths 4/8/4 and CP 1/8/1 only.
++# Use a control value in the existing metadata envelope, no extra PP messages.
++_GLM54_KEY = "_glm54_pipeline_proxy"
++_GLM54_ROUTE = __import__("os").getenv("METAINFER_GLM54_PIPELINE_ROUTE_MODE", "")
++_GLM54_LOGGED = set()
++
++
++def _glm54_outgoing(proxy, group, batch, *, after_cp=False):
++    boundary = "back" if after_cp else "front"
++    if (
++        _GLM54_ROUTE not in ("both", boundary)
++        or getattr(getattr(group, "layout", None), "widths", None) != (4, 8, 4)
++        or group.rank_in_group != int(after_cp)
++        or not batch.forward_mode.is_context_parallel_extend()
++        or tuple(get_parallel().pp_stage_cp_sizes or ()) != (1, 8, 1)
++        or not isinstance(proxy, PPProxyTensors)
++    ):
++        return proxy
++    data = proxy.tensors.copy()
++    names = tuple(k for k in _TOKEN_ROW_FIELDS if data.get(k) is not None)
++    if not names or "hidden_states" not in names:
++        return proxy
++    rows = data["hidden_states"].shape[0]
++    # Skip unaligned and small batches. The receiver may still have a shorter
++    # logical prefix when the producer appended per-rank padding.
++    if rows < 512 or rows % 8 or any(data[k].shape[0] != rows for k in names):
++        return proxy
++    lane = group.lane
++    if after_cp and lane >= 4:
++        # No downstream peer for these lanes. CP collectives already completed.
++        return proxy
++    for name in names:
++        x = data[name]
++        if after_cp:
++            # All eight lanes have *already* gathered the same token-ordered
++            # fields, including the materialized residual after the final blend.
++            data[name] = x.narrow(0, lane * (rows // 4), rows // 4).contiguous()
++        else:
++            # Each sender prepares its two receivers' shards on the forward
++            # stream. The send stream only takes contiguous views of them.
++            data[name] = torch.cat((x[lane::8], x[lane + 4 :: 8]), dim=0)
++    check = boundary not in _GLM54_LOGGED
++    data[_GLM54_KEY] = (boundary, rows, names, check)
++    if check:
++        # Same dict, same source rank as the full-replica route. The transport
++        # retains these original tensors in P2PWork until the sends commit.
++        for name in names:
++            data[_GLM54_KEY + name] = proxy.tensors[name]
++        logger.info(
++            "METAINFER_GLM54_PIPELINE_ROUTE_MODE %s lane=%d rows=%d keys=%s", boundary, lane, rows, names
++        )
++        _GLM54_LOGGED.add(boundary)
++    return PPProxyTensors(data)
++
++
++def _glm54_incoming(proxy, forward_batch, shard_cp):
++    info = proxy.tensors.get(_GLM54_KEY)
++    if info is None:
++        return proxy, False
++    boundary, rows, names, check = info
++    data = proxy.tensors.copy()
++    del data[_GLM54_KEY]
++    if check:
++        original = {name: data.pop(_GLM54_KEY + name) for name in names}
++    p = get_parallel()
++    if boundary == "front":
++        from sglang.srt.layers.cp.base import is_interleave
++        from sglang.srt.layers.cp.padding import pad_local_rows
++
++        if not (
++            shard_cp
++            and is_interleave()
++            and p.attn_cp_size == 8
++            and p.pp_rank == 1
++            and p.tp_group.rank_in_group == p.attn_cp_rank
++        ):
++            raise RuntimeError("GLM54 front requires interleave CP8 on PP1")
++        metadata = forward_batch.attn_cp_metadata
++        logical = int(metadata.total_seq_lens)
++        if logical > rows:
++            raise ValueError("GLM54 received too few query rows")
++        owned = (logical + 7 - p.attn_cp_rank) // 8
++        for name in names:
++            if data[name].shape[0] != rows // 8:
++                raise ValueError("GLM54 bad CP shard")
++            data[name] = pad_local_rows(data[name][:owned], metadata, dim=0)
++        if check:
++            expected = _shard_query_rows(PPProxyTensors(original), forward_batch)
++            _glm54_check_replica(boundary, data, expected.tensors, names, rows)
++        return PPProxyTensors(data), True
++    if boundary != "back" or shard_cp or p.pp_rank != 2 or p.tp_group.world_size != 4:
++        raise RuntimeError("GLM54 back requires PP2 TP4")
++    # The scheduler received the whole proxy and installed its stream fence
++    # before entering model.forward. Do not interleave a TP collective with
++    # individual PP receives. Use one ordered group on all four coda ranks.
++    for name in names:
++        x = data[name]
++        if x.shape[0] != rows // 4:
++            raise ValueError("GLM54 bad coda shard")
++        data[name] = p.tp_group.all_gather(x, dim=0)
++    if check:
++        _glm54_check_replica(boundary, data, original, names, rows)
++    return PPProxyTensors(data), False
++
++
++def _glm54_check_replica(boundary, data, expected, names, rows):
++    # This host synchronization occurs only on the first eligible batch. By
++    # this point all PP receives have completed on the model forward stream.
++    for name in names:
++        x, ref = data[name], expected[name]
++        if (
++            x.shape != ref.shape
++            or x.dtype != ref.dtype
++            or not torch.equal(x.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8))
++        ):
++            raise RuntimeError(f"GLM54_PP_CHECK {boundary} mismatch {name} rows={rows}")
++    logger.info(
++        "GLM54_PP_CHECK %s lane=%d rows=%d exact=%s",
++        boundary,
++        get_parallel().tp_group.rank_in_group,
++        rows,
++        names,
+     )
+ 
+ 
+@@ -588,6 +717,16 @@
+                 _mirror_changed_attributes(
+                     dst.quant_method, src.quant_method, method_state
+                 )
++                # CUTLASS derives these scale aliases after loading. Bind them
++                # explicitly after the generic mirror: later-cycle slots otherwise
++                # keep their pre-created None attributes in the GLM Loop image.
++                for derived_name in (
++                    "w13_blockscale_swizzled",
++                    "w2_blockscale_swizzled",
++                ):
++                    derived_value = getattr(src, derived_name, None)
++                    if derived_value is not None:
++                        setattr(dst, derived_name, derived_value)
+                 dispatcher = getattr(dst, "dispatcher", None)
+                 if dispatcher is not None:
+                     dispatcher.set_quant_config(src.dispatcher.quant_config)
+@@ -838,16 +977,17 @@
+         )
+ 
+     def pipeline_layer_range(self):
+-        if not get_parallel().pp_stage_tp_sizes:
++        parallel = get_parallel()
++        if not parallel.pp_stage_tp_sizes:
+             return None
+-        layout = self.loop_layout
+-        cuts = (
+-            0,
+-            layout.first_cycle_start,
+-            layout.first_coda_slot,
+-            layout.effective_layers,
+-        )
+-        stage = get_parallel().pp_rank
++        from sglang.srt.distributed.utils import get_pp_layer_partition
++
++        cuts = resolve_glm_loop_pipeline_cuts(
++            self.loop_layout,
++            parallel.pp_size,
++            get_pp_layer_partition(parallel.pp_size),
++        )
++        stage = parallel.pp_rank
+         return cuts[stage], cuts[stage + 1]
+ 
+     def receive_pipeline_input(self, proxy, forward_batch):
+@@ -939,13 +1079,42 @@
+             attn = layer.self_attn
+             attn.loop_force_mla = True
+             attn.attn_mqa.loop_force_mla = True
++            dcp_attn = getattr(attn, "attn_mqa_for_dcp_decode", None)
++            if dcp_attn is not None:
++                dcp_attn.loop_force_mla = True
+             attn.loop_return_topk = cycle == 0
+             if cycle > 0:
+                 attn.attn_mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
+                 attn.attn_mqa.loop_window = self.config.loop_swa_window
+                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
++                if dcp_attn is not None:
++                    dcp_attn.loop_prefix_layer_id = layout.first_cycle_start + offset
++                    dcp_attn.loop_window = self.config.loop_swa_window
++                    dcp_attn.loop_current_bank = self.loop_state.current_bank
++        self._validate_dcp_loop_bindings()
+         if self._uses_index_share():
+             self._force_mla_on_every_slot()
++
++    def _validate_dcp_loop_bindings(self) -> None:
++        """The separate DCP RadixAttention must run the same two-bank loop path."""
++        layout = self.loop_layout
++        checked = 0
++        for slot, layer in enumerate(self.layers):
++            if not isinstance(layer, GlmLoopDecoderLayer):
++                continue
++            dcp_attn = getattr(layer.self_attn, "attn_mqa_for_dcp_decode", None)
++            if dcp_attn is None or not layout.is_loop_slot(slot):
++                continue
++            cycle = layout.cycle_index(slot)
++            assert dcp_attn.loop_force_mla
++            if cycle > 0:
++                offset = layout.loop_offset(slot)
++                assert dcp_attn.loop_prefix_layer_id == layout.first_cycle_start + offset
++                assert dcp_attn.loop_window == self.config.loop_swa_window
++                assert dcp_attn.loop_current_bank is self.loop_state.current_bank
++                checked += 1
++        if checked:
++            logger.info("Validated DCP dual-bank bindings on %d later-cycle slots", checked)
+ 
+     def _uses_index_share(self) -> bool:
+         """Whether a prelude, cycle-0 or coda slot reuses an anchor's Top-K.
+@@ -970,6 +1139,9 @@
+             if isinstance(layer, GlmLoopDecoderLayer):
+                 layer.self_attn.loop_force_mla = True
+                 layer.self_attn.attn_mqa.loop_force_mla = True
++                dcp_attn = getattr(layer.self_attn, "attn_mqa_for_dcp_decode", None)
++                if dcp_attn is not None:
++                    dcp_attn.loop_force_mla = True
+ 
+     def forward(
+         self,
+@@ -986,9 +1158,11 @@
+                 self.start_layer != self.loop_layout.first_coda_slot
+                 and is_cp_active(forward_batch)
+             )
+-            pp_proxy_tensors = _normalize_pipeline_input(
+-                pp_proxy_tensors, positions, forward_batch, shard_cp=shard_cp
+-            )
++            pp_proxy_tensors, already_sharded = _glm54_incoming(pp_proxy_tensors, forward_batch, shard_cp)
++            if not already_sharded:
++                pp_proxy_tensors = _normalize_pipeline_input(
++                    pp_proxy_tensors, positions, forward_batch, shard_cp=shard_cp
++                )
+         # The parent's parameters by name: the prefill graph runner binds the
+         # CP-local input_embeds only to a forward that declares it.
+         try:
+@@ -1016,6 +1190,9 @@
+                 result.tensors["hidden_states"] = hidden
+                 if is_cp_active(forward_batch):
+                     _gather_query_rows(result, forward_batch)
++                    result = _glm54_outgoing(result, self.pp_group, forward_batch, after_cp=True)
++            elif self.pp_group.is_first_rank and not self.pp_group.is_last_rank:
++                result = _glm54_outgoing(result, self.pp_group, forward_batch)
+             return result
+         finally:
+             self.loop_state.reset()
+@@ -1067,6 +1244,7 @@
+                 is_nextn=False, weight_names=self._mla_weight_names
+             )
+         self.model.shared_slots.rebind()
++        validate_online_fp8_model(self.model)
+ 
+     def load_weights(
+         self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn: bool = False

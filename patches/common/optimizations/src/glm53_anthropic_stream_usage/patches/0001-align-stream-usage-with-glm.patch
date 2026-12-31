@@ -1,0 +1,156 @@
+--- a/serving.py
++++ b/serving.py
+@@ -107,29 +107,16 @@
+ 
+ 
+ def _anthropic_usage_from_openai(
+-    usage,
+-    *,
+-    include_input: bool,
+-    include_output: bool,
+-    force_zero_output: bool = False,
++    usage, *, include_zero_cache_read: bool = False
+ ) -> AnthropicUsage:
+-    if usage is None:
+-        return AnthropicUsage(
+-            input_tokens=0 if include_input else None,
+-            output_tokens=0 if include_output else None,
+-        )
+-
+-    usage_fields: dict[str, int] = {}
+     cached_tokens = _cached_prompt_tokens(usage)
+-    if include_input:
+-        usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
+-        if cached_tokens:
+-            usage_fields["cache_read_input_tokens"] = cached_tokens
+-    if include_output:
+-        usage_fields["output_tokens"] = (
+-            0 if force_zero_output else (getattr(usage, "completion_tokens", 0) or 0)
+-        )
+-    return AnthropicUsage(**usage_fields)
++    return AnthropicUsage(
++        input_tokens=_anthropic_input_tokens(usage),
++        output_tokens=getattr(usage, "completion_tokens", 0) or 0,
++        cache_read_input_tokens=(
++            cached_tokens if cached_tokens or include_zero_cache_read else None
++        ),
++    )
+ 
+ 
+ def _extract_system_text(
+@@ -850,24 +837,19 @@
+         content_block_type: Optional[str] = None
+         captured_thinking_signature: str = ""
+         finish_reason: Optional[str] = None
+-        final_usage: Optional[AnthropicUsage] = None
++        final_usage = _anthropic_usage_from_openai(None, include_zero_cache_read=True)
+         message_started = False
+         had_content_delta = False
+         message_id = f"msg_{uuid.uuid4().hex}"
+         model = anthropic_request.model
+ 
+-        def _message_start_event(usage) -> MessageStartEvent:
++        def _message_start_event() -> MessageStartEvent:
+             return MessageStartEvent(
+                 message=AnthropicMessagesResponse(
+                     id=message_id,
+                     content=[],
+                     model=model,
+-                    usage=_anthropic_usage_from_openai(
+-                        usage,
+-                        include_input=True,
+-                        include_output=True,
+-                        force_zero_output=True,
+-                    ),
++                    usage=AnthropicUsage(input_tokens=0, output_tokens=0),
+                 ),
+             )
+ 
+@@ -936,13 +918,13 @@
+                 content_block_type = block_type
+             return events
+ 
+-        def _ensure_message_started(usage) -> list[str]:
++        def _ensure_message_started() -> list[str]:
+             """Emit message_start exactly once. Returns SSE frames to yield."""
+             nonlocal message_started
+             if message_started:
+                 return []
+             message_started = True
+-            return [_emit(_message_start_event(usage))]
++            return [_emit(_message_start_event())]
+ 
+         def _build_error_event(error_type: str, message: str) -> ErrorEvent:
+             return ErrorEvent(
+@@ -960,7 +942,7 @@
+             the close step is mandatory even on the error path.
+             """
+             frames: list[str] = []
+-            frames.extend(_ensure_message_started(None))
++            frames.extend(_ensure_message_started())
+             for event in _close_content_block_events():
+                 frames.append(_emit(event))
+             frames.append(_emit(_build_error_event(error_type, message)))
+@@ -1038,7 +1020,7 @@
+             data_str = sse_line[6:].strip()
+ 
+             if data_str == "[DONE]":
+-                for frame in _ensure_message_started(None):
++                for frame in _ensure_message_started():
+                     yield frame
+ 
+                 # No content AND no finish_reason: the backend dropped the
+@@ -1074,7 +1056,7 @@
+                 yield _emit(
+                     MessageDeltaEvent(
+                         delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+-                        usage=final_usage or AnthropicUsage(output_tokens=0),
++                        usage=final_usage,
+                     )
+                 )
+ 
+@@ -1115,8 +1097,7 @@
+             if chunk.usage is not None:
+                 final_usage = _anthropic_usage_from_openai(
+                     chunk.usage,
+-                    include_input=False,
+-                    include_output=True,
++                    include_zero_cache_read=True,
+                 )
+ 
+             # Usage-only chunk (empty choices with usage info)
+@@ -1139,10 +1120,8 @@
+ 
+             delta = choice.delta
+ 
+-            # Defer message_start until the first chunk carrying real prompt
+-            # usage or content. OpenAI streams emit a role-only chunk before
+-            # usage is available; emitting message_start there would ship
+-            # input_tokens=0 to the client.
++            # GLM reports zero usage at message_start and the cumulative
++            # counters in message_delta. Skip the role-only upstream chunk.
+             has_delta_payload = bool(
+                 delta.reasoning_content
+                 or delta.tool_calls
+@@ -1156,7 +1135,7 @@
+             if (
+                 has_delta_payload or choice.finish_reason is not None
+             ) and not message_started:
+-                yield _emit(_message_start_event(chunk.usage))
++                yield _emit(_message_start_event())
+                 message_started = True
+ 
+             if (
+@@ -1324,11 +1303,7 @@
+             content=content,
+             model=response.model,
+             stop_reason=stop_reason,
+-            usage=_anthropic_usage_from_openai(
+-                response.usage,
+-                include_input=True,
+-                include_output=True,
+-            ),
++            usage=_anthropic_usage_from_openai(response.usage),
+         )
+ 
+     def _convert_openai_error_response(self, response) -> JSONResponse:

@@ -1,0 +1,60 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/models/hunyuan_v4_vl.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/models/hunyuan_v4_vl.py
+@@ -502,6 +502,57 @@
+         grid_thw = torch.cat(
+             [getattr(item, grid_key) for item in items], dim=0
+         ).tolist()
++        import os
++        parallel = get_parallel()
++        if (os.environ.get("METAINFER_HY4_ENABLE_VISION_CP_ITEM_DP") == "1" and grid_key == "image_grid_thw"
++                and len(grid_thw) > 1 and all(frames == 1 for frames, _, _ in grid_thw)
++                and parallel.attn_tp_size == 1
++                and parallel.attn_cp_size == parallel.tp_size == 4):
++            import torch.distributed as dist
++            from itertools import accumulate
++            if not getattr(self, "_hy4_dp_seen", False):
++                import logging
++                logging.getLogger(__name__).info("HY4 combo image DP items=%d", len(grid_thw))
++                self._hy4_dp_seen = True
++            group = parallel.attn_cp_group.device_group
++            rank = group.rank()
++            costs = [t*h*w for t,h,w in grid_thw]
++            offsets = [0, *accumulate(costs)]
++            assignment = [[] for _ in range(group.size())]
++            loads = [0] * group.size()
++            for i in sorted(range(len(costs)), key=costs.__getitem__, reverse=True):
++                owner = min(range(group.size()), key=loads.__getitem__)
++                loads[owner] += costs[i]
++                assignment[owner].append(i)
++            cfg = self.visual.config
++            counts = []
++            for frames,h,w in grid_thw:
++                height, width = h//cfg.spatial_merge_size, w//cfg.spatial_merge_size
++                if frames > 1:
++                    frames = (frames+cfg.temporal_patch_size-1)//cfg.temporal_patch_size
++                    height //= cfg.spatial_patch_size
++                    width //= cfg.spatial_patch_size
++                counts.append(frames*(height*(width+int(cfg.use_image_newline_token))+2*int(cfg.cat_extra_token)))
++            rows = max(sum(counts[i] for i in indices) for indices in assignment)
++            packed = torch.zeros((rows, cfg.out_hidden_size), device=self.visual.device, dtype=self.visual.dtype)
++            mine = assignment[rank]
++            if mine:
++                pixels = torch.cat([pixel_values[offsets[i]:offsets[i+1]] for i in mine])
++                vectors = self.visual(pixels, [grid_thw[i] for i in mine])
++                offset = 0
++                for i, values in zip(mine, vectors):
++                    assert values.shape == (counts[i], cfg.out_hidden_size)
++                    packed[offset:offset+counts[i]].copy_(values)
++                    offset += counts[i]
++            result = packed.new_empty((rows*group.size(), cfg.out_hidden_size))
++            dist.all_gather_into_tensor(result, packed, group=group)
++            embeddings = [None]*len(grid_thw)
++            for source, indices in enumerate(assignment):
++                offset = source*rows
++                for i in indices:
++                    embeddings[i] = result[offset:offset+counts[i]]
++                    offset += counts[i]
++            return torch.cat(embeddings)
+         embeddings = self.visual(pixel_values, grid_thw)
+         return torch.cat(embeddings, dim=0)
+ 

@@ -1,0 +1,18 @@
+--- a/srt/speculative/spec_decoding_metrics.py
++++ b/srt/speculative/spec_decoding_metrics.py
+@@ -32,6 +32,7 @@
+     num_block_accept_tokens: Optional[int],
+     correct_drafts_histogram: Optional[List[int]],
+     cap_lens_histogram: Optional[List[int]],
++    extra_proposals: int = 0,
+ ) -> None:
+     """Add a finished request's acceptance rate and length metrics, from its
+     counters (None for a counter the scheduler did not send) and the
+@@ -41,6 +42,7 @@
+         return
+     # Total number of proposed draft tokens per request.
+     num_proposed_drafts = verify_ct * (num_draft_tokens - 1)
++    num_proposed_drafts += extra_proposals
+ 
+     # Calculate per-request acceptance rate and average acceptance length.
+     if num_proposed_drafts > 0:

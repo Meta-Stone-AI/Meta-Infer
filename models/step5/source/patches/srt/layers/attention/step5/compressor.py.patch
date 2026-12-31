@@ -1,0 +1,11 @@
+--- a/srt/layers/attention/step5/compressor.py
++++ b/srt/layers/attention/step5/compressor.py
+@@ -6,7 +6,7 @@
+ 
+ from sglang.kernels.ops.attention.step5.csa_ring import AppendRingPlan, append_ring
+ from sglang.srt.layers.attention.step5.metadata import Step5IndexerMetadata
+-from sglang.srt.utils.common import async_h2d
++from sglang.srt.utils.device import async_h2d
+ 
+ 
+ def build_prefill_compression_inputs(

@@ -1,0 +1,55 @@
+--- a/kernels/ops/attention/utils.py
++++ b/kernels/ops/attention/utils.py
+@@ -1,6 +1,12 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import torch
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
++if not _mi_hy4:
++    from sglang.srt.layers.attention.glm53_prefill import (
++        QPREP_DIRECT as _GLM53_QPREP_DIRECT,
++        reuse_direct_q,
++    )
+ from sglang.srt.utils import is_cuda
+ 
+ _is_cuda = is_cuda()
+@@ -154,12 +160,33 @@
+     return q, k_nope.to(attn_dtype), k_rope.to(attn_dtype)
+ 
+ 
+-def concat_mla_absorb_q_general(q_nope, q_rope, out=None):
+-    if _is_cuda and q_nope.shape[-1] == 512 and q_rope.shape[-1] == 64:
+-        return concat_mla_absorb_q(q_nope, q_rope, out=out)
+-    if out is None:
+-        return torch.cat([q_nope, q_rope], dim=-1)
+-    return out.copy_(torch.cat([q_nope, q_rope], dim=-1))
++if _mi_hy4:
++    def concat_mla_absorb_q_general(q_nope, q_rope, out=None):
++        if _is_cuda and q_nope.shape[-1] == 512 and q_rope.shape[-1] == 64:
++            return concat_mla_absorb_q(q_nope, q_rope, out=out)
++        if out is None:
++            return torch.cat([q_nope, q_rope], dim=-1)
++        return out.copy_(torch.cat([q_nope, q_rope], dim=-1))
++else:
++    def concat_mla_absorb_q_general(q_nope, q_rope, out=None):
++        if (
++            out is None
++            and _GLM53_QPREP_DIRECT
++            and q_nope.ndim == 3
++            and q_nope.shape[-1] == 512
++            and q_nope.stride() == (q_nope.shape[1] * 576, 576, 1)
++        ):
++            packed = reuse_direct_q(q_nope, q_rope)
++            if packed is not None:
++                return packed
++            # Ownership can be lost through a new view or backend transform.
++            # torch.cat supports the padded strided layout in that fallback.
++            return torch.cat([q_nope, q_rope], dim=-1)
++        if _is_cuda and q_nope.shape[-1] == 512 and q_rope.shape[-1] == 64:
++            return concat_mla_absorb_q(q_nope, q_rope, out=out)
++        if out is None:
++            return torch.cat([q_nope, q_rope], dim=-1)
++        return out.copy_(torch.cat([q_nope, q_rope], dim=-1))
+ 
+ 
+ def assert_buffer_fits(used: int, capacity: int, what: str, **context) -> None:

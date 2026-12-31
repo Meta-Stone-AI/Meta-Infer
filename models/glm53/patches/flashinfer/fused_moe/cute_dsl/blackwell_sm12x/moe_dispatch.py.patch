@@ -1,0 +1,103 @@
+--- a/fused_moe/cute_dsl/blackwell_sm12x/moe_dispatch.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/moe_dispatch.py
+@@ -6,6 +6,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import hashlib
+ import os
+@@ -103,6 +104,10 @@
+ _DIRECT_MICRO_MAX_N = 512
+ # Test/bench hook: force one backend ("direct_micro", "micro", "static",
+ # "dynamic"). Deliberately module-level (a monkeypatch target), not an env var.
++if not _mi_hy4:
++    _ENABLE_NVFP4_MICRO_KERNELS = (
++        os.environ.get("METAINFER_GLM53_ENABLE_B12X_NVFP4_MICRO_KERNELS", "1") != "0"
++    )
+ _FORCED_BACKEND: str | None = None
+ # Production static band: pairs <= 640 (M <= 80 at topk=8). The kernel's
+ # tile-M-row virtual-expert split keeps every scheduled tile inside the
+@@ -1329,7 +1334,10 @@
+ # process JITLinks an exported ``.o`` instead of re-running the MLIR pipeline.
+ # The in-process dicts stay as the level-1 memoization the design describes.
+ # ---------------------------------------------------------------------------
+-_CUTE_DSL_MODULE = "b12x_moe"
++if _mi_hy4:
++    _CUTE_DSL_MODULE = "b12x_moe"
++else:
++    _CUTE_DSL_MODULE = "b12x_moe_glm53_r1"
+ 
+ 
+ def _kernel_source_files() -> Tuple[str, ...]:
+@@ -2322,18 +2330,33 @@
+         if sm120_nvfp4
+         else _DIRECT_MICRO_CUTOVER_PAIRS
+     )
+-    use_direct_micro = (
+-        quant_mode == "nvfp4"
+-        and workspace.state_E == num_experts
+-        and workspace.dm_barrier_count is not None
+-        and workspace.dm_barrier_count.numel() >= routed_rows + num_tokens * 16
+-        and num_tokens <= _MICRO_MAX_TOKENS
+-        and (routed_rows < direct_micro_cutover_pairs or direct_m4_source_shape)
+-        and family_n <= _DIRECT_MICRO_MAX_N
+-        and MoEDirectMicroKernel.is_supported(
+-            num_tokens, k, family_n, top_k, num_experts
++    if _mi_hy4:
++        use_direct_micro = (
++            quant_mode == "nvfp4"
++            and workspace.state_E == num_experts
++            and workspace.dm_barrier_count is not None
++            and workspace.dm_barrier_count.numel() >= routed_rows + num_tokens * 16
++            and num_tokens <= _MICRO_MAX_TOKENS
++            and (routed_rows < direct_micro_cutover_pairs or direct_m4_source_shape)
++            and family_n <= _DIRECT_MICRO_MAX_N
++            and MoEDirectMicroKernel.is_supported(
++                num_tokens, k, family_n, top_k, num_experts
++            )
+         )
+-    )
++    else:
++        use_direct_micro = (
++            _ENABLE_NVFP4_MICRO_KERNELS
++            and quant_mode == "nvfp4"
++            and workspace.state_E == num_experts
++            and workspace.dm_barrier_count is not None
++            and workspace.dm_barrier_count.numel() >= routed_rows + num_tokens * 16
++            and num_tokens <= _MICRO_MAX_TOKENS
++            and (routed_rows < direct_micro_cutover_pairs or direct_m4_source_shape)
++            and family_n <= _DIRECT_MICRO_MAX_N
++            and MoEDirectMicroKernel.is_supported(
++                num_tokens, k, family_n, top_k, num_experts
++            )
++        )
+     if _FORCED_BACKEND is not None:
+         if _FORCED_BACKEND == "direct_micro":
+             if quant_mode != "nvfp4":
+@@ -2429,11 +2452,19 @@
+     micro_cutover = _MICRO_COMPACT_CUTOVER_PAIRS
+     if top_k > 1:
+         micro_cutover = _MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK
+-    use_micro = (
+-        activation_precision == "fp4"
+-        and num_tokens <= _MICRO_MAX_TOKENS
+-        and routed_rows <= micro_cutover
+-    )
++    if _mi_hy4:
++        use_micro = (
++            activation_precision == "fp4"
++            and num_tokens <= _MICRO_MAX_TOKENS
++            and routed_rows <= micro_cutover
++        )
++    else:
++        use_micro = (
++            (quant_mode != "nvfp4" or _ENABLE_NVFP4_MICRO_KERNELS)
++            and activation_precision == "fp4"
++            and num_tokens <= _MICRO_MAX_TOKENS
++            and routed_rows <= micro_cutover
++        )
+     if _FORCED_BACKEND is not None:
+         if _FORCED_BACKEND == "micro":
+             # Forced mode raises on correctness violations, never falls back.

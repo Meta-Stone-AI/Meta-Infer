@@ -1,0 +1,90 @@
+--- a/srt/managers/scheduler.py
++++ b/srt/managers/scheduler.py
+@@ -3540,8 +3540,12 @@
+             )
+             return
+ 
+-        if self.spec_algorithm.is_dflash_family():
+-            error_msg = validate_dflash_request(req, self.enable_overlap)
++        if self.spec_algorithm.uses_block_verify():
++            error_msg = validate_dflash_request(
++                req,
++                self.enable_overlap,
++                supports_grammar=not self.spec_algorithm.is_dfly(),
++            )
+             if error_msg is not None:
+                 req.set_finish_with_abort(error_msg)
+                 self.init_req_max_new_tokens(req)
+@@ -4738,9 +4742,55 @@
+             if bounded_active
+             else self.waiting_queue
+         )
++        # Preserve head priority. Only a medium prompt already admitted
++        # in this pass may collect more medium prompts past short ones.
++        skipped_short = 0
+         for req in candidates:
+             if bounded_active and not self.policy.allows_admission(req):
+                 break
++            check_device_hit = False
++            if adder.can_run_list:
++                first_len = len(adder.can_run_list[0].origin_input_ids)
++                if first_len <= 256:
++                    break
++                n = len(req.origin_input_ids)
++                if n <= 256:
++                    if (skipped_short >= 3 or first_len > 16384
++                            or (first_len > 2048 and (
++                                adder.can_run_list[0].prefix_len <= 0
++                                or adder.can_run_list[0].session is not None
++                                or adder.can_run_list[0].is_retracted
++                                or adder.can_run_list[0].needs_host_load_back()
++                                or adder.can_run_list[0].multimodal_inputs is not None
++                                or adder.can_run_list[0].is_dllm()
++                                or first_len - adder.can_run_list[0].prefix_len > 2048
++                                or self.enable_hicache_storage or self.enable_lmcache
++                                or self.enable_unified_cache_external_linker
++                                or chunked_prefill_size is None or adder.rem_chunk_tokens is None
++                                or chunked_prefill_size - adder.rem_chunk_tokens >= chunked_prefill_size // 2))
++                            or resumed_req is not None or bounded_active
++                            or self.schedule_policy != "fcfs"
++                            or self.enable_priority_scheduling
++                            or self.enable_priority_preemption or self.enable_lora
++                            or len(adder.can_run_list) >= 4):
++                        break
++                    skipped_short += 1
++                    continue
++                if skipped_short:
++                    if (len(adder.can_run_list) >= 4 or n > 16384
++                            or adder.rem_chunk_tokens is None or chunked_prefill_size is None):
++                        break
++                    used = chunked_prefill_size - adder.rem_chunk_tokens
++                    limit = chunked_prefill_size // 2
++                    # Keep the previous fast path when the full prompt fits.
++                    # Otherwise try the ordinary device match once, below.
++                    if n > 2048 or used + adder.ceil_paged_tokens(n) > limit:
++                        if (used >= limit or req.session is not None or req.is_retracted
++                                or req.is_dllm() or req.multimodal_inputs is not None
++                                or self.enable_hicache_storage or self.enable_lmcache
++                                or self.enable_unified_cache_external_linker):
++                            break
++                        check_device_hit = True
+             # A spent pass budget admits no one, even before the first
+             # candidate: the resumed chunk or mixed decode rows can spend it.
+             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+@@ -4816,6 +4866,16 @@
+                 if defer_cow_slot:
+                     self._drop_unadmitted_match(req)
+                 break
++            if check_device_hit:
++                prefix = req.prefix_len
++                full = len(req.full_untruncated_fill_ids)
++                extend = full - prefix
++                charge = adder.ceil_paged_tokens(extend) + adder._replay_len(req, prefix)
++                allowed = (not req.needs_host_load_back() and 0 < prefix < full
++                           and full == n and charge <= 2048 and used + charge <= limit)
++                if not allowed:
++                    self._drop_unadmitted_match(req)
++                    break
+             if self.enable_hicache_storage and (
+                 self._prefetch_after_device_hit_loss(req)
+             ):

@@ -1,0 +1,163 @@
+--- a/srt/disaggregation/utils.py
++++ b/srt/disaggregation/utils.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import hashlib
+ import logging
+@@ -1837,6 +1838,25 @@
+     )
+ 
+ 
++if not _mi_hy4:
++    def _glm53_dcp_draft_index_transfer_lens(target, draft, item_lens):
++        # DSA state indices are 64-token kernel pages on both peers. The MTP
++        # allocation has virtual pages, whose raw storage contains consecutive
++        # 64-token kernel pages. Publish the physical index-page stride while
++        # retaining the native buffer pointers, byte extents and transfer indices.
++        if (os.environ.get("METAINFER_GLM53_ENABLE_DCP_PD") != "1"
++                or not draft.dcp_replicated):
++            return item_lens
++        if (target.page_size != 64 or target.index_page_size != 64
++                or draft.index_page_size != 64 or target.index_kpool != 1
++                or draft.index_kpool != 1):
++            raise ValueError("GLM DCP PD index transfer requires 64-token index pages and index_kpool1")
++        factor, rem = divmod(draft.page_size, target.page_size)
++        if rem or factor not in (2, 4, 8):
++            raise ValueError("Invalid replicated DCP draft page geometry")
++        if any(x < 0 or x % factor for x in item_lens):
++            raise ValueError("Replicated DCP draft index stride must divide by DCP size")
++        return [x // factor for x in item_lens]
+ def setup_state_kv_args(
+     kv_args: KVArgs,
+     storage: KVStorage | StaticKVStorage,
+@@ -1877,24 +1897,61 @@
+         else None
+     )
+     kv_args.kv_packable = _nixl_kv_packable(owner_view, draft_token_to_kv_pool)
+-    for entry in storage.wire_entries():
+-        region = storage.regions(entry.sub_pool, part=entry.part)
+-        state_type = _wire_state_type(entry.state_type)
+-        append_state_component(
+-            kv_args,
+-            state_type,
+-            list(region.ptrs),
+-            list(region.lens),
+-            list(region.item_lens),
+-            list(region.dim_per_tensor),
+-            list(region.conv_shard_groups),
+-            list(region.slice_outer_counts),
+-            list(region.layer_ids),
+-            sub_pool=storage.entry_sub_pool(entry),
+-            wire_key=storage.entry_wire_key(entry),
+-        )
+-        if state_type == StateType.SWA:
+-            kv_args.swa_kv_cache_layout = region.kv_layout
++    if _mi_hy4:
++        for entry in storage.wire_entries():
++            region = storage.regions(entry.sub_pool, part=entry.part)
++            state_type = _wire_state_type(entry.state_type)
++            append_state_component(
++                kv_args,
++                state_type,
++                list(region.ptrs),
++                list(region.lens),
++                list(region.item_lens),
++                list(region.dim_per_tensor),
++                list(region.conv_shard_groups),
++                list(region.slice_outer_counts),
++                list(region.layer_ids),
++                sub_pool=storage.entry_sub_pool(entry),
++                wire_key=storage.entry_wire_key(entry),
++            )
++            if state_type == StateType.SWA:
++                kv_args.swa_kv_cache_layout = region.kv_layout
++    else:
++        for entry in storage.wire_entries():
++            region = storage.regions(entry.sub_pool, part=entry.part)
++            state_type = _wire_state_type(entry.state_type)
++            item_lens = list(region.item_lens)
++            if (
++                state_type == StateType.DSA
++                and os.environ.get("METAINFER_GLM53_ENABLE_DCP_PD") == "1"
++                and isinstance(owner_view, DSATokenToKVPool)
++                and isinstance(draft_token_to_kv_pool, DSATokenToKVPool)
++                and draft_token_to_kv_pool.dcp_replicated
++            ):
++                # StaticKVStorage appends draft index buffers after target buffers.
++                draft_ptrs, _, draft_lens = draft_token_to_kv_pool.get_state_buf_infos()
++                n_draft = len(draft_ptrs)
++                if n_draft:
++                    if list(region.ptrs[-n_draft:]) != list(draft_ptrs):
++                        raise ValueError("GLM DCP expected draft index buffers last")
++                    item_lens[-n_draft:] = _glm53_dcp_draft_index_transfer_lens(
++                        owner_view, draft_token_to_kv_pool, draft_lens
++                    )
++            append_state_component(
++                kv_args,
++                state_type,
++                list(region.ptrs),
++                list(region.lens),
++                item_lens,
++                list(region.dim_per_tensor),
++                list(region.conv_shard_groups),
++                list(region.slice_outer_counts),
++                list(region.layer_ids),
++                sub_pool=storage.entry_sub_pool(entry),
++                wire_key=storage.entry_wire_key(entry),
++            )
++            if state_type == StateType.SWA:
++                kv_args.swa_kv_cache_layout = region.kv_layout
+     if (
+         StateType.DSA in kv_args.state_types
+         and isinstance(owner_view, DSATokenToKVPool)
+@@ -1982,6 +2039,48 @@
+     }
+ 
+ 
++if not _mi_hy4:
++    def carries_pd_draft_state() -> bool:
++        """Whether this server's PD transfer carries the EAGLE draft start state.
++
++    An EAGLE-family decode seeds its first draft step from state the prefill
++    produces (draft hidden states, top-k, DSA seed) and from draft-layer KV the
++    prefill's draft extend writes. A prefill without the same speculative
++    algorithm produces none of it, yet the transfer still succeeds: decode then
++    drafts from stale metadata slots and never-written draft KV pages, and the
++    accept length silently collapses toward 1.
++    """
++        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++
++        algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
++        return bool(algo.carries_draft_hidden_states())
++
++
++    def check_pd_draft_state_compat(
++        prefill_carries: Optional[bool], decode_carries: bool
++    ) -> None:
++        """Fail fast when exactly one PD role runs an EAGLE-family algorithm.
++
++    ``prefill_carries`` is None for a prefill that predates the handshake
++    field; that pairing is left unchecked rather than refused.
++    """
++        if prefill_carries is None or prefill_carries == decode_carries:
++            return
++        if decode_carries:
++            raise RuntimeError(
++                "Speculative decoding mismatch: the decode server runs an "
++                "EAGLE-family algorithm but the prefill server does not, so it "
++                "produces no draft hidden states, top-k, DSA seed or draft-layer "
++                "KV. Decode would draft from stale data and accept length would "
++                "collapse to ~1. Launch the prefill with the same "
++                "--speculative-algorithm / --speculative-eagle-topk / "
++                "--speculative-num-steps / --speculative-num-draft-tokens."
++            )
++        raise RuntimeError(
++            "Speculative decoding mismatch: the prefill server runs an "
++            "EAGLE-family algorithm but the decode server does not. Launch both "
++            "servers with the same --speculative-algorithm."
++        )
+ def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
+     """The KV byte layout both PD roles must share, for pools that have more than one."""
+     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool

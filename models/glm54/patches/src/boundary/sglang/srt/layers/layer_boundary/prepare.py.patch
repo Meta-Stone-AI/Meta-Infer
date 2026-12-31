@@ -1,0 +1,89 @@
+--- a/sglang/srt/layers/layer_boundary/prepare.py
++++ b/sglang/srt/layers/layer_boundary/prepare.py
+@@ -162,14 +162,38 @@
+         result = fused(hidden_states, residual, forward_batch)
+         if result is not None:
+             return result
+-    if group is SumGroup.ATTN_TP:
+-        hidden_states = attn_tp_all_reduce(
+-            hidden_states, forward_batch, may_quantize=update.quantized_sum
++    pending = None
++    if (
++        group is not None
++        and not torch.compiler.is_compiling()
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        from metainfer_glm54.boundary_collectives import request
++
++        pending = request(
++            _sum_group(group),
++            hidden_states,
++            residual,
++            norm,
++            read,
++            update,
++            quant_format,
++            post_residual_addition,
+         )
+-    elif group is SumGroup.TP:
+-        hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+-    elif group is not None:
+-        hidden_states = _sum_group(group).all_reduce(hidden_states)
++    try:
++        if group is SumGroup.ATTN_TP:
++            hidden_states = attn_tp_all_reduce(
++                hidden_states, forward_batch, may_quantize=update.quantized_sum
++            )
++        elif group is SumGroup.TP:
++            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
++        elif group is not None:
++            hidden_states = _sum_group(group).all_reduce(hidden_states)
++    finally:
++        if pending is not None:
++            pending.state.request = None
++    if pending is not None and pending.used:
++        return hidden_states, residual
+     if _is_npu and cache is not None:
+         _ = prepare_weight_cache(hidden_states, cache)
+     return read.update_and_read(
+@@ -411,7 +435,39 @@
+                 if result is not None:
+                     return result
+             if isinstance(owed, DeferredFinalize) or owed.partial.shape[0] != 0:
+-                hidden_states = complete_owed(owed)
++                handoff = None
++                if (
++                    isinstance(owed, UnreducedOutput)
++                    and owed.complete_sum is None
++                    and owed.group is not None
++                    and isinstance(step, partial)
++                    and step.func is _update_read
++                    and step.keywords.get("pre_move") is None
++                    and not step.keywords.get("read_gathers")
++                    and not step.keywords.get("read_gather_indices")
++                    and not torch.compiler.is_compiling()
++                    and not torch.cuda.is_current_stream_capturing()
++                ):
++                    from metainfer_glm54.boundary_collectives import request
++
++                    handoff = request(
++                        owed.group,
++                        owed.partial,
++                        residual,
++                        norm,
++                        read if bind is not None else step.keywords.get("read", read),
++                        update,
++                        call.get("quant_format", ""),
++                        call.get("post_residual_addition"),
++                        site="deferred",
++                    )
++                try:
++                    hidden_states = complete_owed(owed)
++                finally:
++                    if handoff is not None:
++                        handoff.state.request = None
++                if handoff is not None and handoff.used:
++                    return hidden_states, residual
+             else:
+                 hidden_states = owed.partial
+     if (

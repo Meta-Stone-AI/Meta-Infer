@@ -1,0 +1,26 @@
+--- a/sglang/srt/mem_cache/allocator/base.py
++++ b/sglang/srt/mem_cache/allocator/base.py
+@@ -489,7 +489,22 @@
+             f"{cls.__name__} has no CPU copy, so its draft KV cannot survive "
+             "CPU retraction"
+         )
+-    if is_float4_e2m1fn_x2(pool.dtype):
++    # The SM120 DSA format stores the complete scale field in bytes 256:288.
++    # The DSA CPU methods copy full uint8 rows plus the index cache.
++    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
++
++    inline_scales = (
++        type(pool) is DSATokenToKVPool
++        and __import__("os").getenv("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++        and pool.dsa_kv_cache_store_fp4
++        and pool.kv_cache_dim == 416
++        and len(pool.kv_buffer) == pool.layer_num > 0
++        and all(
++            buf.dtype == torch.uint8 and buf.shape[-1] == 416 and buf.stride(-1) == 1
++            for buf in pool.kv_buffer
++        )
++    )
++    if is_float4_e2m1fn_x2(pool.dtype) and not inline_scales:
+         raise NotImplementedError(
+             f"{cls.__name__} stores FP4 KV, whose CPU copy drops the per-block "
+             "scales, so its draft KV cannot survive CPU retraction"

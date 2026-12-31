@@ -1,0 +1,105 @@
+--- a/sglang/srt/layers/dcp/comm.py
++++ b/sglang/srt/layers/dcp/comm.py
+@@ -546,13 +546,33 @@
+ 
+ 
+ _PUSH_COMBINE_COMM = None
++_GLM54_D4_PEER = None
++_GLM54_D4_I8 = None
++_GLM54_D4_MINT = int(__import__("os").getenv("METAINFER_GLM54_DCP_INT8_MIN_ROWS", "65"))
++_GLM54_D4_APPROVED = set()
++_GLM54_D4_CHECK = set()
++_GLM54_D4_LOG = set()
++_GLM54_D4 = __import__("os").getenv("METAINFER_GLM54_DCP_REDUCE_MODE", "off")
+ 
+ 
+ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
+     """Declare the push slots of the one-kernel DCP reduce (see
+     dcp_push_combine_reduce) on the CP group's symmetric workspace. Call once
+     per process during model construction, before CUDA-graph capture."""
+-    global _PUSH_COMBINE_COMM
++    global _PUSH_COMBINE_COMM, _GLM54_D4_PEER, _GLM54_D4_I8
++    if _GLM54_D4 in ("check", "on") and cp_group.world_size == 4:
++        if _GLM54_D4_PEER is None:
++            from metainfer_glm54.dcp_peer_reduce import Peer
++
++            _GLM54_D4_PEER = Peer(cp_group.cpu_group)
++            assert _GLM54_D4_PEER.rank == cp_group.rank_in_group
++            if _GLM54_D4_MINT <= 64:
++                from metainfer_glm54.dcp_int8_reduce import Peer as PeerI8
++
++                _GLM54_D4_I8 = PeerI8(cp_group.cpu_group)
++                assert _GLM54_D4_I8.rank == cp_group.rank_in_group
++            print("GLM54 IPC4 initialized", cp_group.rank_in_group, "heads", num_heads, flush=True)
++        return
+     from sglang.srt.environ import envs
+ 
+     if _PUSH_COMBINE_COMM is not None or cp_group.world_size == 1:
+@@ -616,6 +636,67 @@
+     push plane is not set up or too small for ``B`` rows."""
+     from sglang.kernels.ops.attention import dcp_push_combine as pc
+ 
++    if (
++        _GLM54_D4_PEER is not None
++        and cp_group.world_size == 4
++        and v.ndim == 3
++        and 0 < v.shape[0] <= 64
++        and tuple(v.shape[1:]) == (32, 256)
++        and v.dtype == torch.bfloat16
++        and lse.shape == v.shape[:2]
++        and lse.dtype == torch.float32
++    ):
++        rows = v.shape[0]
++        cap = torch.cuda.is_current_stream_capturing()
++        use8 = rows in _GLM54_D4_APPROVED
++        if _GLM54_D4_I8 is not None and rows >= _GLM54_D4_MINT and not cap and rows not in _GLM54_D4_CHECK:
++            # Verify a nonzero, rank-varying strided payload and all-masked rows
++            # as well as the actual warm-up input. Only the four owners of a
++            # DCP group need to agree. Keep this control path out of graph capture.
++            import torch.distributed as _dist
++
++            def test(x, z):
++                y = _GLM54_D4_I8.run(x, z, is_lse_base_on_e)
++                ref = _GLM54_D4_PEER.run(x, z, is_lse_base_on_e)
++                return (y.float() - ref.float()).norm() / ref.float().norm().clamp_min(1.0e-8)
++
++            off = cp_group.rank_in_group
++            sample = torch.arange(v.numel(), dtype=torch.float32, device=v.device)
++            sample = (sample * 0.157 + off).sin().to(v.dtype).view(32, rows, 256).transpose(0, 1)
++            z = torch.arange(rows * 32, dtype=torch.float32, device=v.device)
++            z = (z * 0.37 + 0.7 * off).cos().reshape(rows, 32)
++            z[0, :].fill_(-float("inf"))
++            scores = torch.stack([test(v, lse), test(sample, z)]).nan_to_num(
++                nan=float("inf"), posinf=float("inf")
++            )
++            _dist.all_reduce(scores, op=_dist.ReduceOp.MAX, group=cp_group.device_group)
++            errors = scores.tolist()
++            use8 = max(errors) < 0.017
++            if use8:
++                _GLM54_D4_APPROVED.add(rows)
++            print("GLM54 D4I8 audit", rows, "max_rel", errors, "accepted", use8, flush=True)
++        impl = _GLM54_D4_I8 if use8 else _GLM54_D4_PEER
++        out = impl.run(v, lse, is_lse_base_on_e)
++        if _GLM54_D4 == "check" and not cap and rows not in _GLM54_D4_CHECK:
++            ref = dcp_a2a_lse_reduce(v.contiguous(), lse.contiguous(), cp_group, is_lse_base_on_e)
++            err = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-8))
++            print("GLM54 IPC4 compare", rows, err, flush=True)
++            if not err < (0.017 if use8 else 0.001):
++                raise RuntimeError("GLM54 IPC4 reduce mismatch")
++            _GLM54_D4_CHECK.add(rows)
++        if (cap, rows) not in _GLM54_D4_LOG:
++            print(
++                "GLM54 IPC4 active",
++                rows,
++                cap,
++                tuple(v.stride()),
++                tuple(lse.stride()),
++                "int8",
++                use8,
++                flush=True,
++            )
++            _GLM54_D4_LOG.add((cap, rows))
++        return out
+     n = cp_group.world_size
+     if v.shape[-1] != pc.HEAD_DIM or not dcp_push_combine_fits(
+         v.shape[0] * (v.shape[1] // n)

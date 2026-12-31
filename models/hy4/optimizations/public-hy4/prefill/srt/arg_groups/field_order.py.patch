@@ -1,0 +1,10 @@
+--- a/srt/arg_groups/field_order.py
++++ b/srt/arg_groups/field_order.py
+@@ -572,5 +572,7 @@
+     "gc_freeze_on_idle_secs",
+     "enable_dsa_fp4_indexer",
+     "kda_dwdp_size",
++    "speculative_dfly_block_size",
++    "uniboost_gamma",
+ )
+ # fmt: on

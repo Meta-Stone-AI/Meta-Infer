@@ -1,0 +1,60 @@
+--- a/srt/managers/tokenizer_manager.py
++++ b/srt/managers/tokenizer_manager.py
+@@ -212,6 +212,7 @@
+     ServerArgs,
+     redact_server_args_secrets,
+ )
++from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
+ from sglang.srt.speculative.spec_decoding_metrics import (
+     populate_spec_info,
+ )
+@@ -232,6 +233,10 @@
+ )
+ from sglang.srt.utils.network import get_zmq_socket
+ from sglang.srt.utils.watchdog import Watchdog
++from sglang.srt.utils.request_lifecycle_logger import (
++    REQUEST_LIFECYCLE_LOG_ENABLED,
++    log_request_lifecycle,
++)
+ from sglang.srt.utils.weight_versions import (
+     add_weight_versions_to_meta_info,
+     weight_version_spans_to_json,
+@@ -1748,6 +1753,12 @@
+             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
+         else:
+             sampling_kwargs = dict(obj.sampling_params)
++        if get_spec().speculative_algorithm == "DFLY":
++            sampling_kwargs = resolve_hy4_dfly_sampling_defaults(
++                sampling_kwargs,
++                request_sampling=sampling_kwargs,
++                architectures=self.model_config.hf_config.architectures,
++            )
+         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
+             if sampling_kwargs.get("watermark") is not None:
+                 raise ValueError(
+@@ -2092,6 +2103,10 @@
+         state = self.rid_to_state.get(rid)
+         if state is not None:
+             state.dispatched = True
++            if REQUEST_LIFECYCLE_LOG_ENABLED:
++                log_request_lifecycle(
++                    "request.dispatched", state.obj, side=self.disaggregation_mode.value
++                )
+ 
+     async def _send_batch_request(
+         self,
+@@ -3106,6 +3121,14 @@
+                 state.time_stats.set_last_time(ts=first_output_time)
+ 
+             if state.finished:
++                if REQUEST_LIFECYCLE_LOG_ENABLED:
++                    finish_type = (meta_info["finish_reason"] or {}).get("type")
++                    log_request_lifecycle(
++                        "request.error" if finish_type == "abort" else "request.finished",
++                        state.obj,
++                        side=self.disaggregation_mode.value,
++                        finish_reason=finish_type,
++                    )
+                 span_attrs = (
+                     self.convert_to_span_attrs(state, recv_obj, i, request_stats)
+                     if state.time_stats.trace_ctx.tracing_enable

@@ -1,0 +1,69 @@
+--- a/sglang/srt/disaggregation/decode.py
++++ b/sglang/srt/disaggregation/decode.py
+@@ -2154,6 +2154,21 @@
+             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
+             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
+ 
++        # One smaller admission per blocked head, within three positions.
++        # TP ranks use queue order and admission decisions only, never a timer.
++        bypass = (
++            not is_pp_mode
++            and not uses_swa_reservation
++            and not uses_swa_tail_prealloc
++            and not self.scheduler.enable_priority_scheduling
++            and not self.scheduler.enable_lora
++            and not self.scheduler.enable_hisparse
++            and not self.scheduler.enable_decode_hicache
++            and get_disagg().disaggregation_decode_enable_radix_cache
++            and get_disagg().disaggregation_decode_host_receive_threshold >= 1
++        )
++        blocked = None
++        stop_at = len(queue)
+         # Then, preallocate the remaining requests if possible
+         self.host_pool_blocked = False
+         budget = None
+@@ -2164,8 +2179,15 @@
+             if i in indices_to_remove:
+                 continue
+ 
++            if i >= stop_at:
++                break
+             if not decode_req.waiting_for_input:
+                 continue
++            if blocked is not None:
++                if decode_req.is_rebootstrap or getattr(decode_req, "_passed_once", False):
++                    break
++                if pre_alloc_fill_len(decode_req.req) >= pre_alloc_fill_len(blocked.req):
++                    continue
+ 
+             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                 break
+@@ -2282,6 +2304,17 @@
+                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                     self.tree_cache.unlock(decode_req.req.lock)
+                     decode_req.req.lock = None
++                if (
++                    bypass
++                    and not decode_req.is_rebootstrap
++                    and not getattr(decode_req, "_passed_once", False)
++                    and i + 1 < len(queue)
++                ):
++                    if blocked is None:
++                        blocked, stop_at = decode_req, i + 4
++                    # Re-evaluate eviction credit after releasing the prefix.
++                    budget = None
++                    continue
+                 break
+ 
+             # Admission includes evictable pages; allocation needs them physically
+@@ -2399,6 +2432,10 @@
+             num_device_preallocated += 1
+             preallocated_reqs.append(decode_req)
+             indices_to_remove.add(i)
++            if blocked is not None:
++                blocked._passed_once = True
++                logger.info("GLM54_BYPASS head=%s admitted=%s", pre_alloc_fill_len(blocked.req), fill_len)
++                break
+             if self.scheduler.enable_lora:
+                 running_loras.add(decode_req.req.lora_id)
+ 

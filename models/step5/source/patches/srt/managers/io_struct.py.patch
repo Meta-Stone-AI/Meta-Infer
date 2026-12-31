@@ -1,0 +1,18 @@
+--- a/srt/managers/io_struct.py
++++ b/srt/managers/io_struct.py
+@@ -1906,6 +1906,7 @@
+     spec_verify_ct: Optional[List[int]] = None
+     # Accepted drafts
+     spec_num_correct_drafts: Optional[List[int]] = None
++    spec_extra_proposals: Optional[List[int]] = None
+     spec_num_block_accept_tokens: Optional[List[int]] = None
+     spec_num_cap_tokens: Optional[List[int]] = None
+     # Acceptance histogram
+@@ -1994,6 +1995,7 @@
+     spec_verify_ct: Optional[List[int]] = None
+     # Accepted drafts
+     spec_num_correct_drafts: Optional[List[int]] = None
++    spec_extra_proposals: Optional[List[int]] = None
+     spec_num_block_accept_tokens: Optional[List[int]] = None
+     spec_num_cap_tokens: Optional[List[int]] = None
+     # Acceptance histogram

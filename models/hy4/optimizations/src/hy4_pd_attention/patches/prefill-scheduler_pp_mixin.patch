@@ -1,0 +1,41 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -300,6 +300,9 @@
+
+         """
+         self.init_pp_loop_state()
++        early_last_kv = self._hy4_pp_early_last_kv_enabled()
++        last_kv_pending = None
++        self._hy4_pp_last_kv_checkpointed = set()
+
+         # PD additional state initialization
+         tmbs = [None] * self.pp_loop_size
+@@ -312,6 +315,9 @@
+             server_is_idle = True
+             for mb_id in range(self.pp_loop_size):
+                 self.increment_scheduler_iterations()
++                if last_kv_pending is not None:
++                    self._hy4_pp_submit_last_kv(*last_kv_pending)
++                    last_kv_pending = None
+                 self.running_batch = self.running_mbs[mb_id]
+                 self.last_batch = self.last_mbs[mb_id]
+                 next_first_rank_mb_id = (
+@@ -368,6 +374,9 @@
+                 if cur_batch:
+                     if self.enable_staging:
+                         self.maybe_prefetch_staging_for_batch(cur_batch)
++                    final_kv = (
++                        self._hy4_pp_capture_last_kv(cur_batch) if early_last_kv else ()
++                    )
+                     result, self.launch_event = self._pp_launch_batch(
+                         mb_id,
+                         cur_batch,
+@@ -375,6 +384,8 @@
+                         self.mb_metadata,
+                         self.last_rank_comm_queue,
+                     )
++                    if final_kv:
++                        last_kv_pending = (final_kv, self.launch_event)
+                 if get_parallel().pp_async_batch_depth == 0:
+                     next_pp_outputs, next_batch_result, d2h_event = (
+                         self._pp_commit_send_output_work_and_preprocess_output_tensors(

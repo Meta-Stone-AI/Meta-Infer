@@ -1,0 +1,66 @@
+--- a/srt/layers/layernorm.py
++++ b/srt/layers/layernorm.py
+@@ -1318,7 +1318,10 @@
+             )
+         else:
+             return self.forward_native(x)
++
+ 
++from mi_runtime import MODEL as _mi_norm_model
++_step5_norm = _mi_norm_model == "step5"
+ 
+ class GemmaRMSNorm(BaseFusedOp):
+     supports_non_attn_tp_allreduce = True
+@@ -1327,9 +1330,15 @@
+         self,
+         hidden_size: int,
+         eps: float = 1e-6,
++        *,
++        weight_dtype: Optional[torch.dtype] = None,
+     ) -> None:
+         super().__init__()
+-        self.weight = nn.Parameter(torch.zeros(hidden_size))
++        from mi_runtime import MODEL
++        if weight_dtype is not None and MODEL != "step5":
++            raise ValueError("weight_dtype is a Step5 normalization option")
++        # Keep the native v4 refresh_gemma_weight and in-place graph buffer.
++        self.weight = nn.Parameter(torch.zeros(hidden_size, dtype=weight_dtype))
+         self.variance_epsilon = eps
+         self.register_buffer(
+             "gemma_weight", torch.ones_like(self.weight), persistent=False
+@@ -1355,6 +1364,14 @@
+         residual: Optional[torch.Tensor] = None,
+         post_residual_addition: Optional[torch.Tensor] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
++        # Idle ranks can reach this public op with zero rows. CUDA norm
++        # launchers need a nonempty grid; retain the usual residual contract.
++        if _step5_norm and x.numel() == 0:
++            if residual is not None:
++                if post_residual_addition is not None:
++                    residual = residual + post_residual_addition
++                return x, residual
++            return x
+         needs_reshape = x.dim() != 2 and residual is None
+         if needs_reshape:
+             original_shape = x.shape
+@@ -1366,7 +1383,19 @@
+                 x, residual, self.weight.data, self.variance_epsilon
+             )
+             return x, residual
+-        out = gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
++        if (
++            _step5_norm and x.is_cuda
++            and x.dtype == torch.bfloat16
++            and self.weight.dtype == torch.float32
++        ):
++            # Keep FP32 (1 + weight); casting near -1 before the add loses scale.
++            from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
++                gemma_rmsnorm as mixed_dtype_gemma_rmsnorm,
++            )
++
++            out = mixed_dtype_gemma_rmsnorm(x, self.weight, self.variance_epsilon)
++        else:
++            out = gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+         if needs_reshape:
+             out = out.reshape(original_shape)
+         return out

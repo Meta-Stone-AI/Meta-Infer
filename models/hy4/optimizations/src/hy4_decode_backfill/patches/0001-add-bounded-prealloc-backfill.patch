@@ -1,0 +1,136 @@
+--- decode.py
++++ decode.py
+@@ -23,6 +23,7 @@
+ import contextlib
+ import hashlib
+ import logging
++import os
+ import random
+ import time
+ from collections import deque
+@@ -470,8 +471,32 @@
+     move_epoch: int
+     page_size: int
+     refresh: Callable[[], Tuple[Any, Optional[List]]]
++
++
++class _DecodeBackfillBudget:
++    """Track successful bypasses until the blocked request leaves the queue."""
++
++    def __init__(self, limit: int):
++        self.limit = limit
++        self.admitted = {}
++
++    def prune(self, live_rids):
++        self.admitted = {
++            rid: count for rid, count in self.admitted.items() if rid in live_rids
++        }
++
++    def note_blocked(self, rid):
++        first = rid not in self.admitted
++        self.admitted.setdefault(rid, 0)
++        return first
++
++    def can_scan(self, rid, distance):
++        return self.admitted[rid] < self.limit and distance <= 8
+ 
++    def note_admitted(self, rid):
++        self.admitted[rid] += 1
+ 
++
+ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+     """
+     Store the requests that are preallocating.
+@@ -541,6 +566,22 @@
+         self.max_total_num_tokens = max_total_num_tokens
+         self.pp_rank = parallel.pp_rank
+         self.pp_size = parallel.pp_size
++        limit = int(os.environ.get("METAINFER_HY4_DECODE_BACKFILL_LIMIT", "0"))
++        if not 0 <= limit <= 4:
++            raise ValueError("METAINFER_HY4_DECODE_BACKFILL_LIMIT must be between 0 and 4")
++        self._backfill_budget = (
++            _DecodeBackfillBudget(limit)
++            if limit
++            and self.pp_size == 1
++            and not scheduler.enable_priority_scheduling
++            and not scheduler.enable_lora
++            and not scheduler.enable_hisparse
++            and not scheduler.enable_decode_hicache
++            and get_disagg().disaggregation_decode_host_receive_threshold >= 1
++            else None
++        )
++        if self._backfill_budget is not None and self.tp_rank == 0:
++            logger.info("HY4 decode backfill enabled limit=%d lookahead=8", limit)
+         self.num_reserved_decode_tokens = num_reserved_decode_tokens
+         self.transfer_backend = transfer_backend
+         # Queue for requests pending pre-allocation
+@@ -1672,7 +1713,10 @@
+         self._resolve_pending_reqs()
+         self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
+         rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
++        budget = self._backfill_budget
+         if not self.queue:
++            if budget is not None:
++                budget.admitted.clear()
+             # Nothing to preallocate: skip the capacity budgets below.
+             return [], []
+ 
+@@ -1762,9 +1806,18 @@
+             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
+             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
+ 
+-        # Then, preallocate the remaining requests if possible
++        # Then, preallocate the remaining requests if possible.
++        if budget is not None and budget.admitted:
++            budget.prune({entry.req.rid for entry in queue})
++        blocked_at = None
++        blocked_rid = None
+         self.host_pool_blocked = False
+         for i, decode_req in enumerate(queue):
++            if blocked_at is not None:
++                if not budget.can_scan(blocked_rid, i - blocked_at):
++                    break
++                if decode_req.is_rebootstrap or pre_alloc_fill_len(decode_req.req) > 131072:
++                    continue
+             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+                 continue
+ 
+@@ -1909,7 +1962,21 @@
+                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                     self.tree_cache.unlock(decode_req.req.lock)
+                     decode_req.req.lock = None
+-                break
++                if budget is None or window_allocatable_tokens is not None:
++                    break
++                if blocked_at is None:
++                    blocked_at = i
++                    blocked_rid = decode_req.req.rid
++                    first_block = budget.note_blocked(blocked_rid)
++                    if first_block and self.tp_rank == 0:
++                        logger.info(
++                            "HY4 decode prealloc blocked fill=%d need=%d available=%d queue=%d",
++                            fill_len,
++                            full_required_for_admission,
++                            full_allocatable_tokens,
++                            len(queue),
++                        )
++                continue
+ 
+             if window_allocatable_tokens is not None:
+                 reclaim_error = self._reclaim_prealloc_capacity(
+@@ -2031,6 +2098,15 @@
+                     fill_len=fill_len,
+                 )
+             num_device_preallocated += 1
++            if blocked_at is not None:
++                budget.note_admitted(blocked_rid)
++                if self.tp_rank == 0:
++                    logger.info(
++                        "HY4 decode backfill admitted fill=%d head_fill=%d bypasses=%d",
++                        fill_len,
++                        pre_alloc_fill_len(queue[blocked_at].req),
++                        budget.admitted[blocked_rid],
++                    )
+             preallocated_reqs.append(decode_req)
+             indices_to_remove.add(i)
+             if self.scheduler.enable_lora:

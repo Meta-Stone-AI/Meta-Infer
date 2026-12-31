@@ -1,0 +1,12 @@
+--- a/mla/_sparse_mla_sm120/_api.py
++++ b/mla/_sparse_mla_sm120/_api.py
+@@ -463,6 +463,9 @@
+     extra_fp4: bool = False,
+ ) -> int:
+     bytes_per_token = 288 if extra_fp4 else _bytes_per_token_for_model_type(model_type)
++    if not extra_fp4 and model_type == _MODEL_TYPE_GLM_NSA and kv_cache.ndim >= 3:
++        if kv_cache.shape[-1] == 464:
++            bytes_per_token = 464
+     if kv_cache.ndim == 2:
+         block_bytes = int(kv_cache.shape[1])
+         if block_bytes % bytes_per_token != 0:

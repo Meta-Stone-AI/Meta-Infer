@@ -1,0 +1,18 @@
+--- a/sglang/srt/managers/scheduler.py
++++ b/sglang/srt/managers/scheduler.py
+@@ -288,6 +288,7 @@
+     schedule_batch_field_names,
+     schedule_batch_field_values,
+ )
++from sglang.srt.managers.glm54_bounded_spf import bounded_spf_budget
+ from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+ from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+ from sglang.srt.managers.scheduler_components.batch_result_processor import (
+@@ -5744,6 +5745,7 @@
+             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
+             if dynamic_size is not None:
+                 chunked_prefill_size = dynamic_size
++        chunked_prefill_size = bounded_spf_budget(self, chunked_prefill_size)
+         max_prefill_tokens = self.max_prefill_tokens
+         num_mixed_decode_tokens = len(running_batch.reqs) if self.is_mixed_chunk else 0
+ 

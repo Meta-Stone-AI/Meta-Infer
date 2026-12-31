@@ -1,0 +1,35 @@
+--- a/srt/arg_groups/validation_hook.py
++++ b/srt/arg_groups/validation_hook.py
+@@ -240,9 +240,22 @@
+             "PD prefill"
+         )
+     elif cfg.speculative_algorithm is not None:
++        from mi_runtime import MODEL, ROLE
++        step5_pd_prefill = False
++        if MODEL == "step5" and ROLE == "prefill" and envs.SGLANG_ENABLE_PP_SPEC.get():
++            from sglang.srt.arg_groups.model_override_base import model_config_of
++            from sglang.srt.configs.step5 import get_step5_text_config
++            step5_pd_prefill = (
++                envs.METAINFER_STEP5_ENABLE_HETEROGENEOUS_PD.get()
++                and cfg.disaggregation_mode == "prefill"
++                and cfg.disaggregation_transfer_backend == "mooncake"
++                and cfg.enable_multi_layer_eagle
++                and cfg.pp_size == 2
++                and get_step5_text_config(model_config_of(cfg).hf_config) is not None
++            )
+         assert (
+             cfg.speculative_algorithm.upper() == "EAGLE"
+-            and not cfg.enable_multi_layer_eagle
++            and (not cfg.enable_multi_layer_eagle or step5_pd_prefill)
+         ), (
+             "Pipeline parallelism currently only supports EAGLE "
+             "(non-multi-layer) speculative decoding"
+@@ -253,7 +266,7 @@
+             # topk_index / hidden states through RelayPayload; the gated
+             # flow replaces that relay with its own and does not carry
+             # those fields.
+-            assert cfg.disaggregation_mode == "null", (
++            assert cfg.disaggregation_mode == "null" or step5_pd_prefill, (
+                 "SGLANG_ENABLE_PP_SPEC is not compatible with --disaggregation-mode"
+             )
+             # The PP relay slices spec results with the configured

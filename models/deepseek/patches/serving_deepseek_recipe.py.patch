@@ -1,0 +1,11 @@
+--- a/srt/entrypoints/openai/serving_deepseek_recipe.py
++++ b/srt/entrypoints/openai/serving_deepseek_recipe.py
+@@ -172,6 +172,8 @@
+         effort = _numeric_effort(effort)
+         if effort is None or effort == "none":
+             effort = self._default_effort
++        if self._spec == "dsv41":
++            effort = {"low": 50, "high": 75, "xhigh": 75, "max": 100}.get(effort, effort)
+         budget = None
+         if effort is not None and not isinstance(effort, str):
+             if self._spec != "dsv41":

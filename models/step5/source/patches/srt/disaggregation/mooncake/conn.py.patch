@@ -1,0 +1,189 @@
+--- a/srt/disaggregation/mooncake/conn.py
++++ b/srt/disaggregation/mooncake/conn.py
+@@ -3,6 +3,10 @@
+ # pages as DSA state, independently from the sharded target KV payload.
+ from mi_runtime import MODEL as _mi_model
+ from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
++
++if _mi_model == "step5":
++    from sglang.srt.disaggregation.mooncake import step5_kv_transfer
++    from sglang.srt.disaggregation.mooncake.step5_heterogeneous import SendBuffer as Step5SendBuffer
+ 
+ import concurrent.futures
+ import dataclasses
+@@ -201,6 +205,9 @@
+     staging_base_ptr: int = 0
+     staging_total_size: int = 0
+     dst_aux_item_lens: Optional[List[int]] = None
++    if _mi_model == "step5":
++        step5_layout: bytes = b""
++        step5_transfer_layout: object = None
+     staging: Optional[StagingRegisterInfo] = None
+ 
+     if _mi_hy4:
+@@ -313,6 +320,7 @@
+                     else []
+                 ),
+                 dst_draft_rows_dcp_collapsed=(len(msg) > 21 and msg[21] == b"1"),
++                **({"step5_layout": msg[22] if len(msg) == 23 else b""} if _mi_model == "step5" else {}),
+                 # Note: always put the staging field at the final
+                 staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
+             )
+@@ -1119,9 +1127,12 @@
+         previous registration's verdict still stands. Returns the rejection
+         reason, if any.
+         """
+-        kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
+-        fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
+-        mismatch = kv_layout_mismatch or state_mismatch
++        if _mi_model == "step5":
++            fully_checked, mismatch = step5_kv_transfer.register(self, decode_kv_args)
++        else:
++            kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
++            fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
++            mismatch = kv_layout_mismatch or state_mismatch
+         self.check_peer_aux_buffer_count(
+             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
+         )
+@@ -4229,6 +4240,7 @@
+                             f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
+                         )
+         else:
++            step5_buffer = Step5SendBuffer(self.engine, self.kv_args.gpu_id) if _mi_model == "step5" else None
+             while True:
+                 kv_chunk: Optional[TransferKVChunk] = None
+                 try:
+@@ -4237,6 +4249,8 @@
+                     # the worker: FastQueue.get() blocks indefinitely, so checking
+                     # _stopped alone can never wake a parked worker during a role switch.
+                     if kv_chunk is None:
++                        if step5_buffer is not None:
++                            step5_buffer.close()
+                         break
+                     if self.enable_trace:
+                         kv_chunk.trace_ctx.rebuild_thread_context()
+@@ -4289,7 +4303,8 @@
+                     # so the scheduler is never blocked — chunk pipelining is
+                     # preserved. Uses the device captured at spawn time
+                     # (self._transfer_device), not the thread's default (device 0).
+-                    torch.cuda.synchronize(self._transfer_device)
++                    if _mi_model != "step5":
++                        torch.cuda.synchronize(self._transfer_device)
+ 
+                     if (
+                         self.enable_staging
+@@ -4350,6 +4365,9 @@
+                                 target_rank_registration_info.requires_dcp_relayout
+                             )
+                             chunked_dst_device_kv_indice = None
++                            if step5_buffer is not None and is_dcp_transfer:
++                                self.conclude_failure(bootstrap_room=kv_chunk.room, failure_reason="Step5 forbids DCP")
++                                break
+                             if is_dcp_transfer:
+                                 if req.dst_device_kv_indices is not None:
+                                     raise RuntimeError(
+@@ -4366,6 +4384,16 @@
+                                         req.dst_device_kv_indices[kv_chunk.index_slice]
+                                     )
+ 
++                                if step5_buffer is not None:
++                                    plan = target_rank_registration_info.step5_transfer_layout
++                                    try:
++                                        step5_kv_transfer.validate(plan, kv_chunk, req, chunked_dst_kv_indice)
++                                    except (IndexError, TypeError, ValueError) as exc:
++                                        self._poison_unsettled_send(kv_chunk.room)
++                                        self.conclude_failure(bootstrap_room=kv_chunk.room,
++                                                              failure_reason=f"Invalid Step5 PD indices: {exc}")
++                                        break
++                                    transfer_step5 = lambda blocks: self._transfer_data(req.mooncake_session_id, blocks)
+                                 # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
+                                 # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
+                                 if len(chunked_dst_kv_indice) < len(
+@@ -4386,15 +4414,21 @@
+                                         ]
+                                     )
+ 
+-                            skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
+-                                target_rank_registration_info
+-                            )
++                            if step5_buffer is not None:
++                                skip_kv = skip_state = False
++                            else:
++                                skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
++                                    target_rank_registration_info
++                                )
+                             if (
+                                 len(kv_chunk.prefill_kv_indices) == 0
+                                 or not self.kv_args.kv_data_ptrs
+                                 or skip_kv
+                             ):
+                                 ret = 0
++                            elif step5_buffer is not None:
++                                ret = step5_buffer.send(transfer_step5, plan.full, kv_chunk.prefill_kv_indices,
++                                                        chunked_dst_kv_indice, plan.head)
+                             elif is_dcp_transfer:
+                                 dcp_token_item_lens = (
+                                     target_rank_registration_info.dcp_token_item_lens
+@@ -4510,12 +4544,15 @@
+                                     and not skip_state
+                                     and is_request_peer
+                                 ):
+-                                    state_rc = self.maybe_send_extra(
+-                                        req,
+-                                        kv_chunk.state_indices,
+-                                        executor,
+-                                        target_rank_registration_info,
+-                                    )
++                                    if step5_buffer is not None:
++                                        state_rc = step5_kv_transfer.send_state(step5_buffer, transfer_step5, plan, kv_chunk, req)
++                                    else:
++                                        state_rc = self.maybe_send_extra(
++                                            req,
++                                            kv_chunk.state_indices,
++                                            executor,
++                                            target_rank_registration_info,
++                                        )
+                                     # Before the Failed check: an ABORT during the
+                                     # send also marks the room Failed.
+                                     if state_rc != 0:
+@@ -4554,7 +4591,7 @@
+                                         target_rank_registration_info.dst_aux_ptrs,
+                                         target_rank_registration_info.dst_aux_item_lens,
+                                     )
+-                                    if is_request_peer
++                                    if is_request_peer and (step5_buffer is None or self.pp_rank == self.pp_size - 1)
+                                     else 0
+                                 )
+                                 if ret != 0:
+@@ -4651,6 +4688,8 @@
+                         # waits for a send it will never finish.
+                         self.record_failure(kv_chunk.room, f"Transfer worker failed: {e}")
+                         self.update_status(kv_chunk.room, KVPoll.Failed)
++                    if step5_buffer is not None:
++                        step5_buffer.close()
+                     raise RuntimeError(
+                         f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
+                     )
+@@ -4901,6 +4940,14 @@
+ 
+         if trace_ctx is None:
+             trace_ctx = TraceNullContext()
++
++        if _mi_model == "step5":
++            # Compose the producer streams without a device-wide barrier.
++            # The index copy has its own completion event in the worker.
++            stream = torch.cuda.current_stream(self._transfer_device)
++            if wait_event is not None:
++                stream.wait_event(wait_event)
++            wait_event = stream.record_event()
+ 
+         self.transfer_queues[shard_idx].put(
+             TransferKVChunk(
+@@ -5157,6 +5204,7 @@
+                     *self.kv_args.kv_item_lens,
+                 ),
+                 b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
++                *([step5_kv_transfer.encode(self.kv_args)] if _mi_model == "step5" else []),
+             ]
+ 
+     def build_receiver_metadata_message(

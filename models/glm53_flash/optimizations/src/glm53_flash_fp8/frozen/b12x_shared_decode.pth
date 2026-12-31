@@ -1,0 +1,2 @@
+/opt/meta-infer/glm_flash/sm12x
+import b12x_shared_decode_hook; b12x_shared_decode_hook.install()

@@ -1,0 +1,251 @@
+{
+  "engine": "sglang",
+  "release": "hy41-flash-nvfp4-sm120-1p1d",
+  "roles": {
+    "prefill": {
+      "gpus": 4,
+      "options": {
+        "--quantization": [
+          "modelopt_fp4"
+        ],
+        "--tp-size": [
+          "2"
+        ],
+        "--cuda-graph-backend-prefill": [
+          "disabled"
+        ],
+        "--enable-cache-report": [],
+        "--port": [
+          "32151"
+        ],
+        "--mem-fraction-static": [
+          "0.9"
+        ],
+        "--enable-prefill-cp": [],
+        "--attn-cp-size": [
+          "2"
+        ],
+        "--random-seed": [
+          "42"
+        ],
+        "--cp-strategy": [
+          "interleave"
+        ],
+        "--enable-cp-decode-attn-tp": [],
+        "--chunked-prefill-size": [
+          "6528"
+        ],
+        "--kv-cache-dtype": [
+          "fp8_e4m3"
+        ],
+        "--dsa-prefill-backend": [
+          "flashmla_sparse"
+        ],
+        "--dsa-decode-backend": [
+          "flashmla_sparse"
+        ],
+        "--max-total-tokens": [
+          "1050624"
+        ],
+        "--pp-size": [
+          "2"
+        ],
+        "--ep-size": [
+          "2"
+        ],
+        "--max-running-requests": [
+          "48"
+        ],
+        "--page-size": [
+          "64"
+        ],
+        "--disaggregation-mode": [
+          "prefill"
+        ],
+        "--disaggregation-bootstrap-port": [
+          "32250"
+        ],
+        "--disaggregation-transfer-backend": [
+          "mooncake"
+        ],
+        "--pp-async-batch-depth": [
+          "1"
+        ],
+        "--context-length": [
+          "1048576"
+        ]
+      },
+      "env": {
+        "METAINFER_HY41_FLASH_FP8_ALL_GATHER": "1",
+        "METAINFER_HY41_FLASH_FP8_ALL_REDUCE": "1",
+        "METAINFER_HY41_FLASH_CP_AUDIT": "0",
+        "METAINFER_HY41_FLASH_ENABLE_PREFILL_CP": "1",
+        "METAINFER_HY41_FLASH_CP_IHC": "1",
+        "METAINFER_HY41_FLASH_ENGRAM_IPC": "0",
+        "METAINFER_HY41_FLASH_PACK_KV": "1",
+        "METAINFER_HY41_FLASH_PD_CP": "1",
+        "METAINFER_HY41_FLASH_TRANSFER_INDEX_TAIL": "1",
+        "METAINFER_HY41_FLASH_ENABLE_PP2": "1",
+        "METAINFER_HY41_FLASH_PROJECTION_DTYPE": "fp8",
+        "METAINFER_HY41_FLASH_SM120_PREFILL": "1",
+        "METAINFER_HY41_FLASH_TAIL_AUDIT": "0",
+        "METAINFER_HY41_FLASH_SHARED_EXPERT_W5": "1",
+        "METAINFER_HY41_FLASH_NARROW_GEMM_W5": "1",
+        "METAINFER_HY41_FLASH_FP8_TRANSFER": "1",
+        "NCCL_P2P_LEVEL": "SYS",
+        "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES": "16384",
+        "SGLANG_ENABLE_PCIE_IPC_ALLREDUCE": "0",
+        "SGLANG_FLASHINFER_MOE_FUSED_FINALIZE": "0",
+        "SGLANG_PCIE_IPC_MAX_NUMEL": "1105920"
+      }
+    },
+    "decode": {
+      "gpus": 4,
+      "options": {
+        "--quantization": [
+          "modelopt_fp4"
+        ],
+        "--tp-size": [
+          "4"
+        ],
+        "--cuda-graph-backend-prefill": [
+          "disabled"
+        ],
+        "--speculative-algorithm": [
+          "DFLY"
+        ],
+        "--speculative-dfly-block-size": [
+          "5"
+        ],
+        "--enable-cache-report": [],
+        "--port": [
+          "32152"
+        ],
+        "--mem-fraction-static": [
+          "0.965"
+        ],
+        "--random-seed": [
+          "42"
+        ],
+        "--chunked-prefill-size": [
+          "6528"
+        ],
+        "--kv-cache-dtype": [
+          "fp8_e4m3"
+        ],
+        "--dsa-prefill-backend": [
+          "flashmla_sparse"
+        ],
+        "--dsa-decode-backend": [
+          "flashmla_sparse"
+        ],
+        "--max-total-tokens": [
+          "1050624"
+        ],
+        "--cuda-graph-bs-decode": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "17",
+          "18",
+          "19",
+          "20",
+          "21",
+          "22",
+          "24",
+          "26",
+          "28",
+          "30",
+          "32",
+          "34",
+          "36",
+          "38",
+          "40",
+          "42",
+          "44",
+          "46",
+          "48"
+        ],
+        "--disaggregation-decode-enable-radix-cache": [],
+        "--max-running-requests": [
+          "48"
+        ],
+        "--page-size": [
+          "64"
+        ],
+        "--disaggregation-mode": [
+          "decode"
+        ],
+        "--disaggregation-bootstrap-port": [
+          "32250"
+        ],
+        "--disaggregation-transfer-backend": [
+          "mooncake"
+        ],
+        "--context-length": [
+          "1048576"
+        ]
+      },
+      "env": {
+        "METAINFER_HY41_FLASH_FP8_ALL_GATHER": "1",
+        "METAINFER_HY41_FLASH_FP8_ALL_REDUCE": "1",
+        "METAINFER_HY41_FLASH_CP_AUDIT": "0",
+        "METAINFER_HY41_FLASH_DEFER_VERIFY": "1",
+        "METAINFER_HY41_FLASH_ENGRAM_IPC": "0",
+        "METAINFER_HY41_FLASH_PACK_KV": "1",
+        "METAINFER_HY41_FLASH_PD_AUDIT": "0",
+        "METAINFER_HY41_FLASH_PD_DFLY": "1",
+        "METAINFER_HY41_FLASH_TRANSFER_INDEX_TAIL": "1",
+        "METAINFER_HY41_FLASH_PROJECTION_DTYPE": "fp8",
+        "METAINFER_HY41_FLASH_SM120_PREFILL": "1",
+        "METAINFER_HY41_FLASH_TAIL_AUDIT": "0",
+        "METAINFER_HY41_FLASH_SHARED_EXPERT_W5": "1",
+        "METAINFER_HY41_FLASH_NARROW_GEMM_W5": "1",
+        "METAINFER_HY41_FLASH_WIDE_SHARED_EXPERT_W5": "1",
+        "METAINFER_HY41_FLASH_WIDE_NARROW_GEMM_W5": "1",
+        "METAINFER_HY41_FLASH_FP8_TRANSFER": "1",
+        "NCCL_P2P_LEVEL": "SYS",
+        "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES": "16384",
+        "SGLANG_ENABLE_PCIE_IPC_ALLREDUCE": "1",
+        "SGLANG_FLASHINFER_MOE_FUSED_FINALIZE": "1",
+        "SGLANG_PCIE_IPC_MAX_NUMEL": "1105920"
+      }
+    },
+    "router": {
+      "gpus": 0,
+      "port": 32153,
+      "colocated": true,
+      "options": {
+        "--policy": [
+          "round_robin"
+        ],
+        "--request-timeout-secs": [
+          "1200"
+        ],
+        "--log-level": [
+          "info"
+        ],
+        "--chat-routing": [
+          "legacy"
+        ],
+        "--shutdown-drain-secs": [
+          "0"
+        ]
+      },
+      "env": {}
+    }
+  }
+}

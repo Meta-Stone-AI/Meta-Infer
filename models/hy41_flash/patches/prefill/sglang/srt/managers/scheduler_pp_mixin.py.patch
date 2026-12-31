@@ -1,0 +1,13 @@
+--- a/srt/managers/scheduler_pp_mixin.py
++++ b/srt/managers/scheduler_pp_mixin.py
+@@ -348,6 +348,10 @@
+                     batch = prefill_plan.batch_to_run
+                     self.running_batch = prefill_plan.running_batch
+                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
++                    # Match non-pipelined PD prefill for prefix hits and slot reuse.
++                    batch = self.ngram_embedding_manager.prepare_for_forward(
++                        batch, chunked_req=self.chunked_req
++                    )
+                 self.mbs[mb_id] = batch
+                 self.running_mbs[mb_id] = self.running_batch
+ 

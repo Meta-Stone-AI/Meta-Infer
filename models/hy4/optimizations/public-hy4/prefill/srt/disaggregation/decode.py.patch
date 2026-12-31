@@ -1,0 +1,55 @@
+--- a/srt/disaggregation/decode.py
++++ b/srt/disaggregation/decode.py
+@@ -173,6 +173,10 @@
+ from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
+ from sglang.srt.utils.device import async_h2d
+ from sglang.srt.utils.network import NetworkAddress
++from sglang.srt.utils.request_lifecycle_logger import (
++    REQUEST_LIFECYCLE_LOG_ENABLED,
++    log_request_lifecycle,
++)
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+ 
+ logger = logging.getLogger(__name__)
+@@ -1477,9 +1481,12 @@
+             if poll == KVPoll.Bootstrapping:
+                 pass
+             elif poll == KVPoll.WaitingForInput:
++                if REQUEST_LIFECYCLE_LOG_ENABLED and not decode_req.waiting_for_input:
++                    log_request_lifecycle("decode.bootstrap.finished", decode_req.req)
+                 decode_req.waiting_for_input = True
+                 decode_req.req.time_stats.set_bootstrap_done_time()
+             elif poll == KVPoll.Failed:
++                log_request_lifecycle("decode.bootstrap.error", decode_req.req)
+                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+                 is_propagated = False
+                 try:
+@@ -3691,6 +3698,7 @@
+ 
+             if poll == KVPoll.Failed:
+                 outcomes[decode_req.req.rid] = True
++                log_request_lifecycle("decode.kv_transfer.error", decode_req.req)
+                 self._abort_failed_transfer(decode_req)
+                 error_message = (
+                     f"Decode transfer failed for request rank={self.tp_rank} "
+@@ -3778,6 +3786,7 @@
+                             num_host_staged_landed += 1
+                             continue
+                 self._commit_transfer_to_req(decode_req)
++                log_request_lifecycle("decode.kv_transfer.finished", decode_req.req)
+                 # The peer wrote its last byte.
+                 end_network_transfer(
+                     kv_storage_of(
+@@ -4441,6 +4450,12 @@
+         # leaves again before the merge.
+         move(can_run_list, self.running_reqs)
+ 
++        if REQUEST_LIFECYCLE_LOG_ENABLED:
++            for req in can_run_list:
++                if req.time_stats.forward_entry_time == 0.0:
++                    log_request_lifecycle(
++                        "scheduler.admitted", req, side="decode"
++                    )
+         set_time_batch(can_run_list, "set_forward_entry_time")
+ 
+         # construct a schedule batch with those requests and mark as decode

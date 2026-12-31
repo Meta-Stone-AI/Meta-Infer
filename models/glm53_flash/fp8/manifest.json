@@ -1,0 +1,56 @@
+{
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/tilelang_kernel.py": [
+    {
+      "method": "patch",
+      "source": "tilelang_kernel.py.patch",
+      "source_sha256": "3f5557c8c050d68e1f799da3951eaf28128bb1fe618ead7b92d254012b45ca3d",
+      "base_sha256": "1437519e79f54b1094d2435c1dad215c181fc2c4515b52ef044f46f2ae067abb",
+      "output_sha256": "22fbc5e06358346b601efe8f6d3d2c05560b515ec3f026bd6f125c79cffca4e2"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/attention/fla/kda.py": [
+    {
+      "method": "patch",
+      "source": "kda.py.patch",
+      "source_sha256": "4838bc8d8bd396a73e8daeccb9c340e628a28d73bb1d15be0b48fa41b7226246",
+      "base_sha256": "559c56d23c66b3ac6a6a0442fa2f77399356b95c990859a35457a6c6da3605a3",
+      "output_sha256": "9b8503bf06948604e41c029962a508d9aa8965c62e01d3ee210685b1f63f137a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py": [
+    {
+      "method": "patch",
+      "source": "fused_moe_triton_kernels.py.patch",
+      "source_sha256": "e40bfdccd671252dc7876cd2fd632f421bb7e10c6d3c7e6687655a243229c669",
+      "base_sha256": "60ff9c826b5519d99e1bf855afab7159e2d7197a0340e6838f7bdd8965762474",
+      "output_sha256": "87b2486e6ad6c680f4bcd8123d363f21b5d7f65464a75c20d0b8301fe4e7488a"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/layers/cp/cp_decode_attn_tp.py": [
+    {
+      "method": "patch",
+      "source": "cp_decode_attn_tp.py.patch",
+      "source_sha256": "5138c241dbbe96a23e4a217e6877a7f1a1ee49a79f9cca9e7cb089468783598c",
+      "base_sha256": "e8f071ef3fa44788ee5d0559ba25457b462fcc38b5f96837d7904717bcf5babd",
+      "output_sha256": "61322249ad83cbda05b3dc933c1993486dcefaa4594184f5b5048bb7dafcf162"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/srt/models/glm5_next.py": [
+    {
+      "method": "patch",
+      "source": "glm5_next.py.patch",
+      "source_sha256": "0285179cfca69830227be452c50437a2aa756e593ff4ee8967f804fa03bec380",
+      "base_sha256": "982bc154ce1cd989871f278756faae496feef44922d5c0d70a0fb02344acceca",
+      "output_sha256": "d753f68f335013a7e7fc9b6cbbe206a82f8b7c1d610ef942d8cf175e11c97844"
+    }
+  ],
+  "/sgl-workspace/sglang/python/sglang/kernels/ops/layernorm/mhc.py": [
+    {
+      "method": "patch",
+      "source": "mhc.py.patch",
+      "source_sha256": "090b14f2c118b1babbd49ea3ca72f2d72390a6b8e1677cc2d30bfa509f69a9e0",
+      "base_sha256": "fc288ef69c02fb91b5242548f424428101ae09a2127dec5338541f7242afbc4f",
+      "output_sha256": "1709839e508ef26014d95094485a3a01a40080664fc0fece4f48a8b0dea81585"
+    }
+  ]
+}

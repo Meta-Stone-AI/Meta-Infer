@@ -1,0 +1,44 @@
+--- a/opt/meta-infer/hy4-decode/sglang/srt/layers/attention/dsa_backend.py
++++ b/opt/meta-infer/hy4-decode/sglang/srt/layers/attention/dsa_backend.py
+@@ -1059,6 +1059,9 @@
+             and self.attn_dcp_size == 1
+         )
+         self._logged_hyv4_flashinfer_prefill = False
++        hy4_tile = os.getenv("METAINFER_HY4_DCP_MLA32_TILE", "")
++        self._hy4_dcp_mla32_tile = tuple(map(int, hy4_tile.split(","))) if hy4_tile else ()
++        self._hy4_dcp_mla32_logged = False
+         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
+             self.device_sm_major,
+             self.kv_cache_dtype,
+@@ -4460,6 +4463,31 @@
+             dcp_size=self.attn_dcp_size,
+             dcp_rank=self.attn_dcp_rank,
+         )
++        if (
++            self._hy4_dcp_mla32_tile
++            and self.device_capability == (12, 0) and self.attn_dcp_size == 4
++            and rows >= 80 and heads == 32 and v_head_dim == 512
++            and q_rope is not None and q_rope.shape[-1] == 64
++            and q_nope.dtype == q_rope.dtype == torch.bfloat16 and q_nope.shape[-1] == 512
++            and kv_cache.shape[-1] == 656 and kv_cache.element_size() == 1 and kv_cache.is_contiguous()
++            and local_page_table.shape == (rows, 2048) and local_page_table.is_contiguous()
++            and owned_counts.dtype == torch.int32 and owned_counts.is_contiguous()
++            and owned_counts.numel() == rows
++            and attn_sink is not None and attn_sink.dtype == torch.float32 and attn_sink.shape == (8,)
++            and attn_sink.is_contiguous()
++        ):
++            from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import hy4_dcp_mla32_hybrid_noftz
++
++            if not self._hy4_dcp_mla32_logged:
++                logger.info("HY4 DCP sparse MLA32 hybrid heads with non-flushing fused sink active, rows=%d tile=%s",
++                            rows, self._hy4_dcp_mla32_tile)
++                self._hy4_dcp_mla32_logged = True
++            out, lse = hy4_dcp_mla32_hybrid_noftz(
++                q_nope, q_rope, kv_cache, local_page_table, owned_counts, sm_scale,
++                attn_sink, self.attn_dcp_rank, split_count=768, fold_sink=True,
++            )
++            return out, lse
++
+         stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
+         workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
+         out, lse = triton_sparse_mla_decode_splitk(

@@ -1,0 +1,12 @@
+--- a/tokenizer_manager.py
++++ b/tokenizer_manager.py
+@@ -4432,3 +4432,9 @@
+             req.http_worker_ipc = ipc_name
+     elif isinstance(obj, BaseBatchReq):
+         obj.http_worker_ipcs = [ipc_name] * len(obj.rids)
++
++# Optional reduced greedy head
++import sys as _metainfer_sys
++_metainfer_sys.path.insert(0,"/opt/meta-infer/glm_flash")
++from reduced_greedy_head import install_request_guard
++install_request_guard(TokenizerManager)

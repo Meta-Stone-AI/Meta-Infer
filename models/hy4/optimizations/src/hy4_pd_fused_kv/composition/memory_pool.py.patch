@@ -1,0 +1,28 @@
+--- a/memory_pool.py
++++ b/memory_pool.py
+@@ -5114,6 +5114,16 @@
+             self.write_loc_is_dcp_resolved
+             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
+         ), "the DSA write paths have no resolved-loc variant"
++        if self.dsa_kv_cache_store_fp8 and self.kv_cache_dim == 432:
++            from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import store_rows
++
++            span = self._write_loc_dcp_span
++            store_rows(
++                dst_buffer, loc, cache_k_nope, cache_k_rope,
++                dcp_size=span,
++                dcp_rank=get_parallel().attn_dcp_rank if span > 1 else 0,
++            )
++            return
+         if (
+             _is_hip
+             and self.use_dsa
+@@ -5222,6 +5232,8 @@
+         dst_dtype: Optional[torch.dtype] = None,
+         layer_id_override: Optional[int] = None,
+     ):
++        if self.dsa_kv_cache_store_fp8 and self.kv_cache_dim == 432:
++            raise RuntimeError("Hy4 packed MLA KV must use the FP4 sparse reader")
+         # get k nope and k rope from the kv buffer, and optionally cast them to dst_dtype.
+         layer_id = (
+             layer_id_override if layer_id_override is not None else layer.layer_id

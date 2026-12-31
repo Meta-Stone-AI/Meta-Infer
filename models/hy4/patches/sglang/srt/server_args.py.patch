@@ -1,0 +1,42 @@
+--- a/srt/server_args.py
++++ b/srt/server_args.py
+@@ -14,6 +14,7 @@
+ """Server argument construction, resolution, CLI registration, and network ports."""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import argparse
+ import copy
+@@ -355,13 +356,24 @@
+         resolved["enable_dp_attention"] = resolving_view(self).attn_dp_size > 1
+         return resolved
+ 
+-    LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
+-        "DeepseekV4ForCausalLM",
+-        "MuseGlimmerForConditionalGeneration",
+-        "Cosmos3ForConditionalGeneration",
+-        "Cosmos3EdgeForConditionalGeneration",
+-        "Gemma4ForConditionalGeneration",
+-    )
++    if _mi_hy4:
++        LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
++            "DeepseekV4ForCausalLM",
++            "MuseGlimmerForConditionalGeneration",
++            "Cosmos3ForConditionalGeneration",
++            "Cosmos3EdgeForConditionalGeneration",
++            "HYV4VLForConditionalGeneration",
++            "Gemma4ForConditionalGeneration",
++            "HYV4FlashForConditionalGeneration",
++        )
++    else:
++        LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
++            "DeepseekV4ForCausalLM",
++            "MuseGlimmerForConditionalGeneration",
++            "Cosmos3ForConditionalGeneration",
++            "Cosmos3EdgeForConditionalGeneration",
++            "Gemma4ForConditionalGeneration",
++        )
+ 
+     # The attention-backend allow-list is enforced via
+     # --enable-page-major-kv-layout (implied by the unified pool in

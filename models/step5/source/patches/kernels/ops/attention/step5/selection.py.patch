@@ -1,0 +1,72 @@
+--- a/kernels/ops/attention/step5/selection.py
++++ b/kernels/ops/attention/step5/selection.py
+@@ -87,24 +87,53 @@
+     selected_k = 0
+     indices = region_ids
+     if width > 512:
+-        import flashinfer
++        if torch.cuda.get_device_capability(scores.device)[0] == 12:
++            import os
+ 
+-        from sglang.kernels.ops.attention.step5.selection_triton import (
+-            canonicalize_zero,
+-        )
++            if os.environ.get("SGLANG_ENABLE_DETERMINISTIC_INFERENCE") == "1":
++                if rows >= 8:
++                    from sglang.kernels.ops.attention.step5.selection_triton import (
++                        ordered_topk,
++                    )
++                    indices = ordered_topk(scores)
++                else:
++                    from sglang.kernels.ops.attention.step5.selection_triton import (
++                        canonicalize_zero,
++                    )
++                    ordered_scores = torch.empty_like(scores)
++                    canonicalize_zero(scores, ordered_scores)
++                    indices = ordered_scores.argsort(
++                        dim=-1, descending=True, stable=True
++                    )[:, :512].to(torch.int32).contiguous()
++            else:
++                indices = torch.topk(scores, 512, dim=-1, sorted=False).indices.to(
++                    torch.int32
++                )
++        else:
++            from sglang.kernels.ops.attention.step5.selection_triton import (
++                canonicalize_zero,
++            )
+ 
+-        # Numerical equality includes +0/-0; the library's radix key does not.
+-        # Keep the caller's scores intact, including during graph replay.
+-        ordered_scores = torch.empty_like(scores)
+-        canonicalize_zero(scores, ordered_scores)
+-        _, indices = flashinfer.top_k(
+-            ordered_scores,
+-            512,
+-            sorted=False,
+-            deterministic=True,
+-            tie_break=1,
+-            dsa_graph_safe=True,
+-        )
++            # Preserve signed-zero ties without modifying the input scores.
++            ordered_scores = torch.empty_like(scores)
++            canonicalize_zero(scores, ordered_scores)
++            if torch.cuda.get_device_capability(scores.device)[0] == 12:
++                # Small decode rows are faster with the existing stable sort.
++                indices = ordered_scores.argsort(
++                    dim=-1, descending=True, stable=True
++                )[:, :512]
++                indices = indices.to(torch.int32).contiguous()
++            else:
++                import flashinfer
++
++                _, indices = flashinfer.top_k(
++                    ordered_scores,
++                    512,
++                    sorted=False,
++                    deterministic=True,
++                    tie_break=1,
++                    dsa_graph_safe=True,
++                )
+         selected_k = 512
+     from sglang.kernels.ops.attention.step5.selection_triton import launch
+ 

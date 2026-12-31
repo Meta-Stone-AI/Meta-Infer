@@ -1,0 +1,45 @@
+--- a/srt/distributed/device_communicators/pcie_ipc_ar.py
++++ b/srt/distributed/device_communicators/pcie_ipc_ar.py
+@@ -302,6 +302,7 @@
+             hidden,
+         )
+         self._tune(hidden)
++        self._dsv41_ar=None
+         return True
+ 
+     def prepare(self, *, hidden: int, max_rows: Optional[int] = None) -> None:
+@@ -317,7 +318,17 @@
+             return
+         self._max_rows = max_rows
+         probe = torch.empty((1, hidden), dtype=torch.bfloat16, device=self._device)
+-        self._ensure_workspace(probe)
++        if self._ensure_workspace(probe):
++            from sglang.srt import dsv41_all_reduce_policy
++
++            # The first lookup requires group agreement, which cannot
++            # happen once the decode graphs start capturing.
++            if hasattr(self._workspace, "prepare"):
++                self._workspace.prepare(
++                    [(rows, hidden) for rows in range(1, self.max_numel // hidden + 1)],
++                    dtype=torch.bfloat16,
++                )
++                self._dsv41_ar = dsv41_all_reduce_policy.setup(self, hidden)
+ 
+     def _tune(self, hidden: int) -> None:
+         """Measure the launch tactics for this workspace's shapes.
+@@ -417,10 +428,15 @@
+         if self._bound_stream is None or stream != self._bound_stream:
+             self._workspace.rebind_stream()
+             self._bound_stream = stream
++        if self._dsv41_ar is not None:return self._dsv41_ar.reduce(inp,stream)
+         return self._workspace.all_reduce(inp)
+ 
+     def destroy(self) -> None:
+         if self._workspace is not None:
++            policy=getattr(self,'_dsv41_ar',None)
++            if policy is not None:
++                policy.close()
++                self._dsv41_ar=None
+             self._workspace.destroy()
+             self._workspace = None
+             self.disabled = True

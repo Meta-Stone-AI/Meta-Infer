@@ -1,0 +1,124 @@
+--- a/srt/configs/step5.py
++++ b/srt/configs/step5.py
+@@ -11,6 +11,9 @@
+ from transformers.configuration_utils import PretrainedConfig
+ 
+ from sglang.srt.configs.step3p7 import Step3p7VisionEncoderConfig
++
++# Three SWA draft layers use a 512-token window and 64-token cache pages.
++STEP5_MTP_PREFILL_TAIL_TOKENS = 512 + 64
+ 
+ # Adapted from the reviewed vLLM Step5Config at releases/v0.27.0 plus the
+ # Step5 architecture values are validated by public test fixtures.
+@@ -399,11 +402,13 @@
+ 
+ 
+ class Step5LayerSelection(msgspec.Struct, frozen=True, kw_only=True):
+-    """Absolute attention IDs owned by one target or one MTP runner.
++    """Absolute attention IDs owned by one target stage or one MTP runner.
+ 
+     ``draft_model_idx`` remains a relative checkpoint depth. Only this resolver
+     translates it; model and pool construction must consume the resulting IDs.
+-    The model owns this value; its runner reuses it after load. The shared
++    A target under pipeline parallelism owns only its local ``[start, end)``
++    slice of the checkpoint partition; PP1 keeps the complete partition. The
++    model owns this value; its runner reuses it after load. The shared
+     ModelConfig keeps the complete partition for its role.
+     """
+ 
+@@ -431,20 +436,50 @@
+     if len(swa) + len(full) != depth:
+         raise ValueError("Step5 MTP contains an unknown attention type.")
+     return swa, full
++
++
++def _step5_target_layer_range(
++    *, config: Step5Config, pp_group: Any | None
++) -> tuple[int, int]:
++    """Return this target stage's contiguous main-layer range.
++
++    The split mirrors ``make_pp_layers`` exactly, including an explicit
++    ``SGLANG_PP_LAYER_PARTITION`` list, so a stage's decoder stack and this
++    selection always describe the same layers. PP1 owns every main layer.
++    """
++    if pp_group is None:
++        from sglang.srt.runtime_context import get_parallel
++
++        parallel = get_parallel()
++        rank, size = parallel.pp_rank, parallel.pp_size
++    else:
++        rank, size = pp_group.rank_in_group, pp_group.world_size
++    if type(rank) is not int or type(size) is not int or not 0 <= rank < size:
++        raise ValueError("Step5 target PP group has an invalid rank or size.")
++    from sglang.srt.distributed.utils import get_pp_indices
++
++    start, end = get_pp_indices(config.num_hidden_layers, rank, size)
++    if not 0 <= start < end <= config.num_hidden_layers:
++        raise ValueError(
++            "Step5 target PP stage must own a non-empty main-layer range, got "
++            f"[{start}, {end}) of {config.num_hidden_layers} layers."
++        )
++    return start, end
+ 
+ 
+ def resolve_step5_layer_selection(
+     *,
+     config: Step5Config,
+     draft_model_idx: int | None,
++    pp_group: Any | None = None,
+ ) -> Step5LayerSelection:
+     """Resolve from the exact config and relative-index kwargs of the loader.
+ 
+     This metadata boundary supports a declared SWA-only draft partition. It does
+     not enable a speculative algorithm or qualify any draft execution depth.
++    A target consumes the pipeline group's local layer range; a draft always
++    owns exactly one absolute checkpoint layer regardless of the target's PP.
+     """
+-    pass
+-
+     if not isinstance(config, Step5Config):
+         raise TypeError("Step5 layer selection requires the registered Step5 config.")
+     architecture = config.architectures[0]
+@@ -474,14 +509,21 @@
+     # This is the same checkpoint-owned pattern consumed by the native hybrid
+     # config adapter; it includes only main layers, even for a bundled MTP file.
+     pattern = config.hybrid_layer_pattern
+-    full = tuple(i for i, kind in enumerate(pattern) if kind == 0)
+-    swa = tuple(i for i, kind in enumerate(pattern) if kind == 1)
+-    if len(pattern) != config.num_hidden_layers or len(full) + len(swa) != len(pattern):
++    if len(pattern) != config.num_hidden_layers or any(
++        kind not in (0, 1) for kind in pattern
++    ):
+         raise ValueError("Step5 target pattern must cover every main layer once.")
++    start, end = _step5_target_layer_range(config=config, pp_group=pp_group)
++    # A pipeline stage owns only its local slice of the checkpoint partition;
++    # PP1 intersects the whole map and keeps the complete partition.
++    full = tuple(i for i in range(start, end) if pattern[i] == 0)
++    swa = tuple(i for i in range(start, end) if pattern[i] == 1)
++    if len(full) + len(swa) != end - start:
++        raise ValueError("Step5 target pattern must cover every local layer once.")
+     return Step5LayerSelection(
+         draft_model_idx=None,
+-        start_layer=0,
+-        end_layer=config.num_hidden_layers,
++        start_layer=start,
++        end_layer=end,
+         full_attention_layer_ids=full,
+         swa_attention_layer_ids=swa,
+     )
+@@ -625,13 +667,13 @@
+     within the same native request-row allocation. R8 storage needs full groups.
+     """
+     from sglang.srt.mem_cache.allocation_sizing import (
+-        get_req_to_token_extra_context_len,
++        get_req_to_token_headroom,
+     )
+     from sglang.srt.runtime_context import get_spec
+ 
+     if get_spec().speculative_algorithm is None:
+         return 0
+-    return get_req_to_token_extra_context_len() // 8 * 8
++    return get_req_to_token_headroom() // 8 * 8
+ 
+ 
+ class Step5VLConfig(PretrainedConfig):

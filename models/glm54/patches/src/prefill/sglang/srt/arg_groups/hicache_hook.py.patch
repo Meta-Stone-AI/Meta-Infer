@@ -1,0 +1,36 @@
+--- a/sglang/srt/arg_groups/hicache_hook.py
++++ b/sglang/srt/arg_groups/hicache_hook.py
+@@ -239,7 +239,32 @@
+             "HiCache L3 with DCP does not support buffer_only host memory."
+         )
+     draft_supported = cfg.speculative_algorithm in (None, "DSPARK", "DFLASH")
+-    if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
++    if (
++        not draft_supported
++        and not _dsa_mtp_packs_into_dcp_host(server_args)
++        and not (
++            __import__("os").environ.get("METAINFER_GLM54_ENABLE_DCP_HOST_CACHE") == "1"
++            and __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++            and cfg.kv_cache_dtype == "nvfp4"
++            and cfg.hicache_storage_backend is None
++            and cfg.disable_hybrid_swa_memory
++            and cfg.disaggregation_transfer_backend == "mooncake"
++            and cfg.dsa_prefill_backend == cfg.dsa_decode_backend == "flashmla_sparse"
++            and cfg.speculative_algorithm == "EAGLE"
++            and (
++                (
++                    cfg.disaggregation_mode == "prefill"
++                    and cfg.dcp_size == 1
++                    and cfg.cp_strategy == "interleave"
++                )
++                or (
++                    cfg.disaggregation_mode == "decode"
++                    and cfg.dcp_size == 4
++                    and cfg.disaggregation_decode_enable_radix_cache
++                )
++            )
++        )
++    ):
+         raise NotImplementedError(
+             "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "
+             "speculative decoding, or DSA MTP on ROCm; other draft-model host "

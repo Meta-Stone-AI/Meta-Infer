@@ -1,0 +1,13 @@
+--- a/sglang/srt/distributed/parallel_state.py
++++ b/sglang/srt/distributed/parallel_state.py
+@@ -561,6 +561,10 @@
+ 
+         assert self.cpu_group is not None
+         assert self.device_group is not None
++        if group_name == "attn_cp" and self.world_size == 8 and self.device.type == "cuda":
++            from metainfer_glm54.loop_collectives import initialize
++
++            initialize(self)
+ 
+         # Import communicators
+         self.use_pynccl = use_pynccl

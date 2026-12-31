@@ -1,0 +1,21 @@
+--- a/srt/arg_groups/fields/schedule.py
++++ b/srt/arg_groups/fields/schedule.py
+@@ -103,6 +103,7 @@
+                 "routing-key",
+                 "hrrn",
+                 "shortest-prefill-first",
++                "uniboost",
+             ],
+         ),
+     ] = "fcfs"
+@@ -110,6 +111,10 @@
+         float,
+         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
+     ] = 0.0
++    uniboost_gamma: A[
++        float,
++        "Boost decay rate gamma (1/s) for --schedule-policy uniboost. Larger values behave more like fcfs, smaller values more like shortest-job-first.",
++    ] = 10.0
+     enable_priority_scheduling: A[
+         bool,
+         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

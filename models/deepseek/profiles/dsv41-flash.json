@@ -1,0 +1,61 @@
+{
+  "release": "dsv41-flash-optimized-20261108-r1-gpu",
+  "roles": {
+    "standalone": {
+      "gpus": 8,
+      "port": 30169,
+      "options": {
+        "--tp-size": ["8"],
+        "--pp-size": ["1"],
+        "--attn-cp-size": ["8"],
+        "--ep-size": ["4"],
+        "--served-model-name": ["deepseek-v4.1-flash"],
+        "--enable-prefill-cp": [],
+        "--cp-strategy": ["interleave"],
+        "--enable-cp-decode-attn-tp": [],
+        "--enable-dp-lm-head": [],
+        "--fp8-gemm-backend": ["flashinfer_cutlass"],
+        "--image-processor-backend": ["pil"],
+        "--max-running-requests": ["64"],
+        "--reasoning-parser": ["auto"],
+        "--tool-call-parser": ["auto"],
+        "--swa-full-tokens-ratio": ["0.25"],
+        "--chunked-prefill-size": ["32768"],
+        "--max-prefill-tokens": ["32768"],
+        "--cuda-graph-backend-prefill": ["disabled"],
+        "--random-seed": ["42"],
+        "--enable-decoder-swa-bounded-replay": [],
+        "--mem-fraction-static": ["0.72"],
+        "--cuda-graph-max-bs-decode": ["64"],
+        "--speculative-algorithm": ["DSPARK"],
+        "--speculative-dspark-block-size": ["3"],
+        "--enable-cache-report": []
+      },
+      "env": {
+        "FLASHINFER_AUTOTUNE_DIR": "/opt/dsv41/cache/autotune",
+        "HF_HUB_OFFLINE": "1",
+        "METAINFER_DSV41_ENABLE_CP_MXFP8": "1",
+        "METAINFER_DSV41_CP_MXFP8_LOG_DIR": "/var/log/meta-infer/dsv41-cp",
+        "NCCL_DEBUG": "WARN",
+        "NCCL_NET_DISABLE_INTRA": "1",
+        "NCCL_P2P_LEVEL": "SYS",
+        "NCCL_SHM_DISABLE": "0",
+        "SGLANG_CACHE_DIR": "/opt/dsv41/cache/sglang",
+        "METAINFER_DSV41_ENABLE_CP_AG_QUANT": "0",
+        "METAINFER_DSV41_ENABLE_CP_AR_QUANT": "1",
+        "METAINFER_DSV41_ENABLE_CP_RS_QUANT": "1",
+        "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
+        "SGLANG_ENABLE_PCIE_IPC_ALLREDUCE": "1",
+        "METAINFER_DSV41_ENABLE_VISION_CP_DSPARK_REPLAY": "1",
+        "SGLANG_FP8_PAGED_MQA_LOGITS_TORCH": "0",
+        "SGLANG_PCIE_IPC_MAX_NUMEL": "41943040",
+        "SGLANG_PROFILE_V2": "0",
+        "SGLANG_SIMULATE_ACC_LEN": "-1",
+        "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS": "0",
+        "SGLANG_SIMULATE_UNIFORM_EXPERTS": "0",
+        "SGLANG_SM120_FLASHMLA_BACKEND": "flashinfer",
+        "TRANSFORMERS_OFFLINE": "1"
+      }
+    }
+  }
+}

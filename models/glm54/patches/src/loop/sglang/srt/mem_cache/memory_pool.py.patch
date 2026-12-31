@@ -1,0 +1,53 @@
+--- a/sglang/srt/mem_cache/memory_pool.py
++++ b/sglang/srt/mem_cache/memory_pool.py
+@@ -5739,6 +5739,8 @@
+         else:
+             dst[loc] = cache_k
+ 
++    _glm54_cp_packed = True
++
+     def _write_mla_kv_buffer(
+         self,
+         dst_buffer: torch.Tensor,
+@@ -5753,6 +5755,16 @@
+         if self.dsa_kv_cache_store_fp4:
+             from sglang.kernels.ops.kvcache.dsa_fp4 import store_dsa_fp4
+ 
++            # store_dsa_fp4 skips negative slots. Replicated draft and
++            # CP writes use span 1. DCP target receives widened global ids.
++            if self._write_loc_dcp_span > 1:
++                loc = self.owned_write_rows(loc)
++            if cache_k_nope.dtype == torch.uint8 and self.kv_cache_dim == 416:
++                from sglang.kernels.ops.kvcache.dsa_fp4 import scatter_cp
++
++                assert self._write_loc_dcp_span == 1
++                scatter_cp(dst_buffer, loc, cache_k_nope, cache_k_rope)
++                return
+             store_dsa_fp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
+             return
+         if (
+@@ -5774,6 +5786,24 @@
+                 dcp_rank=get_parallel().attn_dcp_rank,
+             )
+         elif self.dsa_kv_cache_store_fp8:
++            if (
++                cache_k_nope.dtype == torch.uint8
++                and cache_k_nope.shape[-1] == 512
++                and cache_k_rope is not None
++                and cache_k_rope.shape[-1] == 144
++            ):
++                # The attention interface splits at the 512 latent columns.
++                # Rejoin scale bytes with them for the original 528/128 writer.
++                assert cache_k_rope.dtype == torch.uint8 and self._write_loc_dcp_span == 1
++                assert cache_k_nope.shape == (loc.numel(), 1, 512)
++                assert cache_k_rope.shape == (loc.numel(), 1, 144)
++                assert cache_k_nope.stride(0) == cache_k_rope.stride(0) == 656
++                assert cache_k_nope.data_ptr() + 512 == cache_k_rope.data_ptr()
++                raw = cache_k_nope.as_strided((loc.numel(), 1, 656), (656, 656, 1))
++                self._scatter_mla_rows(
++                    dst_buffer, loc, raw[..., :528].contiguous(), raw[..., 528:].contiguous()
++                )
++                return
+             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
+             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
+             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes

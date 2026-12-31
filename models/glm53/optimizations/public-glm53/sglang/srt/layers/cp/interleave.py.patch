@@ -1,0 +1,19 @@
+--- a/sglang/srt/layers/cp/interleave.py
++++ b/sglang/srt/layers/cp/interleave.py
+@@ -67,7 +67,15 @@
+         gathered = hidden_states.new_empty(
+             (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
+         )
+-    attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
++    # MetaInfer: the boundary's hidden rows on a packed fp8 wire (METAINFER_QUANT_COMM_SITES=cp_ag).
++    from sglang.srt.distributed.device_communicators import quantized_collectives
++
++    hidden_states = hidden_states.contiguous()
++    if quantized_collectives.all_gather_rows(
++        parallel.attn_cp_group, gathered, hidden_states, "cp_ag"
++    ):
++        return gathered
++    attn_cp_all_gather_into_tensor(gathered, hidden_states)
+     return gathered
+ 
+ 

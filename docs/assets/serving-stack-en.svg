@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="600" viewBox="0 0 1360 600" role="img" aria-labelledby="title">
+<title id="title">Meta-Infer model integration and SGLang serving</title>
+<defs>
+<marker id="blue" orient="auto" markerWidth="5" markerHeight="5" refX="4.5" refY="2.5"><path fill="#2548bb" d="M0 0 5 2.5 0 5Z"/></marker>
+<marker id="teal" orient="auto" markerWidth="5" markerHeight="5" refX="4.5" refY="2.5"><path fill="#006e66" d="M0 0 5 2.5 0 5Z"/></marker>
+</defs><g font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" text-anchor="middle">
+<rect x="0" y="0" width="1360" height="600" rx="14" fill="white" stroke="none" stroke-width="1.8" />
+<g id="metainfer">
+<rect x="12" y="12" width="726" height="576" rx="20" fill="#f7f9ff" stroke="#9fb6ef" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="375" y="61" font-size="32" font-weight="700" fill="#2548bb">Meta-Infer  ·  Model integration</text>
+<rect x="38" y="90" width="324" height="108" rx="14" fill="#eaf0ff" stroke="#bdcdfb" stroke-width="1.8" />
+<text x="200" y="134" font-size="27" font-weight="700" fill="#2548bb">Model packages</text>
+<text x="200" y="172" font-size="22" font-weight="500" fill="#445775">Model detection and profiles</text>
+<path d="M200 198V236" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<rect x="388" y="90" width="324" height="108" rx="14" fill="#eaf0ff" stroke="#bdcdfb" stroke-width="1.8" />
+<text x="550" y="134" font-size="27" font-weight="700" fill="#2548bb">Deployment settings</text>
+<text x="550" y="172" font-size="22" font-weight="500" fill="#445775">Roles and parallelism</text>
+<path d="M550 198V236" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<rect x="38" y="237" width="674" height="91" rx="14" fill="#223fa7" stroke="none" stroke-width="1.8" />
+<text x="375" y="275" font-size="28" font-weight="700" fill="white">Engine adapter</text>
+<text x="375" y="309" font-size="22" font-weight="500" fill="#e7eeff">Launch planning and runtime checks</text>
+</g><g id="optimizations">
+<rect x="38" y="356" width="674" height="206" rx="14" fill="#e5f8f3" stroke="#98d8cb" stroke-width="1.8" />
+<text x="375" y="398" font-size="27" font-weight="700" fill="#006e66">Model-specific optimizations</text>
+<rect x="52" y="419" width="178" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(66 432)" d="M3 5h4v4H3z M3 13h4v4H3z M11 13h4v4h-4z M3 21h4v4H3z M11 21h4v4h-4z M19 21h4v4h-4z" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="159.0" y="454" font-size="21" font-weight="600" fill="#006e66">Attention</text>
+<rect x="240" y="419" width="188" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(254 432)" d="M14 9v5 M5 19v-5h18v5 M14 14v5 M11 3h6v6h-6z M2 19h6v6H2z M11 19h6v6h-6z M20 19h6v6h-6z" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="352.0" y="454" font-size="21" font-weight="600" fill="#006e66">MoE</text>
+<rect x="438" y="419" width="260" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(452 432)" d="M3 9C3 2 25 2 25 9C25 16 3 16 3 9Z M3 9v11c0 7 22 7 22 0V9M3 14c0 7 22 7 22 0" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="586.0" y="454" font-size="21" font-weight="600" fill="#006e66">KV Cache</text>
+<rect x="52" y="488" width="178" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(66 501)" d="M2 9h23l-5-5 M26 19H3l5 5" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="159.0" y="523" font-size="21" font-weight="600" fill="#006e66">Collectives</text>
+<rect x="240" y="488" width="188" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(254 501)" d="M2 23V6h5v17z M12 23V11h5v12z M22 23v-7h5v7z" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="352.0" y="523" font-size="21" font-weight="600" fill="#006e66">Quantization</text>
+<rect x="438" y="488" width="260" height="55" rx="10" fill="white" stroke="#bce4db" stroke-width="1.8" />
+<path transform="translate(452 501)" d="M3 5l9 9-9 9 M14 5l9 9-9 9" fill="none" stroke="#006e66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="586.0" y="523" font-size="19" font-weight="600" fill="#006e66">Speculative decoding</text>
+</g><g id="sglang">
+<rect x="891" y="12" width="457" height="576" rx="20" fill="#f7f9fc" stroke="#adbdd8" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="1120" y="61" font-size="32" font-weight="700" fill="#18294e">SGLang  ·  Serving</text>
+<rect x="917" y="90" width="405" height="108" rx="14" fill="#eaf0fa" stroke="#c5d3e9" stroke-width="1.8" />
+<text x="1120" y="134" font-size="27" font-weight="700" fill="#18294e">OpenAI-compatible API</text>
+<text x="1120" y="172" font-size="22" font-weight="500" fill="#445775">Direct or routed requests</text>
+<path d="M1120 198V236" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<rect x="917" y="237" width="405" height="91" rx="14" fill="#18294e" stroke="none" stroke-width="1.8" />
+<text x="1120" y="292" font-size="28" font-weight="700" fill="white">SGLang engine</text>
+<path d="M1120 328V372H1014V414" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<path d="M1120 372H1226V414" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<rect x="917" y="415" width="193" height="147" rx="14" fill="#e5f8f3" stroke="#98d8cb" stroke-width="1.8" />
+<text x="1013.5" y="483" font-size="26" font-weight="700" fill="#006e66">Optimized</text>
+<text x="1013.5" y="520" font-size="20" font-weight="500" fill="#445775">Profile match</text>
+<rect x="1129" y="415" width="193" height="147" rx="14" fill="#edf1fa" stroke="#c5d3e9" stroke-width="1.8" />
+<text x="1225.5" y="483" font-size="26" font-weight="700" fill="#18294e">Native</text>
+<text x="1225.5" y="520" font-size="20" font-weight="500" fill="#445775">Upstream support</text>
+</g><g id="integration">
+<path d="M712 282H916" stroke="#2548bb" stroke-width="2.8" fill="none" marker-end="url(#blue)"/>
+<text x="814" y="266" font-size="22" font-weight="700" fill="#2548bb">Launch plan</text>
+<path d="M712 490H916" stroke="#006e66" stroke-width="2.8" fill="none" marker-end="url(#teal)"/>
+<text x="814" y="474" font-size="22" font-weight="700" fill="#006e66">Apply profile</text>
+</g></g></svg>

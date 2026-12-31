@@ -1,0 +1,21 @@
+{
+  "site-packages": {
+    "files": 158640,
+    "sha256": "e55c62fd91f2319d6ecc0a4abd48654f3985631d4d5b678139b9a31c6e74e698",
+    "executables_sha256": "eb22db93b25468a50ed1814b2e0c43711ec9a3e1f8df3d0d2eb115dbcb659aba",
+    "links": {}
+  },
+  "sglang": {
+    "files": 8152,
+    "sha256": "57d6aef0009cabd3c0afb1dcec5025b9ded121c9e2c68fab5c65ad8ff686c9cb",
+    "executables_sha256": "6a22421080847fca67784ede1170040f6145e566c6b53ca16dca99844d4cd021",
+    "links": {
+      "kernels/jit/include/sgl_kernel/quantization/gguf/device_compat.cuh": "../../../../../aot/include/sgl_kernel/quantization/gguf/device_compat.cuh",
+      "kernels/jit/include/sgl_kernel/quantization/gguf/ggml-common.h": "../../../../../aot/include/sgl_kernel/quantization/gguf/ggml-common.h",
+      "kernels/jit/include/sgl_kernel/quantization/gguf/moe_vec.cuh": "../../../../../aot/include/sgl_kernel/quantization/gguf/moe_vec.cuh",
+      "kernels/jit/include/sgl_kernel/quantization/gguf/quantize_q8_1.cuh": "../../../../../aot/include/sgl_kernel/quantization/gguf/quantize_q8_1.cuh",
+      "kernels/jit/include/sgl_kernel/quantization/gguf/vecdotq.cuh": "../../../../../aot/include/sgl_kernel/quantization/gguf/vecdotq.cuh"
+    }
+  },
+  "bin/sgl-router": "79c62226da028791beb3f43d25c51583ccb5c6b3d68fc8a062f1c7e822a38012"
+}

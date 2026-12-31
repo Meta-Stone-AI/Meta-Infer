@@ -1,0 +1,15 @@
+--- a/srt/environ.py
++++ b/srt/environ.py
+@@ -2666,6 +2666,12 @@
+         )
+ else:
+     class Envs:
++        if os.getenv("METAINFER_MODEL") == "step5":
++            METAINFER_STEP5_ENABLE_HETEROGENEOUS_PD = EnvBool(False)
++            METAINFER_STEP5_ENABLE_NVFP4_DECODE_SPLIT_KV = EnvBool(False)
++            METAINFER_STEP5_ENABLE_NVFP4_PREFILL_FP8 = EnvBool(False)
++            METAINFER_STEP5_ENABLE_PREFILL_SWA_BRANCH_RETENTION = EnvBool(False)
++            SGLANG_STEP5_QUANTIZE_BF16_MOE = EnvBool(False)
+         # Organization principles for this registry:
+         # - Put every field in exactly one topical section. Prefer an existing
+         #   section; add a new one only when no current section is a clear fit.

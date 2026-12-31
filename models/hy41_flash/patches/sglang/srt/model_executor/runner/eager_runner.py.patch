@@ -1,0 +1,13 @@
+--- a/srt/model_executor/runner/eager_runner.py
++++ b/srt/model_executor/runner/eager_runner.py
+@@ -327,7 +327,9 @@
+             device_timer_ctx(model_runner.device_timer, category),
+             forward_context(get_forward_context(), forward_batch=forward_batch),
+         ):
+-            if cp_active and (
++            # Flash Engram consumes full ordered token IDs. The model shards
++            # its attention input only, and gathers the output before iHC/FFN.
++            if cp_active and not getattr(model_runner.model, "hy4f_owns_cp", False) and (
+                 not get_parallel().enable_cp_tp_group_sharing
+                 or getattr(model_runner.model, "prepare_cp_inputs", None) is not None
+             ):

@@ -1,0 +1,15 @@
+--- a/sglang/srt/arg_groups/overrides.py
++++ b/sglang/srt/arg_groups/overrides.py
+@@ -636,7 +636,11 @@
+     if kv_cache_dtype == "bf16":
+         kv_cache_dtype = "bfloat16"
+     # GLM LoopLM's sparse backend unpacks its FP4 latent with a BF16 RoPE tail.
+-    if kv_cache_dtype == "fp4_mx_block16":
++    if kv_cache_dtype == (
++        "nvfp4"
++        if __import__("os").environ.get("METAINFER_GLM54_ENABLE_NVFP4_KV") == "1"
++        else "fp4_mx_block16"
++    ):
+         from sglang.srt.configs.glm_loop import is_glm_loop_config
+ 
+         if is_glm_loop_config(hf_config) and get_platform().is_cuda:

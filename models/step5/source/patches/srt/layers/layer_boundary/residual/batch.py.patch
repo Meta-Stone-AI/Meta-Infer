@@ -1,0 +1,40 @@
+--- a/srt/layers/layer_boundary/residual/batch.py
++++ b/srt/layers/layer_boundary/residual/batch.py
+@@ -288,6 +288,37 @@
+     tensors = {"hidden_states": hidden_states}
+     if residual is not None:
+         tensors["residual"] = residual
++    from mi_runtime import MODEL, ROLE
++    if MODEL == "step5" and ROLE == "prefill":
++        import os
++        import torch
++        mode = os.environ.get("METAINFER_STEP5_PP_TRANSPORT", "bf16").lower()
++        if (
++            mode == "packed"
++            and residual is not None
++            and hidden_states.shape == residual.shape
++            and hidden_states.dtype == residual.dtype == torch.bfloat16
++            and forward_batch.forward_mode.is_extend()
++        ):
++            # A single P2P payload keeps both streams exact. The receiver splits views.
++            return PPProxyTensors(
++                {"step5_hidden_residual": torch.cat((hidden_states, residual), dim=0)}
++            )
++        if mode == "fp8":
++            from sglang.srt.layers.attention.step5.cp_transport import (
++                quantize_fp8_tensor,
++            )
++
++            for name, value in list(tensors.items()):
++                if (
++                    value.ndim == 2
++                    and value.shape[0] >= 256
++                    and value.shape[1] == 4096
++                    and value.dtype == torch.bfloat16
++                ):
++                    quantized, scales = quantize_fp8_tensor(value)
++                    tensors[name] = quantized.view(torch.uint8)
++                    tensors[f"{name}_scale"] = scales
+     return PPProxyTensors(tensors)
+ 
+ 

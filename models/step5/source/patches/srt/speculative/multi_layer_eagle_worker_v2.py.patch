@@ -1,0 +1,405 @@
+--- a/srt/speculative/multi_layer_eagle_worker_v2.py
++++ b/srt/speculative/multi_layer_eagle_worker_v2.py
+@@ -182,7 +182,12 @@
+         # Chain-style MTP: each step propagates its own output hidden states to the
+         # next step.  Non-chain: each step uses the target model's hidden states.
+         draft_arch = self.draft_worker.model_config.hf_config.architectures[0]
+-        self.chain_mtp_hidden_states = draft_arch in [
++        from mi_runtime import MODEL, ROLE
++        self.is_step5_mtp = MODEL == "step5" and draft_arch == "Step5MTP"
++        self._step5_decode = self.is_step5_mtp and ROLE == "decode"
++        import os
++        self._step5_wide = self._step5_decode and os.environ.get("METAINFER_STEP5_ENABLE_WIDE_SUFFIX_PROPOSALS", "1") == "1"
++        self.chain_mtp_hidden_states = self.is_step5_mtp or draft_arch in [
+             "Step3p5MTP",
+             "InklingForConditionalGenerationMTP",
+             "GigaChat35ForCausalLMNextN",
+@@ -247,7 +252,7 @@
+             and self.speculative_num_steps > 1
+             # The fix stashes the mamba/sconv boundary state, so it only applies
+             # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
+-            and self.req_to_token_pool.holds_state_slots
++            and (self.req_to_token_pool.holds_state_slots or self._step5_decode)
+         ):
+             return
+         draft_model_runner = self.draft_runner_list[0]
+@@ -276,11 +281,13 @@
+             )
+             self.boundary_kv_stash_hiddens = torch.zeros(
+                 (req_pool_size, front, draft_hidden_size),
+-                dtype=draft_model_runner.dtype,
++                dtype=(torch.float32 if self.is_step5_mtp else draft_model_runner.dtype),
+             )
+             self.boundary_kv_stash_valid_lens = torch.zeros(
+                 (req_pool_size,), dtype=torch.int32
+             )
++        if self._step5_decode:
++            self.req_to_token_pool.register_on_alloc_rows(self._reset_boundary_kv_stash)
+         logger.info(
+             "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX on: draft-extend windows widened by "
+             "%d front rows (%d conv warm-up).",
+@@ -288,10 +295,13 @@
+             self.draft_extend_num_warmup_tokens,
+         )
+ 
++    def _reset_boundary_kv_stash(self, slots):
++        self.boundary_kv_stash_valid_lens[slots]=0
++
+     def _compute_boundary_kv_locs_positions(self, batch):
+         if self.draft_extend_num_front_tokens == 0 or batch.forward_mode.is_idle():
+             return None, None
+-        return compute_widened_draft_extend_locs_positions(
++        pair_window = compute_widened_draft_extend_locs_positions(
+             batch.seq_lens,
+             batch.req_pool_indices,
+             self.req_to_token_pool.req_to_token,
+@@ -301,6 +311,10 @@
+             self.draft_extend_num_warmup_tokens,
+         )
+ 
++        if getattr(self, "_joint_live", None) is not None:
++            _joint_locs(pair_window, self._joint_live)
++        return pair_window
++
+     def _seed_boundary_kv_stash(self, forward_batch, target_hidden_states):
+         if (
+             self.draft_extend_num_front_tokens == 0
+@@ -343,6 +357,9 @@
+             batch.req_pool_indices,
+             draft_token_num=draft_token_num,
+         )
++        if getattr(self,"_joint_live",None) is not None:
++            _joint_stash(self,forward_batch,predict,verify_hiddens,self._joint_live)
++            return
+         bs = len(batch.seq_lens)
+         arange = torch.arange(bs, device=predict.device, dtype=torch.int64)
+         src_row_ends = arange * draft_token_num + accept_lens.to(torch.int64)
+@@ -478,6 +495,36 @@
+         # Run draft
+         parent_list, top_scores_index, draft_tokens = self.draft_forward(forward_batch)
+ 
++        self._wide_meta = None
++        self._step5_suffix_inflight = False
++        if (
++            self._step5_decode and self.topk == 1 and self.speculative_num_steps == 3
++            and self.speculative_num_draft_tokens == 4 and not self.use_rejection_sampling
++            and draft_input.draft_probs is None and batch.reqs
++            and getattr(batch.sampling_info, "is_all_greedy", False)
++            and not batch.grammar_needs_sync() and not batch.forward_mode.is_idle()
++            and draft_tokens.shape == (len(batch.reqs), 3) and draft_tokens.is_contiguous()
++            and draft_input.bonus_tokens is not None and draft_input.bonus_tokens.numel() == len(batch.reqs)
++        ):
++            from .request_suffix_draft import RequestSuffixDraft
++            history = getattr(self, "_step5_suffix_history", None)
++            if history is None:
++                history = self._step5_suffix_history = RequestSuffixDraft(self.req_to_token_pool)
++                logger.info("Step5 per-request suffix proposals enabled for verified greedy MTP")
++            if history.prepare(batch.reqs):
++                draft_tokens = history.propose(batch, draft_input.bonus_tokens, draft_tokens)
++                self._step5_suffix_inflight = True
++                if self._step5_wide:
++                    widened = _try_widen(self, batch, history.more, draft_input, draft_tokens)
++                    if widened is not None:
++                        batch, draft_input, draft_tokens = widened
++                        width_bs = len(batch.reqs)
++                        parent_list = self._topk1_parents_prealloc[:width_bs]
++                        top_scores_index = self._topk1_score_indices_prealloc[:width_bs]
++                        # Never reuse n*4 locations from the original draft. The
++                        # target builds its own plan from the expanded G*4 tree.
++                        iteration_ids = None
++
+         verify_input = build_eagle_verify_input(
+             batch,
+             draft_input,
+@@ -886,7 +933,11 @@
+         ret_draft_probs_list = []
+         ret_draft_probs = None
+         next_token_ids_backup = batch_result.next_token_ids.clone()
++        if getattr(self, "_step5_suffix_inflight", False):
++            self._step5_suffix_history.commit(batch, next_token_ids_backup, batch_result.accept_lens)
++            self._step5_suffix_inflight = False
+ 
++
+         if can_run_decode_cuda_graph:
+             # Graph replay bypasses ModelRunner.forward, which emits the
+             # step[...] trace span for every other phase; emit it here.
+@@ -1044,7 +1095,221 @@
+         )
+ 
+ 
++import copy as _cp
++from sglang.srt.runtime_context import get_parallel
++
++def _wide_subset(batch,rows,ix,advance,seq=None):
++    sub=_cp.copy(batch)
++    sub.reqs=[batch.reqs[i] for i in rows]
++    sub.req_pool_indices=batch.req_pool_indices.index_select(0,ix)
++    sub.seq_lens=(batch.seq_lens.index_select(0,ix)+advance) if seq is None else seq
++    if batch.req_pool_indices_cpu is not None:
++        sub.req_pool_indices_cpu=batch.req_pool_indices_cpu[rows]
++    sub._step5_extra_extent=12
++    sub.seq_lens_cpu=None
++    sub.seq_lens_sum=None
++    if batch.orig_seq_lens is not None:
++        sub.orig_seq_lens=batch.orig_seq_lens.index_select(0,ix) if batch.orig_seq_lens.is_cuda else batch.orig_seq_lens[rows]
++    if batch.multimodal_inputs is not None:
++        sub.multimodal_inputs=[batch.multimodal_inputs[i] for i in rows]
++    return sub
++
++def _try_widen(w,batch,more,inp,proposed):
++    si=batch.sampling_info
++    n=len(batch.reqs)
++    if (batch.return_hidden_states or n>=24 or w.draft_extend_num_front_tokens!=2 or w._topk1_parents_prealloc is None
++        or batch.has_grammar or batch.return_logprob or si.acc_additive_penalties is not None
++        or si.acc_scaling_penalties is not None or si.logit_bias is not None or si.has_custom_logit_processor
++        or batch.mamba_track_indices is not None or batch.token_to_kv_pool_allocator.page_size!=64
++        or get_parallel().pp_size!=1):
++        return None
++    cap=min(24,w._topk1_parents_prealloc.shape[0])
++    # All TP ranks observe the same committed tokens. Extra rows are real
++    # target queries, never scheduled as independent user requests.
++    avail=(more[:,0]>=0).to(torch.int8)
++    eligible=w._step5_suffix_history.booking(batch.reqs)
++    # Single-flight greedy decode. Require the entire speculative row to
++    # have been reserved by the scheduler, including across page boundaries.
++    eligible=[i for i in eligible if batch.reqs[i].seqlen >= 65
++              and batch.reqs[i].seqlen + 15 <= min(batch.model_config.context_len,
++                                                   batch.reqs[i].kv.kv_allocated_len)]
++    if not eligible or n>=cap:return None
++    reserved=[0]*n
++    room=cap-n
++    limit=3 if n<=10 else (2 if n<=15 else 1)
++    for j in range(limit):
++        for i in eligible:
++            if not room:break
++            reserved[i]+=1
++            room-=1
++    w._currently_valid=avail
++    extra=[]; rows=[];normal=[];second=[];off=[];cols=[]
++    for i in range(n):
++        normal.append(len(rows));rows.append(i);off.append(0)
++        for j in range(reserved[i]):
++            second.append(len(rows));rows.append(i);off.append(4*j+4)
++            extra.append(i);cols.append(3*i+j)
++    if not extra:return None
++    device=more.device
++    if not hasattr(w,'_plans'):w._plans={}
++    key=n,tuple(reserved)
++    if key not in w._plans:
++        if len(w._plans)>2048:w._plans.clear()
++        w._plans[key]=tuple(
++            torch.tensor(k,device=device,dtype=dtype) for k,dtype in
++            [(rows,torch.long),(normal,torch.long),(second,torch.long),(extra,torch.long),(off,batch.seq_lens.dtype),(cols,torch.long)])
++    ix,first,tail,sel,delta,col=w._plans[key]
++    torch._assert_async(avail.index_select(0,sel).all(), "suffix booking mismatch")
++    group=_wide_subset(batch,rows,ix,delta)
++    initial=_cp.copy(inp)
++    initial.bonus_tokens=inp.bonus_tokens.reshape(n).index_select(0,ix)
++    extras=more.view(-1,4).index_select(0,col).clamp_min_(0)
++    initial.bonus_tokens.index_copy_(0,tail,extras[:,0].to(initial.bonus_tokens.dtype))
++    chain=proposed.index_select(0,ix)
++    chain.index_copy_(0,tail,extras[:,1:].to(chain.dtype))
++    group.spec_info=initial
++    w._wide_meta=(group,first,tail,sel,extra)
++    return group,initial,chain
++
++import triton
++import triton.language as tl
++
++@triton.jit
++def _close_chain(FIRST,NUM,ELIGIBLE,CTX,QUESTIONS,PRED,ACTUAL,SELECT,NEXT_IDS,LENGTHS,UPDATED,END,OK,COUNTS):
++    i=tl.program_id(0)
++    lo=tl.load(FIRST+i).to(tl.int32)
++    hi=tl.load(FIRST+i+1,mask=i+1<tl.num_programs(0),other=NUM).to(tl.int32)
++    j=tl.arange(0,16)
++    span=(hi-lo)*4
++    ok=j<span
++    idx=lo*4+j
++    edge=(j%4)==3
++    guess=tl.load(QUESTIONS+idx+1,mask=(j+1<span),other=-1)
++    target=tl.load(PRED+idx,mask=ok,other=-2)
++    al=tl.load(ACTUAL+idx//4,mask=ok,other=1)
++    valid=tl.min(((al>=1)&(al<=4)&((j%4+1>=al)|(target==guess))).to(tl.int32),0)==1
++    first_only=(tl.load(ELIGIBLE+i)==0)
++    terminate=((j%4+1==al)&(~edge))|(edge&((target!=guess)|first_only))
++    length=tl.min(tl.where(ok&terminate,j+1,span),0)
++    final=lo+(length-1)//4
++    tl.store(NEXT_IDS+i*16+j,tl.where(j<length,target,0))
++    if span>4:
++        tl.atomic_add(COUNTS+0,final-lo,sem='relaxed')
++        tl.atomic_add(COUNTS+1,tl.maximum(0,length-4),sem='relaxed')
++    tl.store(LENGTHS+i,length)
++    tl.store(SELECT+i,final)
++    tl.store(END+i,lo*4+length)
++    tl.store(UPDATED+i,tl.load(CTX+i)+length)
++    tl.store(OK+i,valid)
++
++@triton.jit
++def _overlap_locs(LOC,POS,TAIL,FIRST,SELECT,SEL):
++    ix=tl.program_id(0)
++    b=tl.load(TAIL+ix)
++    i=tl.load(SEL+ix)
++    win=tl.load(SELECT+i)>=b
++    # The last two slots of the first segment coincide in absolute position
++    # with the front two of the next. Exactly one writer owns each real slot.
++    # Zero is the native dummy KV location for draft padding.
++    j=tl.arange(0,2)
++    old=b*6-2+j
++    new=b*6+j
++    addr=tl.load(LOC+old)
++    pos=tl.load(POS+old)
++    tl.store(POS+new,pos)
++    tl.store(LOC+old,tl.where(win,0,addr))
++    tl.store(LOC+new,tl.where(win,addr,0))
++
++@triton.jit
++def _move_front(INPUT,H,TOKENS,TARGET,TAIL,HS:tl.constexpr):
++    pair=tl.program_id(0)
++    b=tl.load(TAIL+pair)
++    row=tl.program_id(1)
++    src=b*4-2+row
++    dst=b*6+row
++    col=tl.program_id(2)*512+tl.arange(0,512)
++    if tl.program_id(2)==0:
++        tl.store(INPUT+dst,tl.load(TOKENS+src))
++    tl.store(H+dst*HS+col,tl.load(TARGET+src*HS+col))
++
++def _joint_locs(pair_window,state):
++    batch,first,tail,sel,select,ends,lengths=state
++    loc,pos=pair_window
++    _overlap_locs[(len(sel),)](loc,pos,tail,first,select,sel,num_warps=1)
++
++def _joint_stash(w,forward,predict,verify_hiddens,state):
++    batch,first,tail,sel,select,ends,lengths=state
++    hidden=forward.spec_info.hidden_states
++    hs=hidden.shape[1]
++    assert hs==4096 and verify_hiddens.is_contiguous() and hidden.is_contiguous()
++    _move_front[(len(sel),2,hs//512)](
++        forward.input_ids,hidden,predict,verify_hiddens,tail,hs)
++    stash_append_boundary_state_triton(
++        predict,verify_hiddens,ends,lengths,batch.req_pool_indices,
++        w.boundary_kv_stash_tokens,w.boundary_kv_stash_hiddens,
++        w.boundary_kv_stash_valid_lens,set_valid=False)
++
++def _wide_verify(owner,batch,verification,on_publish):
++    w=owner.draft_worker
++    group,first,tail,sel,extra=w._wide_meta
++    w._wide_meta=None
++    group.spec_info=verification
++    n=len(batch.reqs)
++    group_n=len(group.reqs)
++    result=owner.verify(group)
++    pred=result.next_token_ids
++    if not hasattr(w,"_joint_counts"):
++        w._joint_counts=torch.zeros(2,device=pred.device,dtype=torch.int32)
++        w._joint_launches=0
++        w._joint_extensions=0
++    lengths=torch.empty_like(result.accept_lens[:n])
++    updated=torch.empty_like(batch.seq_lens)
++    ids=pred.new_empty(n*16)
++    select=torch.empty_like(first)
++    ends=torch.empty_like(first)
++    valid=pred.new_empty(n,dtype=torch.bool)
++    _close_chain[(n,)](first,group_n,w._currently_valid,batch.seq_lens,group.input_ids,pred,
++        result.accept_lens,select,ids,lengths,updated,ends,valid,w._joint_counts,num_warps=1)
++    torch._assert_async(valid.all(),"wide verify invalid acceptance")
++    if on_publish is not None:on_publish(updated)
++    w._step5_suffix_inflight=False
++    w._step5_suffix_history.commit(batch,ids,lengths)
++    w._joint_live=(batch,first,tail,sel,select,ends,lengths)
++    try:
++        w._draft_extend_for_decode(group,result,staged=False,iteration_ids=None)
++    finally:
++        w._joint_live=None
++    nd=result.next_draft_input
++    for attr in ("bonus_tokens","topk_p","topk_index"):
++        setattr(nd,attr,getattr(nd,attr).index_select(0,select))
++    result.next_token_ids=ids
++    result.accept_lens=lengths
++    result.new_seq_lens=updated
++    from sglang.srt.managers.step5_draft_metrics import proposal_counts
++    result.num_proposed_drafts_per_req_cpu=proposal_counts(n, extra)
++    result.speculative_output_stride=16
++    result.speculative_num_draft_tokens=16
++    result.accept_index=None
++    result.prepared_draft_extend_inputs=None
++    result.extra_keep_alive_refs=(result.extra_keep_alive_refs or [])+[group,verification]
++    w._joint_launches+=1
++    w._joint_extensions+=len(extra)
++    if pred.device.index==0 and (w._joint_launches in (1,2,16,128) or w._joint_launches%512==0):
++        logger.info('Step5 verified continuation [batches,proposed,joined,extra tokens] %s',
++           [w._joint_launches,w._joint_extensions]+w._joint_counts.tolist())
++    return result
++
++
+ class MultiLayerEagleWorkerV2(BaseSpecWorker):
++    def clear_cache_pool(self):
++        super().clear_cache_pool()
++        w=self.draft_worker
++        if w is not None and w._step5_decode:
++            if w.boundary_kv_stash_valid_lens is not None:
++                w.boundary_kv_stash_valid_lens.zero_()
++            w._step5_suffix_history=None
++            w._wide_meta=None
++
+     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+ 
+     def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
+@@ -1143,10 +1408,28 @@
+     ):
+         self.draft_worker.last_draft_extend_staged = False
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
++            # Step5 MTP layers (92..94) are SWA-only (window=512). Early prefill
++            # chunks that end before the rounded draft window can never be
++            # attended to during decode and do not sample a token; skip
++            # draft_extend and full hidden-state capture on those early chunks.
++            from mi_runtime import MODEL, ROLE
++
++            skip_early_step5_draft = (
++                MODEL == "step5" and ROLE == "prefill"
++                and self._draft_worker is not None
++                and self.draft_worker.is_step5_mtp
++                and not batch.contains_last_prefill_chunk
++                and len(batch.reqs) > 0
++                and all(
++                    len(r.origin_input_ids) - r.extend_end
++                    >= _step5_tail_size()
++                    for r in batch.reqs
++                )
++            )
+             # Target prefill
+             target_capture_mode = (
+                 CaptureHiddenMode.NULL
+-                if self.speculative_algorithm.is_standalone()
++                if self.speculative_algorithm.is_standalone() or skip_early_step5_draft
+                 else CaptureHiddenMode.FULL
+             )
+             batch_output = self.target_worker.forward_batch_generation(
+@@ -1164,6 +1447,9 @@
+             if on_publish is not None:
+                 on_publish(batch_output.new_seq_lens)
+ 
++            if skip_early_step5_draft:
++                return batch_output
++
+             # Chain-style MTP needs FULL to get all-token hidden states;
+             # non-chain only needs LAST (the target model's hidden states).
+             batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
+@@ -1193,6 +1479,8 @@
+             verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+             assert verify_input.is_verify_input()
+             batch.spec_info = verify_input
++            if self.draft_worker._wide_meta is not None:
++                return _wide_verify(self,batch,verify_input,on_publish)
+             staged = self.draft_worker._draft_extend_plan_for_decode(batch)
+             batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+             # Publish before draft_extend so the fence is at verify-end.
+@@ -1222,3 +1510,8 @@
+             finalize_tree_path=False,
+             grammar_barrier=grammar_barrier,
+         )
++
++
++def _step5_tail_size():
++    from sglang.srt.configs.step5 import STEP5_MTP_PREFILL_TAIL_TOKENS
++    return STEP5_MTP_PREFILL_TAIL_TOKENS

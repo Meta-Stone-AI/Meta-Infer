@@ -1,0 +1,27 @@
+--- a/kda_owner_hook.py
++++ b/kda_owner_hook.py
+@@ -11,4 +11,8 @@
+  path='/opt/meta-infer/glm_flash/kda_owner_kernels.py';spec=importlib.util.spec_from_file_location('kda_owner_kernels',path)
+  kernels=importlib.util.module_from_spec(spec);spec.loader.exec_module(kernels)
++ fused_enabled=os.environ.get('METAINFER_GLM_FLASH_ENABLE_KDA_FUSED_REDUCE_SCATTER')=='1'
++ if fused_enabled:
++  fused_spec=importlib.util.spec_from_file_location('fused_owner_epilogue','/opt/meta-infer/glm_flash/fused_owner_epilogue.py')
++  fused_module=importlib.util.module_from_spec(fused_spec);fused_spec.loader.exec_module(fused_module)
+  original_init=RowParallelLinear.__init__
+  original_rs=namespace['attn_cp_interleave_reduce_scatter']
+@@ -89,7 +93,12 @@
+     parts.append(linear(q,cache['q'][src*4096:(src+1)*4096].view(torch.float8_e4m3fn),[128,128],
+       cache['s'][src*32:(src+1)*32],input_scale=s))
+-   partials=torch.cat(parts,dim=0);qy,sy=quant(partials,128)
+-   output=torch.empty((2048,4096),device=input_.device,dtype=torch.bfloat16)
+-   kernels._cp_rs_sum_kernel[(2048,4)](qy,sy,output,2048,4096,128,8,1024)
++   if fused_enabled:
++    output=fused_module.separate(parts,block=2048,warps=8)
++    if state['owned_calls'] in (0,255,1023):print('[KDA-fused-output] rank='+str(p.tp_rank)+' rows=16384 original_gemms=8 cat_and_fp8_scratch=False checking='+str(checking),flush=True)
++    if checking:partials=torch.cat(parts,dim=0);qy,sy=quant(partials,128)
++   else:
++    partials=torch.cat(parts,dim=0);qy,sy=quant(partials,128)
++    output=torch.empty((2048,4096),device=input_.device,dtype=torch.bfloat16)
++    kernels._cp_rs_sum_kernel[(2048,4)](qy,sy,output,2048,4096,128,8,1024)
+    if checking:
+     eq,es=quant(expected_parts,128)

@@ -1,0 +1,26 @@
+--- a/srt/configs/model_config.py
++++ b/srt/configs/model_config.py
+@@ -216,6 +216,7 @@
+             "Dots3NoteForCausalLMNextN",
+             "HYV4ForCausalLM",
+             "HYV4ForCausalLMNextN",
++            "HYV4FlashForConditionalGeneration",
+             "Ernie5_5_MoeForCausalLM",
+             "Ernie5_5_MoeForCausalLMNextN",
+         )
+@@ -1549,6 +1550,7 @@
+             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
+             or "HYV4ForCausalLM" in self.hf_config.architectures
+             or "HYV4ForCausalLMNextN" in self.hf_config.architectures
++            or "HYV4FlashForConditionalGeneration" in self.hf_config.architectures
+             or "DotsVLMForCausalLM" in self.hf_config.architectures
+             or "Dots3NoteForCausalLM" in self.hf_config.architectures
+             or "Dots3NoteForCausalLMNextN" in self.hf_config.architectures
+@@ -2602,6 +2604,7 @@
+     "GlmOcrForConditionalGeneration",
+     "GlmAsrForConditionalGeneration",
+     "GlmImageForConditionalGeneration",
++    "HYV4FlashForConditionalGeneration",
+     "Grok1VForCausalLM",
+     "Grok1AForCausalLM",
+     "LlavaLlamaForCausalLM",

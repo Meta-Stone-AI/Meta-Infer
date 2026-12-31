@@ -1,0 +1,118 @@
+--- a/srt/layers/layer_boundary/ops.py
++++ b/srt/layers/layer_boundary/ops.py
+@@ -13,6 +13,7 @@
+ # ==============================================================================
+ """The communication a boundary runs: the attention input, the FFN input and the
+ FFN output's way back, over attention TP, DP and CP."""
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from typing import Callable, List, Optional, Tuple, Union
+ 
+@@ -154,14 +155,32 @@
+     return local_hidden_states
+ 
+ 
+-def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
+-    """Sum rank-major output onto each rank's equal, padded interleave shard."""
+-    cp_size = get_parallel().attn_cp_size
+-    cp_rank = get_parallel().attn_cp_rank
+-    input_hidden_states = hidden_states
+-    hidden_states = hidden_states.tensor_split(cp_size)[cp_rank]
+-    attn_cp_reduce_scatter_tensor(hidden_states, input_hidden_states)
+-    return hidden_states
++if _mi_hy4:
++    def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
++        """Sum rank-major output onto each rank's equal, padded interleave shard."""
++        cp_size = get_parallel().attn_cp_size
++        cp_rank = get_parallel().attn_cp_rank
++        input_hidden_states = hidden_states
++        hidden_states = hidden_states.tensor_split(cp_size)[cp_rank]
++        attn_cp_reduce_scatter_tensor(hidden_states, input_hidden_states)
++        return hidden_states
++else:
++    def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
++        """Sum rank-major output onto each rank's equal, padded interleave shard."""
++        cp_size = get_parallel().attn_cp_size
++        cp_rank = get_parallel().attn_cp_rank
++        input_hidden_states = hidden_states
++        hidden_states = hidden_states.tensor_split(cp_size)[cp_rank]
++        # FP8 all-to-all + local fp32 sum (METAINFER_QUANT_COMM_SITES=cp_rs). The output is a
++        # view of the input's own slice; the quantised path reads it before writing.
++        from sglang.srt.distributed.device_communicators import quantized_collectives
++
++        if quantized_collectives.reduce_scatter_rows(
++            get_parallel().attn_cp_group, hidden_states, input_hidden_states, "cp_rs"
++        ):
++            return hidden_states
++        attn_cp_reduce_scatter_tensor(hidden_states, input_hidden_states)
++        return hidden_states
+ 
+ 
+ def moe_cp_gather(
+@@ -437,16 +456,59 @@
+     return shard, residual
+ 
+ 
+-def attn_cp_reduce_scatter_output(
+-    hidden_states: torch.Tensor,
+-    residual: torch.Tensor,
+-    forward_batch: ForwardBatch,
+-):
+-    """DSA and MLA CP: sum the FFN output over the attention-CP group and
++if _mi_hy4:
++    if _mi_prefill:
++        def attn_cp_reduce_scatter_output(
++            hidden_states: torch.Tensor,
++            residual: torch.Tensor,
++            forward_batch: ForwardBatch,
++        ):
++            """DSA and MLA CP: sum the FFN output over the attention-CP group and
+     keep this rank's shard."""
+-    return attn_cp_interleave_reduce_scatter(hidden_states), residual
++            from sglang.srt.models.hy4_prefill_alignment import ARM
++            payload = getattr(hidden_states, "_hy4_shared_for_rs", None)
++            if payload is not None:
++                from sglang.srt.models.hy4_alignment_extra import (
++                    finish_shared_after_scatter, start_shared_for_scatter,
++                )
+ 
++                pending = start_shared_for_scatter(payload)
++                hidden_states._hy4_shared_for_rs = None
++            local = None
++            if "rs" in ARM.get():
++                from sglang.srt.distributed.device_communicators.quantized_collectives import reduce_scatter_rows
+ 
++                parallel = get_parallel()
++                if parallel.attn_cp_size == 4 and hidden_states.shape[0] % 4 == 0:
++                    group = parallel.attn_cp_group
++                    shard = hidden_states.chunk(4)[parallel.attn_cp_rank]
++                    if reduce_scatter_rows(group, shard, hidden_states, "cp_rs"):
++                        local = shard
++            if local is None:
++                local = attn_cp_interleave_reduce_scatter(hidden_states)
++            if payload is not None:
++                local = finish_shared_after_scatter(*pending, local)
++            return local, residual
++    else:
++        def attn_cp_reduce_scatter_output(
++            hidden_states: torch.Tensor,
++            residual: torch.Tensor,
++            forward_batch: ForwardBatch,
++        ):
++            """DSA and MLA CP: sum the FFN output over the attention-CP group and
++    keep this rank's shard."""
++            return attn_cp_interleave_reduce_scatter(hidden_states), residual
++else:
++    def attn_cp_reduce_scatter_output(
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor,
++        forward_batch: ForwardBatch,
++    ):
++        """DSA and MLA CP: sum the FFN output over the attention-CP group and
++    keep this rank's shard."""
++        return attn_cp_interleave_reduce_scatter(hidden_states), residual
++
++
+ def dp_cp_take_back_output(
+     hidden_states: torch.Tensor,
+     residual: torch.Tensor,

@@ -1,0 +1,14 @@
+--- a/srt/model_loader/loader.py
++++ b/srt/model_loader/loader.py
+@@ -344,6 +344,11 @@
+     if load_config.draft_model_idx is not None:
+         kwargs["draft_model_idx"] = load_config.draft_model_idx
+ 
++    from mi_runtime import MODEL
++    if MODEL == "step5":
++        from sglang.srt.configs.step5 import get_step5_text_config
++        if get_step5_text_config(model_config.hf_config) is not None:
++            kwargs["valid_vocab_size"] = model_config.vocab_size
+     with get_model().override(shared_experts=shared_experts):
+         model = model_class(**kwargs)
+         check_stage_producers(model)

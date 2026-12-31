@@ -1,0 +1,22 @@
+minimum_pre_commit_version: "4.0.0"
+repos:
+  - repo: local
+    hooks:
+      - id: metainfer-python
+        name: Check project Python and formatting
+        language: system
+        entry: make lint
+        pass_filenames: false
+        types: [python]
+      - id: metainfer-docs
+        name: Check docs, launch examples and profile settings
+        language: system
+        entry: make docs-check
+        pass_filenames: false
+        files: '(^README|^CONTRIBUTING|^docs/|^models/|\.py$)'
+      - id: metainfer-inputs
+        name: Check the build inventory
+        language: system
+        entry: python3 -B tools/build_context.py --check
+        pass_filenames: false
+        always_run: true

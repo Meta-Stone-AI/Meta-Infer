@@ -1,0 +1,14 @@
+--- a/kernels/ops/attention/dsa/tilelang_kernel.py
++++ b/kernels/ops/attention/dsa/tilelang_kernel.py
+@@ -89,9 +89,9 @@
+     kv_group=1,
+     sm_scale=None,
+     is_causal=True,
+-    block_I=64,
++    block_I=32,
+     num_stages=2,
+-    threads=256,
++    threads=128,
+ ):
+     assert dim == tilelang.math.next_power_of_2(dim) or dim % 64 == 0, (
+         f"dim={dim} must be a power of 2 or a multiple of 64"

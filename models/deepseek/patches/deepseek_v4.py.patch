@@ -1,0 +1,296 @@
+--- a/srt/models/deepseek_v4.py
++++ b/srt/models/deepseek_v4.py
+@@ -20,7 +20,9 @@
+     Union,
+ )
+ 
++import os
+ import torch
++from sglang.srt import dsv41_tail_mlp as tail_mlp
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+@@ -1203,9 +1205,14 @@
+                 else 0
+             )
+         )
++        # Overlapped speculative decode may prepare a window past the last
++        # admitted token. Match the request table without changing YaRN or
++        # the public context limit.
++        from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_headroom
++
+         self.rope_kwargs = dict(
+             dim=self.qk_rope_head_dim,
+-            seqlen=config.max_position_embeddings,
++            seqlen=config.max_position_embeddings + get_req_to_token_headroom(),
+             original_seq_len=original_seq_len,
+             base=self.rope_base,
+             factor=scaling.get("factor", 1.0),
+@@ -1825,7 +1832,7 @@
+         positions: torch.Tensor,
+         q_out: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+-        q, _ = self.wq_b(q)
++        q, _ = tail_mlp.project(self, "wq_b", q)
+         q = q.view(-1, self.n_local_heads, self.head_dim)
+         if self.use_mega_attention:
+             return q
+@@ -2289,7 +2296,7 @@
+     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+         x_linear = x_quant if x_quant is not None else x
+         if self.fuse_wqa_wkv:
+-            qkv_a, _ = self.wqkv_a(x_linear)
++            qkv_a, _ = tail_mlp.project(self, "wqkv_a", x_linear)
+             q_lora = qkv_a[..., : self.q_lora_rank]
+         else:
+             q_lora, _ = self.wq_a(x_linear)
+@@ -2360,11 +2367,11 @@
+                     self.q_norm.variance_epsilon,
+                     e8m0=q_lora_e8m0,
+                 )
+-                q, _ = self.wq_b(q_for_wqb)
++                q, _ = tail_mlp.project(self, "wq_b", q_for_wqb)
+                 q_lora_quant = q_for_wqb
+             else:
+                 q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+-                q, _ = self.wq_b(q_for_wqb)
++                q, _ = tail_mlp.project(self, "wq_b", q_for_wqb)
+ 
+             kv = (
+                 qkv_a[..., self.q_lora_rank :]
+@@ -2726,7 +2733,19 @@
+             and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+         )
+ 
+-        low_ratio_multi_stream = (
++        # Overlap compression and sparse index preparation with projections.
++        # A quantized activation may alias the projection's workspace.
++        verify_early = (
++            _is_cuda
++            and get_platform().is_sm120
++            and os.getenv("METAINFER_DSV41_VERIFY_EARLY", "0") == "1"
++            and forward_batch.forward_mode.is_target_verify()
++            and self.compress_ratio in (1, 2)
++            and self.alt_streams is not None
++            and (self.compressor is not None or self.indexer is not None)
++            and x_quant is None
++        )
++        low_ratio_multi_stream = verify_early or (
+             ((_is_cuda and get_platform().is_blackwell) or _is_gfx95_supported)
+             and self.compress_ratio in (1, 2)
+             and self.alt_streams is not None
+@@ -3195,10 +3214,11 @@
+             )
+             and not should_skip_mlp_all_reduce()
+         )
+-        o, _ = self.wo_b(
+-            o.flatten(1) if isinstance(o, torch.Tensor) else o,
+-            skip_all_reduce=defer_all_reduce,
+-        )
++        values = o.flatten(1) if isinstance(o, torch.Tensor) else o
++        if defer_all_reduce:
++            o, _ = self.wo_b(values, skip_all_reduce=True)
++        else:
++            o, _ = tail_mlp.project(self, "wo_b", values)
+         if defer_all_reduce:
+             return mhc.AttnOutput(o)
+         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:
+@@ -3777,15 +3797,38 @@
+         )
+         transport = self.ffn_boundary.transport_context(forward_batch)
+         with self.ffn_boundary.exit(forward_batch) as output:
+-            hidden_states = self.mlp(
+-                hidden_states,
+-                forward_batch,
+-                input_ids=transport.input_ids,
+-                input_ids_global=transport.input_ids_global,
+-                skip_shared_experts=transport.do_shared_local,
+-                return_moe_output=transport.return_moe_output,
+-                leave_output_sum=True,
+-            )
++            if transport.mi_pipelined_mxfp8:
++                from sglang.srt import dsv41_context_parallel
++
++                local = dsv41_context_parallel.run(
++                    self, hidden_states, forward_batch,
++                    transport.input_ids, transport.input_ids_global,
++                )
++                transport.mi_cp_reduced = True
++                return output.finish(local)
++            if transport.mi_local_mxfp8:
++                from models.deepseek.cp import forward as cp_forward
++
++                return output.finish(cp_forward(self.mlp, hidden_states, transport.input_ids_global))
++            from sglang.srt import dsv41_routes
++
++            if (
++                dsv41_routes.ACTIVE
++                and forward_batch.forward_mode.is_target_verify()
++                and 0 <= self.layer_id < 40
++                and get_parallel().tp_rank == 0
++            ):
++                dsv41_routes.LAYER = self.layer_id
++            try:
++                hidden_states = tail_mlp.forward(
++                    self.mlp, hidden_states, forward_batch,
++                    input_ids=transport.input_ids,
++                    input_ids_global=transport.input_ids_global,
++                    skip_shared_experts=transport.do_shared_local,
++                    return_moe_output=transport.return_moe_output,
++                )
++            finally:
++                dsv41_routes.LAYER = -1
+             return output.finish(hidden_states)
+ 
+     @functools.cached_property
+@@ -3974,6 +4017,14 @@
+             and config.hc_pre_from_prev_sublayer
+             else None
+         )
++        if (
++            _is_cuda
++            and get_platform().is_sm120
++            and config.hc_pre_from_prev_sublayer
++            and self.hc_stats_stream is None
++            and int(os.getenv("METAINFER_DSV41_HC_OVERLAP", "0"))
++        ):
++            self.hc_stats_stream = device_module.Stream()
+         self.engram_layout = EngramLayout.from_config(config)
+         self.layers, self.start_layer, self.end_layer = make_pp_layers(
+             config.num_hidden_layers,
+@@ -4036,7 +4087,19 @@
+                 "decoder SWA bounded replay needs kv_source_layer_ids"
+             )
+             last_source = max(config.kv_source_layer_ids)
+-            self.tail_writes_source_kv = True
++            # On SM120 CP8, publish the compressed windows and candidate masks
++            # from the full source layer before narrowing to the replay tail.
++            self.tail_writes_source_kv = not (
++                _is_cuda
++                and get_platform().is_sm120
++                and get_parallel().attn_cp_size == 8
++                and get_parallel().tp_size == 8
++                and get_parallel().moe_ep_size == 4
++                and config.model_type == "deepseek_v41"
++                and last_source == 20
++                and config.candidate_source_layer_id == last_source
++                and config.num_hidden_layers == 40
++            )
+             self.late_layer_start = (
+                 last_source if self.tail_writes_source_kv else last_source + 1
+             )
+@@ -4224,7 +4287,23 @@
+         if _is_cuda:
+             residual_batch.start(forward_batch)
+             hidden_states = residual_batch.set_written(state, forward_batch)
++        cp_window = (
++            _is_cuda and cp_extend and tail is not None
++            and not self.tail_writes_source_kv
++            and not tail_in_graph and not use_tail_graph
++        )
++        block_end = -1
++        body_runner = segment_runner = None
++        if cp_window:
++            from sglang.srt import dsv41_prefill_body, dsv41_prefill_segment, dsv41_terminal_projection
++
++            body_runner = dsv41_prefill_body.begin(
++                self, forward_batch, attn_backend, cp_extend, get_parallel(),
++                capture_dspark, state.residual,
++            )
+         for i in range(self.start_layer, self.end_layer):
++            if i < block_end:
++                continue
+             if _is_cuda:
+                 layer = self.layers[i]
+                 if (
+@@ -4305,7 +4384,13 @@
+                 if _is_cuda:
+                     hidden_states = residual_batch.set_written(state, forward_batch)
+                 input_ids = tail.rows(input_ids)
+-                if not (
++                if cp_extend and get_moe_a2a_backend().is_none():
++                    # Tail indices are rank-local. Keep routing IDs in the same
++                    # padded rank order as the gathered MoE rows.
++                    from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
++
++                    input_ids_global = attn_cp_interleave_gather(input_ids)
++                elif not (
+                     get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
+                 ):
+                     input_ids_global = tail.rows(input_ids_global)
+@@ -4350,6 +4435,40 @@
+                         if self.late_layer_vl_routing
+                         else None
+                     )
++            if cp_window:
++                if i == self.late_layer_start:
++                    from sglang.srt import dsv41_late_prefill
++
++                    tail_mlp.begin(tail, forward_batch, cp_extend, get_parallel(), sites=4)
++                    dsv41_late_prefill.begin(self, attn_backend, forward_batch, get_parallel())
++                    segment_runner = dsv41_prefill_segment.begin(
++                        self, forward_batch, attn_backend, cp_extend, get_parallel(), capture_dspark
++                    )
++                runner = (
++                    body_runner if i in (3, 9, 15) else
++                    segment_runner if i in dsv41_prefill_segment.STARTS else None
++                )
++                if runner is not None:
++                    state = hidden_states = hc_boundary.materialize(hidden_states, forward_batch)
++                    result = runner(
++                        self, i, positions, state.residual, input_ids, forward_batch,
++                        input_ids_global, state.pre, attn_backend, capture_dspark
++                    )
++                    if result is not None:
++                        rows, pre, *aux_rows = result
++                        state = mhc.HcState(rows, pre)
++                        hidden_states = residual_batch.set_written(state, forward_batch)
++                        if runner is body_runner:
++                            for aux_row in aux_rows:
++                                dspark_aux_hidden_states.append(tail.rows(aux_row).mean(dim=1))
++                            block_end = i + 5
++                        else:
++                            if capture_dspark:
++                                dspark_aux_hidden_states.extend(aux_rows)
++                            late = getattr(attn_backend, "_dsv41_late", None)
++                            block_end = self.end_layer if late is not None and late.level >= 2 else i + 3
++                        del result, rows, pre, aux_rows
++                        continue
+             engram = self.layers[i].engram
+             if engram is not None:
+                 # No local name holds the pre-Engram residual: it would stay alive
+@@ -4379,6 +4498,23 @@
+                 else get_global_expert_distribution_recorder().with_current_layer(i)
+             )
+             with ctx:
++                if cp_window and i == 20:
++                    state = hc_boundary.materialize(hidden_states, forward_batch)
++                    source, source_pre = state.residual, state.pre
++
++                    def run_source():
++                        return dsv41_prefill_segment.run_layer(
++                            self.layers[i], positions, source, input_ids,
++                            forward_batch, input_ids_global, source_pre,
++                        )
++
++                    rows, pre = dsv41_terminal_projection.run(
++                        self, attn_backend, tail, forward_batch, source, i, run_source
++                    )
++                    state = mhc.HcState(rows, pre)
++                    hidden_states = residual_batch.set_written(state, forward_batch)
++                    del source, source_pre, rows, pre
++                    continue
+                 if _is_cuda:
+                     hidden_states = self.layers[i](
+                         positions=positions,
+@@ -4416,6 +4552,10 @@
+         if saved_dp is not None:
+             exit_late_layer_dp(forward_batch, saved_dp)
+         if saved_full is not None:
++            if cp_window:
++                tail_mlp.finish()
++                attn_backend._dsv41_late = None
++                attn_backend._dsv41_prefill_keys = None
+             if tail_in_graph:
+                 bcg_deepseek_v4_exit_late_layer_tail()
+             else:

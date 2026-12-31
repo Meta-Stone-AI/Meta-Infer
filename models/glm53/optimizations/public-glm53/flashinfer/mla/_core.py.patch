@@ -1,0 +1,35 @@
+--- a/flashinfer/mla/_core.py
++++ b/flashinfer/mla/_core.py
+@@ -533,7 +533,7 @@
+ 
+ 
+ def _check_sm120_sparse_v32_kv_cache(
+-    kv_cache: torch.Tensor, *, glm53_nope: bool = False
++    kv_cache: torch.Tensor, *, glm53_nope: bool = False, glm_fp4: bool = False
+ ) -> torch.Tensor:
+     if kv_cache.dtype != torch.uint8:
+         raise ValueError(
+@@ -546,6 +546,8 @@
+     # with the 528B payload.
+     min_row_bytes = 528 if glm53_nope else 656
+     layout_desc = ">=528 (528B payload, padded rows allowed)" if glm53_nope else "656"
++    if glm_fp4:
++        min_row_bytes, layout_desc = 464, '464 (packed GLM FP4)'
+     if kv_cache.ndim == 3:
+         if kv_cache.size(-1) < min_row_bytes:
+             raise ValueError(
+@@ -680,7 +682,13 @@
+             f"{expected_block_tables_shape}, got {tuple(block_tables.shape)}"
+         )
+ 
+-    kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache, glm53_nope=glm53_nope)
++    glm_fp4 = (
++        rope_v32 and kv_cache.shape[-1] == 464
++        and str(kv_scale_format).lower().replace("-", "_") == "arbitrary_fp32"
++    )
++    kv_cache = _check_sm120_sparse_v32_kv_cache(
++        kv_cache, glm53_nope=glm53_nope, glm_fp4=glm_fp4
++    )
+     topk_length = _normalize_sm120_sparse_v32_topk_length(
+         seq_lens,
+         batch_size=batch_size,

@@ -1,0 +1,186 @@
+--- a/srt/layers/attention/dsa/dsa_indexer_metadata.py
++++ b/srt/layers/attention/dsa/dsa_indexer_metadata.py
+@@ -1,11 +1,16 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ from abc import ABC, abstractmethod
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, List, Optional, Tuple
+ 
++if not _mi_hy4:
++    import logging
+ import torch
+ 
++if not _mi_hy4:
++    from sglang.srt.layers.attention.glm53_prefill import TOPK_UNIT_METADATA
+ from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
+     compute_cu_seqlens,
+ )
+@@ -14,6 +19,9 @@
+     TopkTransformMethod,
+ )
+ 
++if not _mi_hy4:
++    _UNIT_METADATA_LOGGED = False
++    logger = logging.getLogger(__name__)
+ if TYPE_CHECKING:
+     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+ 
+@@ -141,45 +149,115 @@
+     def get_token_to_batch_idx(self) -> torch.Tensor:
+         return self.attn_metadata.token_to_batch_idx
+ 
+-    def topk_transform(
+-        self,
+-        logits: torch.Tensor,
+-        topk: int,
+-        ks: Optional[torch.Tensor] = None,
+-        cu_seqlens_q: Optional[torch.Tensor] = None,
+-        ke_offset: Optional[torch.Tensor] = None,
+-        batch_idx_list: Optional[List[int]] = None,
+-        topk_indices_offset_override: Optional[torch.Tensor] = None,
+-    ) -> torch.Tensor:
+-        if topk_indices_offset_override is not None:
+-            cu_topk_indices_offset = topk_indices_offset_override
+-            cu_seqlens_q_topk = None
+-        elif cu_seqlens_q is not None:
+-            cu_seqlens_q = cu_seqlens_q.to(torch.int32)
+-            cu_seqlens_q_topk = compute_cu_seqlens(cu_seqlens_q)
+-            cu_topk_indices_offset = torch.repeat_interleave(
+-                cu_seqlens_q_topk[:-1],
+-                cu_seqlens_q,
+-                # Avoid reading sum(cu_seqlens_q) back to the host.
+-                output_size=logits.shape[0],
++    if _mi_hy4:
++        def topk_transform(
++            self,
++            logits: torch.Tensor,
++            topk: int,
++            ks: Optional[torch.Tensor] = None,
++            cu_seqlens_q: Optional[torch.Tensor] = None,
++            ke_offset: Optional[torch.Tensor] = None,
++            batch_idx_list: Optional[List[int]] = None,
++            topk_indices_offset_override: Optional[torch.Tensor] = None,
++        ) -> torch.Tensor:
++            if topk_indices_offset_override is not None:
++                cu_topk_indices_offset = topk_indices_offset_override
++                cu_seqlens_q_topk = None
++            elif cu_seqlens_q is not None:
++                cu_seqlens_q = cu_seqlens_q.to(torch.int32)
++                cu_seqlens_q_topk = compute_cu_seqlens(cu_seqlens_q)
++                cu_topk_indices_offset = torch.repeat_interleave(
++                    cu_seqlens_q_topk[:-1],
++                    cu_seqlens_q,
++                    # Avoid reading sum(cu_seqlens_q) back to the host.
++                    output_size=logits.shape[0],
++                )
++            else:
++                cu_seqlens_q_topk = self.attn_metadata.cu_seqlens_q
++                cu_topk_indices_offset = self.attn_metadata.topk_indices_offset
++            if ke_offset is not None:
++                seq_lens_topk = ke_offset
++            else:
++                seq_lens_topk = self.get_seqlens_expanded()
++            return self.topk_backend.topk_transform(
++                logits=logits,
++                lengths=seq_lens_topk,
++                topk=topk,
++                topk_transform_method=self.topk_transform_method,
++                attn_metadata=self.attn_metadata,
++                cu_seqlens_q_topk=cu_seqlens_q_topk,
++                topk_indices_offset=cu_topk_indices_offset,
++                row_starts=ks,
++                batch_idx_list=batch_idx_list,
++                force_unfused_topk=self.force_unfused_topk,
++                packed_extend_topk=self.packed_extend_topk,
+             )
+-        else:
+-            cu_seqlens_q_topk = self.attn_metadata.cu_seqlens_q
+-            cu_topk_indices_offset = self.attn_metadata.topk_indices_offset
+-        if ke_offset is not None:
+-            seq_lens_topk = ke_offset
+-        else:
+-            seq_lens_topk = self.get_seqlens_expanded()
+-        return self.topk_backend.topk_transform(
+-            logits=logits,
+-            lengths=seq_lens_topk,
+-            topk=topk,
+-            topk_transform_method=self.topk_transform_method,
+-            attn_metadata=self.attn_metadata,
+-            cu_seqlens_q_topk=cu_seqlens_q_topk,
+-            topk_indices_offset=cu_topk_indices_offset,
+-            row_starts=ks,
+-            batch_idx_list=batch_idx_list,
+-            force_unfused_topk=self.force_unfused_topk,
+-            packed_extend_topk=self.packed_extend_topk,
+-        )
++    else:
++        def topk_transform(
++            self,
++            logits: torch.Tensor,
++            topk: int,
++            ks: Optional[torch.Tensor] = None,
++            cu_seqlens_q: Optional[torch.Tensor] = None,
++            ke_offset: Optional[torch.Tensor] = None,
++            batch_idx_list: Optional[List[int]] = None,
++            topk_indices_offset_override: Optional[torch.Tensor] = None,
++            unit_query_rows: bool = False,
++        ) -> torch.Tensor:
++            if topk_indices_offset_override is not None:
++                cu_topk_indices_offset = topk_indices_offset_override
++                cu_seqlens_q_topk = None
++            elif (
++                TOPK_UNIT_METADATA
++                and unit_query_rows
++                and self.topk_transform_method == TopkTransformMethod.PAGED
++                and cu_seqlens_q is not None
++                and cu_seqlens_q.ndim == 1
++                and cu_seqlens_q.shape[0] == logits.shape[0]
++                and self.attn_metadata.dsa_cu_seqlens_q.ndim == 1
++                and self.attn_metadata.dsa_cu_seqlens_q.dtype == torch.int32
++                and self.attn_metadata.dsa_cu_seqlens_q.device == logits.device
++                and self.attn_metadata.dsa_cu_seqlens_q.stride(0) == 1
++                and self.attn_metadata.dsa_cu_seqlens_q.shape[0] >= logits.shape[0] + 1
++            ):
++                # The CP chunk caller explicitly constructs length-one pseudo
++                # requests. DSAMetadata already owns arange(0, local_tokens + 1).
++                # Borrow its prefix; PAGED never reads the RAGGED offset tensor.
++                # This avoids rebuilding cumsum/repeat_interleave in every layer.
++                cu_seqlens_q_topk = self.attn_metadata.dsa_cu_seqlens_q[
++                    : logits.shape[0] + 1
++                ]
++                cu_topk_indices_offset = None
++                global _UNIT_METADATA_LOGGED
++                if not _UNIT_METADATA_LOGGED:
++                    logger.info("GLM53_TOPK_UNIT_METADATA engaged: reuse per-batch unit-query offsets")
++                    _UNIT_METADATA_LOGGED = True
++            elif cu_seqlens_q is not None:
++                cu_seqlens_q = cu_seqlens_q.to(torch.int32)
++                cu_seqlens_q_topk = compute_cu_seqlens(cu_seqlens_q)
++                cu_topk_indices_offset = torch.repeat_interleave(
++                    cu_seqlens_q_topk[:-1],
++                    cu_seqlens_q,
++                    # Avoid reading sum(cu_seqlens_q) back to the host.
++                    output_size=logits.shape[0],
++                )
++            else:
++                cu_seqlens_q_topk = self.attn_metadata.cu_seqlens_q
++                cu_topk_indices_offset = self.attn_metadata.topk_indices_offset
++            if ke_offset is not None:
++                seq_lens_topk = ke_offset
++            else:
++                seq_lens_topk = self.get_seqlens_expanded()
++            return self.topk_backend.topk_transform(
++                logits=logits,
++                lengths=seq_lens_topk,
++                topk=topk,
++                topk_transform_method=self.topk_transform_method,
++                attn_metadata=self.attn_metadata,
++                cu_seqlens_q_topk=cu_seqlens_q_topk,
++                topk_indices_offset=cu_topk_indices_offset,
++                row_starts=ks,
++                batch_idx_list=batch_idx_list,
++                force_unfused_topk=self.force_unfused_topk,
++                packed_extend_topk=self.packed_extend_topk,
++            )

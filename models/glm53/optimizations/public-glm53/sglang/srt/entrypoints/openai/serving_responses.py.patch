@@ -1,0 +1,36 @@
+--- a/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -162,6 +162,13 @@
+     return True
+ 
+ 
++def _normalize_responses_event_created_at(payload: dict) -> dict:
++    """Match the integer created_at wire format of non-streaming Responses."""
++    if "response" in payload:
++        payload["response"]["created_at"] = int(payload["response"]["created_at"])
++    return payload
++
++
+ class OpenAIServingResponses(OpenAIServingChat):
+     """Handler for /v1/responses requests"""
+ 
+@@ -1886,7 +1893,9 @@
+ 
+         def _send_event(event_type: str, **fields):
+             nonlocal sequence_number
+-            payload = {"type": event_type, "sequence_number": sequence_number, **fields}
++            payload = _normalize_responses_event_created_at(
++                {"type": event_type, "sequence_number": sequence_number, **fields}
++            )
+             sequence_number += 1
+             return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+ 
+@@ -2176,7 +2185,7 @@
+                 event.sequence_number = sequence_number
+             sequence_number += 1
+             event_type = getattr(event, "type", "unknown")
+-            payload = event.model_dump()
++            payload = _normalize_responses_event_created_at(event.model_dump())
+             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
+                 payload["item"] = event.item.model_dump()
+             return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"

@@ -1,0 +1,22 @@
+--- a/srt/layers/moe/moe_runner/base.py
++++ b/srt/layers/moe/moe_runner/base.py
+@@ -34,6 +34,8 @@
+     return get_forward().scoped(moe_output_buffer=buf)
+ 
+ 
++from mi_runtime import MODEL as _mi_model, ROLE as _mi_role
++
+ @dataclass
+ class MoeRunnerConfig:
+     # MoE parameters
+@@ -73,6 +75,10 @@
+     # Request FP32 SiLU/multiply intermediates until FP8 quantization.
+     # False preserves backend defaults, including their existing FP32 paths.
+     silu_mul_keep_fp32: bool = False
++    if _mi_model == "step5":
++        fp8_use_rn_division: bool = False
++        silu_clamp_mode: Optional[str] = None
++        fc1_output_dtype: Optional[str] = None
+ 
+     # The MoE placement a fused func needs is the layer's own, not the
+     # deployment's: DWDP's `FusedMoE.bind_full_expert_weights` collapses a

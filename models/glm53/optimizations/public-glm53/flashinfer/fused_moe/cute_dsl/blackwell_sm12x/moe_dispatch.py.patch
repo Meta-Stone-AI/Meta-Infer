@@ -1,0 +1,41 @@
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_dispatch.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_dispatch.py
+@@ -101,6 +101,9 @@
+ # intermediate 512).
+ _SM120_NVFP4_DIRECT_MICRO_CUTOVER_PAIRS = 65
+ _DIRECT_MICRO_MAX_N = 512
++_ENABLE_NVFP4_MICRO_KERNELS = (
++    os.environ.get("METAINFER_GLM53_ENABLE_B12X_NVFP4_MICRO_KERNELS", "1") != "0"
++)
+ # Test/bench hook: force one backend ("direct_micro", "micro", "static",
+ # "dynamic"). Deliberately module-level (a monkeypatch target), not an env var.
+ _FORCED_BACKEND: str | None = None
+@@ -1329,7 +1332,7 @@
+ # process JITLinks an exported ``.o`` instead of re-running the MLIR pipeline.
+ # The in-process dicts stay as the level-1 memoization the design describes.
+ # ---------------------------------------------------------------------------
+-_CUTE_DSL_MODULE = "b12x_moe"
++_CUTE_DSL_MODULE = "b12x_moe_glm53_r1"
+ 
+ 
+ def _kernel_source_files() -> Tuple[str, ...]:
+@@ -2323,7 +2326,8 @@
+         else _DIRECT_MICRO_CUTOVER_PAIRS
+     )
+     use_direct_micro = (
+-        quant_mode == "nvfp4"
++        _ENABLE_NVFP4_MICRO_KERNELS
++        and quant_mode == "nvfp4"
+         and workspace.state_E == num_experts
+         and workspace.dm_barrier_count is not None
+         and workspace.dm_barrier_count.numel() >= routed_rows + num_tokens * 16
+@@ -2430,7 +2434,8 @@
+     if top_k > 1:
+         micro_cutover = _MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK
+     use_micro = (
+-        activation_precision == "fp4"
++        (quant_mode != "nvfp4" or _ENABLE_NVFP4_MICRO_KERNELS)
++        and activation_precision == "fp4"
+         and num_tokens <= _MICRO_MAX_TOKENS
+         and routed_rows <= micro_cutover
+     )

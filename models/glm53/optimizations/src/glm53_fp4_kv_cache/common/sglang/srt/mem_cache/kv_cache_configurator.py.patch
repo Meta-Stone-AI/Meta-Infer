@@ -1,0 +1,14 @@
+--- a/srt/mem_cache/kv_cache_configurator.py
++++ b/srt/mem_cache/kv_cache_configurator.py
+@@ -3394,6 +3394,11 @@
+     if not is_dsa_model:
+         return kv_cache_dim
+ 
++    if kv_cache_dtype == torch.uint8 and model_config.hf_config.model_type == "glm_moe_dsa":
++        from sglang.kernels.ops.kvcache.glm_fp4_cache import ROW_BYTES
++
++        return ROW_BYTES
++
+     # TRTLLM uses the raw MLA KV layout. In disaggregated serving only the
+     # backend for the local role determines the local pool layout; the
+     # inactive role may legitimately have a different default backend.

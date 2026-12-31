@@ -1,0 +1,21 @@
+--- a/sglang/srt/disaggregation/utils.py
++++ b/sglang/srt/disaggregation/utils.py
+@@ -2161,6 +2161,7 @@
+ 
+     kv_args.state_types = []
+     kv_args.dsa_index_k_token_bytes = None
++    kv_args.dsa_index_k_sharded = False
+     kv_args.state_sub_pools = []
+     kv_args.state_wire_keys = []
+     kv_args.state_data_ptrs = []
+@@ -2220,6 +2221,10 @@
+             key_bytes,
+             owner_view.index_bytes_per_token - key_bytes,
+         )
++    if StateType.DSA in kv_args.state_types and isinstance(owner_view, DSATokenToKVPool):
++        from sglang.srt.layers.dcp.layout import dsa_shards_index_k
++
++        kv_args.dsa_index_k_sharded = dsa_shards_index_k()
+     if corrector_context is not None:
+         append_state_component(
+             kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()

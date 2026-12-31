@@ -1,0 +1,136 @@
+--- a/opt/meta-infer/hy4-decode/sglang/srt/models/hunyuan_v4_dfly.py
++++ b/opt/meta-infer/hy4-decode/sglang/srt/models/hunyuan_v4_dfly.py
+@@ -7,10 +7,13 @@
+ """
+
+ import copy
++import logging
+ import os
+ from typing import Iterable, Optional, Set, Tuple
+
+ import torch
++import triton
++import triton.language as tl
+ from torch import nn
+
+ from sglang.srt.configs.hy_v4_nvfp4 import uses_unquantized_hy4_nvfp4_draft
+@@ -343,6 +346,50 @@
+         (f"{mlp}.gate_up_proj", MergedColumnParallelLinear),
+         (f"{mlp}.down_proj", RowParallelLinear),
+     ]
++
++
++
++
++@triton.jit
++def _hy4_pack_draft_vocab(scores, ids, packed, ROWS: tl.constexpr, OFFSET: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = row < ROWS
++    score = tl.load(scores + row, mask=mask, other=0)
++    vocab = tl.load(ids + row, mask=mask, other=0) + OFFSET
++    tl.store(packed + row, score.to(tl.int32, bitcast=True), mask=mask)
++    tl.store(packed + ROWS + row, vocab.to(tl.int32), mask=mask)
++
++
++@triton.jit
++def _hy4_choose_draft_vocab(packed, out, ROWS: tl.constexpr, WORLD: tl.constexpr,
++                             RANKS: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    rank = tl.arange(0, RANKS)
++    active = (rank[:, None] < WORLD) & (row[None, :] < ROWS)
++    raw = tl.load(packed + rank[:, None] * (2 * ROWS) + row[None, :], mask=active, other=0)
++    score = raw.to(tl.float32, bitcast=True)
++    is_nan = (score != score) & active
++    has_nan = tl.max(is_nan.to(tl.int32), axis=0) != 0
++    best = tl.max(tl.where(active & ~is_nan, score, float("-inf")), axis=0)
++    match = tl.where(has_nan[None, :], is_nan, score == best[None, :]) & active
++    winner = tl.min(tl.where(match, rank[:, None], WORLD), axis=0)
++    token = tl.load(packed + (winner * 2 + 1) * ROWS + row, mask=row < ROWS, other=0)
++    tl.store(out + row, token.to(tl.int64), mask=row < ROWS)
++
++
++def _hy4_draft_vocab_argmax(local_max, local_ids, offset, tp_group):
++    rows = local_max.numel()
++    if not rows:
++        return local_ids
++    packet = torch.empty((1, 2 * rows), device=local_max.device, dtype=torch.int32)
++    _hy4_pack_draft_vocab[(triton.cdiv(rows, 32),)](local_max, local_ids, packet, rows, offset, 32)
++    gathered = tp_group.all_gather(packet, dim=0)
++    output = torch.empty_like(local_ids)
++    world = tp_group.world_size
++    _hy4_choose_draft_vocab[(triton.cdiv(rows, 16),)](
++        gathered, output, rows, world, triton.next_power_of_2(world), 16, num_warps=4
++    )
++    return output
+
+ 
+ class HYV4DFlyDecoderLayer(nn.Module):
+@@ -569,6 +616,8 @@
+         )
+         self.has_own_embed_tokens = False
+         self._block_inputs = None
++        self._draft_head_fp8 = None
++        self._draft_head_pack_gather = False
+
+     def _check_block_inputs(self, *, target_hidden, topk_indices) -> None:
+         num_rows = target_hidden.shape[0] * self.spec.query_width
+@@ -667,7 +716,20 @@
+
+     def _greedy_tokens(self, hidden_states):
+         weight = self.lm_head.weight
+-        if (
++        if self._draft_head_fp8 is not None:
++            from sglang.kernels.ops.gemm.fp8_kernel import triton_scaled_mm
++            from sglang.kernels.ops.quantization.fp8_kernel import (
++                sglang_per_token_quant_fp8,
++            )
++
++            x_fp8, x_scale = sglang_per_token_quant_fp8(
++                hidden_states.contiguous()
++            )
++            w_fp8, w_scale = self._draft_head_fp8
++            logits = triton_scaled_mm(
++                x_fp8, w_fp8.T, x_scale, w_scale, torch.float32
++            )
++        elif (
+             hidden_states.is_cuda
+             and hidden_states.dtype == weight.dtype == torch.bfloat16
+         ):
+@@ -679,7 +741,16 @@
+         tp_group = get_parallel().tp_group
+         if tp_group.world_size == 1:
+             return local_ids
++        if self._draft_head_pack_gather and local_max.is_cuda:
++            return _hy4_draft_vocab_argmax(local_max, local_ids, shard.org_vocab_start_index, tp_group)
+         global_ids = local_ids + shard.org_vocab_start_index
++        if self._draft_head_pack_gather:
++            # Preserve FP32 score bits. Each rank owns a contiguous vocab
++            # shard and global token IDs fit in a signed 32-bit integer.
++            packet = torch.cat((local_max.view(torch.int32), global_ids.to(torch.int32)))
++            scores, ids = tp_group.all_gather(packet[None], dim=0).chunk(2, dim=1)
++            best_rank = scores.view(torch.float32).argmax(dim=0, keepdim=True)
++            return ids.gather(0, best_rank)[0].to(torch.int64)
+         maxes = tp_group.all_gather(local_max[None], dim=0)
+         ids = tp_group.all_gather(global_ids[None], dim=0)
+         # argmax keeps the lowest rank on ties, i.e. the lowest vocab id.
+@@ -694,7 +765,20 @@
+             self.model.embed_tokens.weight = embed
+         del self.lm_head.weight
+         self.lm_head.weight = head
++        self._draft_head_pack_gather = os.getenv("METAINFER_HY4_ENABLE_DFLY_DRAFT_PACK_GATHER") == "1"
++        if self._draft_head_pack_gather:
++            assert self.config.vocab_size < 2**31
++            logging.getLogger(__name__).info("HY4 draft head uses one packed vocab all-gather")
++        if os.getenv("METAINFER_HY4_ENABLE_DFLY_DRAFT_HEAD_FP8") == "1":
++            assert head.dtype == torch.bfloat16 and head.is_cuda
++            from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
++            # Keep the shared target head intact. Precompute the draft copy
++            # before CUDA Graph capture, including the per-vocab scales.
++            with torch.no_grad():
++                self._draft_head_fp8 = sglang_per_token_quant_fp8(head.contiguous())
++            logging.getLogger(__name__).info("HY4 draft head uses a private per-row FP8 copy")
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         expected = self._checkpoint_manifest()
+         ffn_shapes = self._ffn_checkpoint_shapes()

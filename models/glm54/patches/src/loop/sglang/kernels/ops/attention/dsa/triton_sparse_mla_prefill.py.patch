@@ -1,0 +1,137 @@
+--- a/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
++++ b/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
+@@ -32,6 +32,7 @@
+ """
+ 
+ import logging
++import os
+ 
+ import torch
+ import triton
+@@ -58,6 +59,7 @@
+     idx_ptr,
+     len_ptr,
+     o_ptr,
++    lse_ptr,
+     sm_scale,
+     topk,
+     H: tl.constexpr,
+@@ -66,14 +68,15 @@
+     D_V: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     IDX64: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
+ ):
+-    t = tl.program_id(0)
++    t = tl.program_id(0) // tl.cdiv(H, BLOCK_H)
+     # Token offsets in int64: at h=128 the q offset t*H*D_QK passes 2^31 from
+     # t=29128 and the output offset from t=32768, wrapping to another token.
+     t64 = t.to(tl.int64)
+     D_TAIL: tl.constexpr = D_QK - D_V
+ 
+-    h = tl.arange(0, BLOCK_H)
++    h = (tl.program_id(0) % tl.cdiv(H, BLOCK_H)) * BLOCK_H + tl.arange(0, BLOCK_H)
+     hmask = h < H
+     dv = tl.arange(0, D_V)
+     dt = tl.arange(0, D_TAIL)
+@@ -122,6 +125,9 @@
+         acc.to(o_ptr.dtype.element_ty),
+         mask=hmask[:, None],
+     )
++    if RETURN_LSE:
++        # Natural-log softmax normalizer for GLM Loop's two-bank merge.
++        tl.store(lse_ptr + t64 * H + h, m_i + tl.log(l_safe), mask=hmask)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -417,6 +423,7 @@
+     config=None,
+     union_config=None,
+     int64_indexing=None,
++    return_lse=False,
+ ):
+     """Fused sparse-MLA prefill. Returns ``out`` ``[T, H, d_v]`` bf16.
+ 
+@@ -438,6 +445,8 @@
+         config / union_config: optional tile overrides
+             ``(BLOCK_N, num_warps, num_stages)``. Defaults are the per-arch
+             tuned entries in ``_PINNED``.
++        return_lse: also return the natural-log softmax normalizer ``[T, H]``.
++            The LSE-capable path always uses the per-token kernel.
+     """
+     if kv.dim() == 3:  # [S, 1, D] -> [S, D]
+         assert kv.shape[1] == 1
+@@ -458,16 +467,21 @@
+         )
+     if out is None:
+         out = torch.empty(T, h, d_v, dtype=torch.bfloat16, device=q.device)
+-
+-    if union in (2, 4) and _union_path(
+-        q=q,
+-        kv=kv,
+-        indices=indices,
+-        sm_scale=sm_scale,
+-        d_v=d_v,
+-        out=out,
+-        G=union,
+-        union_config=union_config,
++    lse = torch.empty(T, h, dtype=torch.float32, device=q.device) if return_lse else None
++
++    if (
++        not return_lse
++        and union in (2, 4)
++        and _union_path(
++            q=q,
++            kv=kv,
++            indices=indices,
++            sm_scale=sm_scale,
++            d_v=d_v,
++            out=out,
++            G=union,
++            union_config=union_config,
++        )
+     ):
+         return out
+ 
+@@ -484,14 +498,21 @@
+     else:
+         idx64 = bool(int64_indexing)
+     block_h = max(16, triton.next_power_of_2(h))
+-    for bn_try, ns_try in _tile_candidates("base", h, 0, q.device, bn, stages):
++    # CP8 LoopLM ranks serve the full 64 heads. Keep every key and the
++    # same LSE convention. Adjacent head CTAs can reuse the gathered rows in L2.
++    if h == 64 and T >= 65 and current_arch().cuda.capability == (12, 0):
++        block_h = int(os.environ.get("METAINFER_GLM54_SPARSE_MLA_BLOCK_HEADS", "16"))
++        if block_h not in (16, 32, 64):
++            raise ValueError("METAINFER_GLM54_SPARSE_MLA_BLOCK_HEADS must be 16, 32 or 64")
++    for bn_try, ns_try in _tile_candidates("base", h, block_h, q.device, bn, stages):
+         try:
+-            _sparse_mla_prefill_kernel[(T,)](
++            _sparse_mla_prefill_kernel[(T * triton.cdiv(h, block_h),)](
+                 q,
+                 kv,
+                 indices,
+                 topk_length,
+                 out,
++                lse if return_lse else out,
+                 sm_scale,
+                 topk,
+                 H=h,
+@@ -502,14 +523,15 @@
+                 num_warps=warps,
+                 num_stages=ns_try,
+                 IDX64=idx64,
++                RETURN_LSE=return_lse,
+             )
+         except triton.runtime.errors.OutOfResources:
+             # A larger head count (BLOCK_H) or a smaller smem budget can push the
+             # pinned tile over the device limit (e.g. h=32 on SM120's 100 KB).
+             # Step down the K tile / pipeline depth instead of failing the request.
+             continue
+-        _FIT_TILE[("base", h, 0, q.device.index)] = (bn_try, ns_try)
+-        return out
++        _FIT_TILE[("base", h, block_h, q.device.index)] = (bn_try, ns_try)
++        return (out, lse) if return_lse else out
+     raise triton.runtime.errors.OutOfResources(
+         0, 0, "shared memory: no fallback config fits this device/shape"
+     )

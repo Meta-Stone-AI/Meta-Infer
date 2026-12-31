@@ -1,0 +1,49 @@
+--- a/index_topk_share.py
++++ b/index_topk_share.py
+@@ -56,6 +56,9 @@
+             and self.should_publish
+             and is_cp_active(self._forward_batch)
+         ):
++            if _tp4_seed_only(self, topk_indices):
++                self._topk_indices = None
++                return
+             topk_indices = cp_gather_after_forward(topk_indices, self._forward_batch)
+         self._topk_indices = topk_indices
+ 
+@@ -91,6 +94,36 @@
+             forward_batch.reuse_dsa_topk_indices = False
+ 
+ 
++def _tp4_seed_only(state, x):
++    import torch
++    from sglang.srt.layers.cp.interleave import is_interleave_extend
++    from sglang.srt.runtime_context import get_parallel
++    fb=state._forward_batch
++    if (state.enabled or state._seed_buf is None or not is_interleave_extend(fb)
++            or x.ndim!=2 or x.dtype!=torch.int32 or not x.is_cuda
++            or torch.cuda.is_current_stream_capturing()):
++        return False
++    cp=get_parallel().attn_cp_group
++    meta=fb.attn_cp_metadata
++    n=int(meta.total_seq_lens)
++    sel=fb.spec_info.dsa_seed_topk_select
++    if (cp.world_size!=4 or n<512 or n%4 or len(x)!=n//4
++            or any(i!=n//4 for i in meta.per_rank_actual_token)
++            or meta.gather_index is not None or sel is None or sel.ndim!=1
++            or not 0<len(sel)<=len(state._seed_buf) or sel.device!=x.device):
++        return False
++    rows=x[sel//4].masked_fill_((sel%4!=cp.rank_in_group)[:,None],0)
++    torch.distributed.all_reduce(rows,group=cp.device_group)
++    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import resolve_attn_backend
++    prepare_seed = getattr(resolve_attn_backend(fb), "prepare_mtp_seed_indices", None)
++    if prepare_seed is not None:
++        rows = prepare_seed(rows, fb.forward_mode)
++    state._seed_buf[:len(sel)].copy_(rows)
++    from sglang.srt.layers.layer_boundary.ops import _nvfp4_report
++    _nvfp4_report('seed_rows',n)
++    return True
++
++
+ def write_mtp_seed(
+     forward_batch: ForwardBatch, seed_buf: torch.Tensor, topk_indices: torch.Tensor
+ ) -> None:

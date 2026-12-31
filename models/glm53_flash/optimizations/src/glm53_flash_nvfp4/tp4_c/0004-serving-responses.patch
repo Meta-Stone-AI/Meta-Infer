@@ -1,0 +1,37 @@
+--- a/serving_responses.py
++++ b/serving_responses.py
+@@ -177,6 +177,14 @@
+ _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
+ 
+ 
++def _normalize_event_created_at(payload: dict) -> dict:
++    """Keep the SSE snapshot timestamp in the same wire format as Responses JSON."""
++    response = payload.get("response")
++    if isinstance(response, dict) and response.get("created_at") is not None:
++        response["created_at"] = int(response["created_at"])
++    return payload
++
++
+ class OpenAIServingResponses(OpenAIServingChat):
+     """Handler for /v1/responses requests"""
+ 
+@@ -1965,7 +1973,9 @@
+ 
+         def _send_event(event_type: str, **fields):
+             nonlocal sequence_number
+-            payload = {"type": event_type, "sequence_number": sequence_number, **fields}
++            payload = _normalize_event_created_at(
++                {"type": event_type, "sequence_number": sequence_number, **fields}
++            )
+             sequence_number += 1
+             return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+ 
+@@ -2260,7 +2270,7 @@
+             if hasattr(event, "sequence_number"):
+                 event.sequence_number = sequence_number
+             event_type = getattr(event, "type", "unknown")
+-            payload = event.model_dump()
++            payload = _normalize_event_created_at(event.model_dump())
+             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
+                 payload["item"] = event.item.model_dump()
+             if tool_adapter is not None:

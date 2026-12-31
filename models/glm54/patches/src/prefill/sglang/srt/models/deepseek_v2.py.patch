@@ -1,0 +1,276 @@
+--- a/sglang/srt/models/deepseek_v2.py
++++ b/sglang/srt/models/deepseek_v2.py
+@@ -229,6 +229,10 @@
+     _is_xpu,
+     is_wint4afp8_or_wint4a16_config,
+ )
++from sglang.srt.models.glm54_online_fp8 import (
++    attention_config as online_attention_fp8_config,
++    shared_config as online_shared_fp8_config,
++)
+ from sglang.srt.models.utils import configure_dflash_capture, is_non_idle_and_non_empty
+ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+ from sglang.srt.runtime_context import (
+@@ -809,6 +813,57 @@
+ # Picked, not measured: only eager (non-graph) ML4 forwards reach it; larger
+ # batches keep the shared expert on the main stream.
+ _DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
++_GLM54_LOCAL_ROUTE = __import__("os").getenv("METAINFER_GLM54_ENABLE_LOCAL_ROUTING") == "1"
++_GLM54_STREAM = __import__("os").getenv("METAINFER_GLM54_ENABLE_EAGER_SHARED_EXPERTS") == "1"
++
++_GLM54_PM_MODE = __import__("os").getenv("METAINFER_GLM54_SHARED_EXPERT_OVERLAP_MODE", "off")
++_GLM54_PM_MIN = int(__import__("os").getenv("METAINFER_GLM54_SHARED_EXPERT_MIN_ROWS", "1024"))
++_GLM54_PM_MAX = int(__import__("os").getenv("METAINFER_GLM54_SHARED_EXPERT_MAX_ROWS", "8192"))
++
++
++def _glm54_pm_eligible(module, x):
++    if not (
++        module.shared_experts is not None
++        and _GLM54_PM_MODE in ("main", "event", "borrow")
++        and _GLM54_PM_MIN <= x.shape[0] <= _GLM54_PM_MAX
++        and x.is_contiguous()
++        and x.shape[0] in (3264, 4864, 6528, 8192)
++        and not get_lora().enable_lora
++        and not get_lora().lora_paths
++        and not get_exec().deterministic.enable_deterministic_inference
++        and not getattr(module.shared_experts, "_enable_nvfp4_gemm_swiglu_fusion", False)
++    ):
++        return False
++    if _GLM54_PM_MODE == "borrow":
++        # Standard NVFP4 CUTLASS allocates a separate output in _run_flashinfer_cutlass.
++        # Other backends may write to or dispose the input tensor.
++        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
++        from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
++
++        expert = module.experts
++        if not (
++            not module._enable_a2a_moe
++            and not expert.moe_runner_config.apply_router_weight_on_input
++            and type(expert.dispatcher) is StandardDispatcher
++            and isinstance(expert.quant_method, ModelOptNvFp4FusedMoEMethod)
++            and expert.quant_method.enable_flashinfer_cutlass_moe
++            and expert.runner_backend is not None
++            and expert.runner_backend.is_flashinfer_cutlass()
++        ):
++            return False
++    gate = module.shared_experts.gate_up_proj
++    qm = gate.quant_method
++    return (
++        isinstance(qm, Fp8LinearMethod)
++        and not qm.block_quant
++        and not qm.use_marlin
++        and not qm.use_mxfp8
++        and gate.bias is None
++        and getattr(gate, "input_scale", None) is None
++        and gate.weight.dtype == torch.float8_e4m3fn
++        and tuple(gate.weight.shape) in ((6144, 512), (6144, 1024))
++        and gate.weight_scale.numel() == gate.weight.shape[1]
++    )
+ 
+ 
+ class DeepseekV2MoE(nn.Module):
+@@ -1076,11 +1131,14 @@
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
+             )
++            _shared_quant_config = online_shared_fp8_config()
++            if _shared_quant_config is None:
++                _shared_quant_config = quant_config
+             self.shared_experts = DeepseekV2MLP(
+                 hidden_size=config.hidden_size,
+                 intermediate_size=intermediate_size,
+                 hidden_act=config.hidden_act,
+-                quant_config=quant_config,
++                quant_config=_shared_quant_config,
+                 reduce_results=False,
+                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                 enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
+@@ -2253,6 +2311,12 @@
+         local_hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+     ) -> Optional[torch.Tensor]:
++        if _GLM54_LOCAL_ROUTE and not get_is_capture_mode() and not torch.compiler.is_compiling():
++            from metainfer_glm54.local_routing import routed
++
++            local_result = routed(self, local_hidden_states, forward_batch, get_parallel())
++            if local_result is not None:
++                return local_result
+         capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
+         forward_mode = getattr(forward_batch, "forward_mode", None)
+         allow_breakable_capture = (
+@@ -2403,6 +2467,11 @@
+             self.shared_experts.gate_up_proj
+         ):
+             return self.forward_cpu(hidden_states)
++        # Eager prefill only. A private input protects against in-place
++        # expert kernels and early disposal by the dispatcher.
++        overlap_shared_experts = False
++        pm_ready = None
++        pm_enabled = False
+         defer_shared = not self.experts.moe_runner_config.inplace
+         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
+         # hidden in the decoder layer (before the dp gather) and added after the
+@@ -2421,11 +2490,63 @@
+                 if skip_shared_experts
+                 else self._maybe_quant_moe_input_once(hidden_states)
+             )
+-            if (
+-                not defer_shared
++            overlap_shared_experts = (
++                _GLM54_STREAM
++                and _is_cuda
++                and not skip_shared_experts
++                and hidden_states.ndim == 2
++                and hidden_states.shape[1] == 6144
++                and hidden_states.dtype == torch.bfloat16
++                and (
++                    1024 <= hidden_states.shape[0] <= 8192
++                    or (768 <= hidden_states.shape[0] < 1024 and _glm54_pm_eligible(self, hidden_states))
++                )
++                and self.alt_stream is not None
++                and self.shared_experts is not None
++                and not self.num_fused_shared_experts
++                and not self._shared_expert_tp1
+                 and not self._fuse_shared_experts_inside_sbo
+-                and not skip_shared_experts
+-            ):
++                and pre_quant_input is None
++                and not get_is_capture_mode()
++                and not is_in_tc_piecewise_cuda_graph()
++                and not is_in_breakable_cuda_graph()
++                and not torch.cuda.is_current_stream_capturing()
++                and get_parallel().pp_size == 3
++            )
++            if overlap_shared_experts:
++                main_stream = torch.cuda.current_stream()
++                pm_key = hidden_states.shape[0]
++                pm_status = self.__dict__.setdefault("_glm54_pm_status", {})
++                pm_enabled = _glm54_pm_eligible(self, hidden_states) and pm_status.get(pm_key, True)
++                pm_verify = pm_enabled and pm_key not in pm_status
++                # Keep the reference private only during calibration. A subsequent
++                # in-place routed kernel must never overwrite the verification input.
++                private_input = hidden_states.clone() if not pm_enabled or pm_verify else hidden_states
++                pm_pair = None
++                if pm_enabled and _GLM54_PM_MODE != "borrow":
++                    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
++
++                    if _GLM54_PM_MODE == "main":
++                        pm_pair = sglang_per_token_quant_fp8(hidden_states)
++                        for tensor in pm_pair:
++                            tensor.record_stream(self.alt_stream)
++                    else:
++                        pm_ready = getattr(self, "_glm54_pm_ready", None)
++                        if pm_ready is None:
++                            pm_ready = self._glm54_pm_ready = torch.cuda.Event()
++                self.alt_stream.wait_stream(main_stream)
++                private_input.record_stream(self.alt_stream)
++                with torch.cuda.stream(self.alt_stream):
++                    if pm_ready is not None:
++                        pm_pair = sglang_per_token_quant_fp8(hidden_states)
++                        # Only the quantizer reads the original values. The gate
++                        # projection below receives private FP8 data and row scales.
++                        pm_ready.record(self.alt_stream)
++                    shared_output = self._forward_shared_experts(
++                        hidden_states if pm_enabled else private_input, None, pre_quant_input=pm_pair
++                    )
++                shared_output.record_stream(main_stream)
++            elif not defer_shared and not self._fuse_shared_experts_inside_sbo and not skip_shared_experts:
+                 shared_output = self._forward_shared_experts(
+                     hidden_states,
+                     gemm_output_zero_allocator,
+@@ -2436,6 +2557,10 @@
+                 if _use_aiter_gfx95 and not use_vision_topk
+                 else None
+             )
++            routed = getattr(hidden_states, "_glm54_route", None)
++            if routed is not None:
++                topk_output = routed
++                del hidden_states._glm54_route
+             if topk_output is None:
+                 topk_output = self.gate_and_topk(
+                     hidden_states,
+@@ -2546,7 +2671,8 @@
+                 dual_mxfp8_shared_pre_quant = Mxfp8SwizzledInput(q_fp8, sf_swizzled)
+ 
+         overlap_deferred_shared = (
+-            defer_shared
++            not overlap_shared_experts
++            and defer_shared
+             and not skip_shared_experts
+             and self._can_overlap_deferred_shared(hidden_states)
+         )
+@@ -2554,6 +2680,8 @@
+             capturing = torch.cuda.is_current_stream_capturing()
+             self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
+ 
++        if pm_ready is not None:
++            main_stream.wait_event(pm_ready)
+         if rounded_finalize or deferred_finalize:
+             final_hidden_states = self.experts.forward_deferred_finalize(
+                 hidden_states,
+@@ -2580,7 +2708,37 @@
+         ):
+             final_hidden_states *= self.routed_scaling_factor
+ 
+-        if overlap_deferred_shared:
++        if overlap_shared_experts:
++            main_stream.wait_stream(self.alt_stream)
++            if pm_verify:
++                ref = self._forward_shared_experts(private_input, None)
++                ok = torch.equal(ref.view(torch.int16), shared_output.view(torch.int16)) and bool(
++                    torch.isfinite(ref).all().item()
++                )
++                if _GLM54_PM_MODE == "borrow":
++                    ok = ok and torch.equal(hidden_states.view(torch.int16), private_input.view(torch.int16))
++                pm_status[pm_key] = ok
++                if not ok:
++                    shared_output = ref
++                self._glm54_checked = True
++                p = get_parallel()
++                if not ok or len(pm_status) == 1 or p.tp_group.rank_in_group == 0:
++                    print(
++                        f"GLM54 PM mode={_GLM54_PM_MODE} pp={p.pp_rank} tp={p.tp_group.rank_in_group} layer={self.layer_id} rows={pm_key} exact={ok}",
++                        flush=True,
++                    )
++            elif not getattr(self, "_glm54_checked", False):
++                ref = self._forward_shared_experts(private_input, None)
++                if not torch.equal(ref, shared_output):
++                    raise RuntimeError("GLM54 shared expert mismatch")
++                self._glm54_checked = True
++                p = get_parallel()
++                print(
++                    f"GLM54 shared exact pp={p.pp_rank} tp={p.tp_group.rank_in_group} layer={self.layer_id} rows={private_input.shape[0]}",
++                    flush=True,
++                )
++            del private_input
++        elif overlap_deferred_shared:
+             shared_output = self._forward_shared_experts_on_alt_stream(
+                 hidden_states,
+                 gemm_output_zero_allocator,
+@@ -3521,7 +3679,7 @@
+             self.num_heads * self.v_head_dim,
+             self.hidden_size,
+             bias=False,
+-            quant_config=quant_config,
++            quant_config=self._get_online_prefill_o_proj_quant_config(quant_config),
+             reduce_results=reduce_results,
+             prefix=add_prefix("o_proj", prefix),
+             parallel_group="attn_tp",
+@@ -3988,7 +4146,17 @@
+         return q.view(-1, self.num_local_heads, self.qk_head_dim)
+ 
+     @staticmethod
++    def _get_online_prefill_o_proj_quant_config(quant_config):
++        online_fp8 = online_attention_fp8_config()
++        if online_fp8 is not None:
++            return online_fp8
++        return quant_config
++
++    @staticmethod
+     def _get_q_b_proj_quant_config(quant_config):
++        online_fp8 = online_attention_fp8_config()
++        if online_fp8 is not None:
++            return online_fp8
+         if envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.get():
+             # refer to real DeepSeek V3 quant config
+             return Fp8Config(

@@ -1,0 +1,55 @@
+--- a/sglang/kernels/ops/attention/dsa/metadata.py
++++ b/sglang/kernels/ops/attention/dsa/metadata.py
+@@ -324,0 +325,34 @@
++        return
++
++    if not HAS_PAGE_TABLE_1:
++        # A column now represents one indexer page. Reuse its slot across
++        # the verification lanes for the request.
++        page_width = tl.cdiv(max_seqlen_k, physical_page_size)
++        column_blocks = tl.minimum(tl.cdiv(page_width, BLOCK_N), max_splits)
++        req_row = (pid - 1) // column_blocks
++        block = (pid - 1) % column_blocks
++        req_idx = tl.load(req_pool_indices + req_row * req_pool_indices_stride)
++        seq_len = tl.load(seq_lens + req_row * seq_lens_stride).to(tl.int32)
++        live_pages = tl.cdiv(tl.minimum(seq_len + next_n, max_seqlen_k), physical_page_size)
++        for start in range(block * BLOCK_N, live_pages, column_blocks * BLOCK_N):
++            pages = start + tl.arange(0, BLOCK_N)
++            mask = pages < live_pages
++            slots = tl.load(
++                req_to_token
++                + req_idx * req_to_token_stride_0
++                + pages * physical_page_size * req_to_token_stride_1,
++                mask=mask,
++                other=0,
++            ).to(tl.int32)
++            if HAS_V2P:
++                slots = _physical_token_ids(slots, v2p, num_v_pages, physical_page_size)
++            physical_pages = slots // physical_page_size
++            for lane in tl.static_range(next_n):
++                row = req_row * next_n + lane
++                tl.store(
++                    real_page_table
++                    + row.to(tl.int64) * real_page_table_stride_0
++                    + pages * real_page_table_stride_1,
++                    physical_pages,
++                    mask=mask,
++                )
+@@ -453,5 +487,12 @@
+-    block_n = 512
+-    # At least 16 programs per row; with few rows, spread about 8192 programs.
+-    max_splits = max(16, triton.cdiv(8192, expanded_size))
+-    num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
+-    grid = (1 + expanded_size * num_col_blocks,)
++    if has_page_table_1:
++        block_n = 512
++        # Keep the legacy schedule when the caller consumes token slots.
++        max_splits = max(16, triton.cdiv(8192, expanded_size))
++        num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
++        grid = (1 + expanded_size * num_col_blocks,)
++    else:
++        block_n = 128
++        max_splits = min(64, max(4, triton.cdiv(512, bs)))
++        page_width = triton.cdiv(max_seqlen_k, physical_page_size)
++        num_col_blocks = min(triton.cdiv(page_width, block_n), max_splits)
++        grid = (1 + bs * num_col_blocks,)

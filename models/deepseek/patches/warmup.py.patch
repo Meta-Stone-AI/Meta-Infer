@@ -1,0 +1,29 @@
+--- a/srt/entrypoints/warmup.py
++++ b/srt/entrypoints/warmup.py
+@@ -43,6 +43,26 @@
+             continue
+         logger.info(f"Running warmup {warmup_name}")
+         await _warmup_registry[warmup_name](disaggregation_mode, tokenizer_manager)
++
++
++@warmup("single_token_health")
++async def single_token_health(
++    disaggregation_mode: str, tokenizer_manager: TokenizerManager
++):
++    """Compile the one-token generation shape used by the HTTP health check."""
++    if disaggregation_mode != "null":
++        raise ValueError("single_token_health requires a unified worker")
++    req = GenerateReqInput(
++        input_ids=[0],
++        sampling_params={"max_new_tokens": 1, "temperature": 0.0},
++        log_metrics=False,
++    )
++    result = None
++    async for result in tokenizer_manager.generate_request(req, None):
++        pass
++    if not result or result.get("meta_info", {}).get("completion_tokens") != 1:
++        raise RuntimeError("Expected one output token during health warmup")
++    logger.info("Completed single_token_health warmup")
+ 
+ 
+ @warmup("whisper_autodetect")

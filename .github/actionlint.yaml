@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - metainfer-cpu-py312
+    - metainfer-release-sm120

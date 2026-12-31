@@ -1,0 +1,449 @@
+--- a/sglang/srt/disaggregation/mooncake/conn.py
++++ b/sglang/srt/disaggregation/mooncake/conn.py
+@@ -23,6 +23,7 @@
+     CommonKVManager,
+     CommonKVReceiver,
+     CommonKVSender,
++    PrefillServerInfo,
+ )
+ from sglang.srt.disaggregation.common.dcp.plan import (
+     build_dcp_token_transfer_plan,
+@@ -99,6 +100,7 @@
+ )
+ from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
+ from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
++from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
+ from sglang.srt.disaggregation.mooncake.wire.legacy import (
+     AuxData,
+     DecodeInbound,
+@@ -227,14 +229,23 @@
+     copy_bytes: int
+ 
+ 
+-class _DcpIndexK(msgspec.Struct, frozen=True):
+-    """DSA index-K buffers paired with the peer's, for DCP token relayout."""
++class _DcpIndexKEntries(msgspec.Struct, frozen=True):
++    """One row-plan/geometry group of DSA index-K entries."""
+ 
+     src_keys: Tuple[MooncakeBufferKey, ...]
+     dst_keys: Tuple[MooncakeBufferKey, ...]
+     # Local base addresses, for packing into the pack buffer.
+     src_ptrs: Tuple[int, ...]
+-    page_bytes: int
++    src_page_bytes: int
++    dst_page_bytes: int
++    owner_only: bool
++
++
++class _DcpIndexK(msgspec.Struct, frozen=True):
++    """Target and draft DSA index-K layouts after PP mapping."""
++
++    target: Optional[_DcpIndexKEntries] = None
++    draft: Optional[_DcpIndexKEntries] = None
+ 
+ 
+ def _dcp_draft_slice_copies(
+@@ -314,8 +325,8 @@
+ 
+ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+     sender_trace_module = "mooncake"
+-    supported_versions = {0: (0, 0), 1: (1, 1)}
+-    wire_bodies = mooncake_v1.BODIES
++    supported_versions = {0: (0, 0), 1: (1, 2)}
++    wire_bodies = {**mooncake_v1.BODIES, **mooncake_v2.BODIES}
+ 
+     # Implements teardown() below, so runtime PD role switching is supported.
+     supports_role_switch = True
+@@ -1099,6 +1110,18 @@
+                     f"decode={mapped_dst_lens[layer_id]}"
+                 )
+         return None
++
++    def _check_prefill_compatibility(self, info: PrefillServerInfo) -> None:
++        super()._check_prefill_compatibility(info)
++        if (
++            self.dcp_size > 1
++            and StateType.DSA in getattr(self.kv_args, "state_types", ())
++            and (info.transport_ver or 0) < 2
++        ):
++            raise RuntimeError(
++                "DSA DCP over Mooncake requires tv2 index-K sharding metadata; "
++                "upgrade both prefill and decode together"
++            )
+ 
+     def _publish_peer_registration(
+         self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+@@ -1318,6 +1341,15 @@
+                     f"decode={registration_info.dst_attn_tp_size}"
+                 )
+         state_types = getattr(self.kv_args, "state_types", [])
++        if (
++            registration_info.requires_dcp_relayout
++            and StateType.DSA in state_types
++            and registration_info.dst_dsa_index_k_sharded is None
++        ):
++            return False, (
++                "DSA DCP over Mooncake requires tv2 index-K sharding metadata; "
++                "upgrade both prefill and decode together"
++            )
+         if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
+             # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
+             # Under CP-TP group sharing the registered TP is the CP size: decode
+@@ -1375,6 +1407,18 @@
+                         )
+                     except RuntimeError as e:
+                         return False, f"{st} head-sliced ring layout: {e}"
++                continue
++            if (
++                st == StateType.DSA
++                and registration_info.requires_dcp_relayout
++                and self._dsa_index_k_relayout
++            ):
++                try:
++                    self._dsa_index_k_layout(registration_info)
++                except (RuntimeError, ValueError) as e:
++                    return False, f"{st} DCP index-K layout: {e}"
++                # DSA index-K has a dedicated DCP copy path. Its destination
++                # may use replicated virtual pages, unlike every generic state.
+                 continue
+             try:
+                 mismatch = self._state_stride_mismatch(
+@@ -1798,37 +1842,52 @@
+ 
+     def _dsa_index_k_dcp_copies(
+         self,
+-        index_k: _DcpIndexK,
++        index_k: _DcpIndexKEntries,
+         src_rows: npt.NDArray[np.int64],
+         dst_rows: npt.NDArray[np.int64],
+         pack_buffer,
+         pack_offset_bytes: int,
+     ) -> List[_DcpEntryCopy]:
+-        page_bytes = index_k.page_bytes
++        src_page_bytes = index_k.src_page_bytes
++        dst_page_bytes = index_k.dst_page_bytes
+         page_size = self.kv_args.page_size
+         value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
++        token_bytes = value_bytes + scale_bytes
+         if (
+-            page_bytes != page_size * (value_bytes + scale_bytes)
++            src_page_bytes != page_size * token_bytes
++            or dst_page_bytes % token_bytes
+             or (page_size * value_bytes) % scale_bytes
+         ):
+             raise ValueError(
+-                f"DSA index-K page of {page_bytes} bytes does not split into "
+-                f"{value_bytes}-byte keys and {scale_bytes}-byte scales"
+-            )
++                f"DSA index-K pages of {src_page_bytes}/{dst_page_bytes} bytes "
++                f"do not split into {value_bytes}-byte keys and "
++                f"{scale_bytes}-byte scales"
++            )
++        dst_page_size = dst_page_bytes // token_bytes
++        if (dst_page_size * value_bytes) % scale_bytes:
++            raise ValueError("DSA index-K destination scale offset is not integral")
+         copies = []
+-        # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
+-        # each part is addressed in units of its own width.
+-        for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes)):
+-            units_per_page = page_bytes // width
++        # A page holds its tokens' keys, then their scales. Source and
++        # destination page geometries differ for replicated DCP virtual pages.
++        for width, src_offset, dst_offset in (
++            (value_bytes, 0, 0),
++            (
++                scale_bytes,
++                page_size * value_bytes,
++                dst_page_size * value_bytes,
++            ),
++        ):
++            src_units_per_page = src_page_bytes // width
++            dst_units_per_page = dst_page_bytes // width
+             src_units = (
+-                src_rows // page_size * units_per_page
+-                + (offset // width)
++                src_rows // page_size * src_units_per_page
++                + (src_offset // width)
+                 + src_rows % page_size
+             )
+             dst_units = (
+-                dst_rows // page_size * units_per_page
+-                + (offset // width)
+-                + dst_rows % page_size
++                dst_rows // dst_page_size * dst_units_per_page
++                + (dst_offset // width)
++                + dst_rows % dst_page_size
+             )
+             sources = [(key, 0) for key in index_k.src_keys]
+             if pack_buffer is not None:
+@@ -1849,13 +1908,15 @@
+             copies += [
+                 _DcpEntryCopy(
+                     src=src,
+-                    src_offset=src_offset,
++                    src_offset=src_base_offset,
+                     dst=dst,
+                     dst_offset=0,
+                     token_bytes=width,
+                     units=units,
+                 )
+-                for (src, src_offset), dst in zip(sources, index_k.dst_keys)
++                for (src, src_base_offset), dst in zip(
++                    sources, index_k.dst_keys
++                )
+             ]
+         return copies
+ 
+@@ -1863,17 +1924,36 @@
+     def _dsa_index_k_relayout(self) -> bool:
+         return not self.kv_args.dsa_index_k_replicated_on_decode
+ 
+-    def dsa_index_k_dcp_entries(
++    def _dsa_index_k_layout(
+         self, registration_info: KVArgsRegisterInfo
+-    ) -> Optional[_DcpIndexK]:
++    ) -> Optional[Tuple[int, List[Tuple[int, int, int, int, bool, bool]]]]:
++        """PP-map DSA entries, then validate each target/draft row layout."""
+         if not self._dsa_index_k_relayout:
+             return None
+         state_types = self.kv_args.state_types
+         if StateType.DSA not in state_types:
+             return None
+-        if self.kv_args.dsa_index_k_token_bytes is None:
+-            raise RuntimeError("PD DCP needs a token-shardable DSA index-K (no kpool)")
++        target_sharded = registration_info.dst_dsa_index_k_sharded
++        if not isinstance(target_sharded, bool):
++            raise RuntimeError(
++                "PD DCP requires explicit decode index-K sharding metadata"
++            )
++        token_bytes = self.kv_args.dsa_index_k_token_bytes
++        if token_bytes is None:
++            raise RuntimeError("PD DCP needs DSA index-K token-byte metadata")
++        value_bytes, scale_bytes = token_bytes
++        if value_bytes <= 0 or scale_bytes <= 0:
++            raise ValueError(
++                f"PD DCP got invalid DSA index-K token bytes {token_bytes}"
++            )
+         i = state_types.index(StateType.DSA)
++        if (
++            i >= len(self.kv_args.state_data_ptrs)
++            or i >= len(self.kv_args.state_item_lens)
++            or i >= len(registration_info.dst_state_data_ptrs)
++            or i >= len(registration_info.dst_state_item_lens)
++        ):
++            raise ValueError("PD DCP is missing DSA state metadata")
+         src_entries, dst_entries, _ = self.get_mla_kv_ptrs_with_pp(
+             list(range(len(self.kv_args.state_data_ptrs[i]))),
+             list(range(len(registration_info.dst_state_data_ptrs[i]))),
+@@ -1884,34 +1964,111 @@
+             registration_info.dst_state_item_lens[i],
+             StateType.DSA,
+         )
+-        pairs = [
+-            (src, dst, src_len)
+-            for src, dst, src_len, dst_len in zip(
+-                src_entries, dst_entries, src_lens, dst_lens
+-            )
+-            if src_len and dst_len
+-        ]
+-        if not pairs:
++        mapped_lengths = {
++            len(src_entries),
++            len(dst_entries),
++            len(src_lens),
++            len(dst_lens),
++        }
++        if len(mapped_lengths) != 1:
++            raise ValueError(
++                "PD DCP got inconsistent PP-mapped DSA metadata lengths: "
++                f"src_entries={len(src_entries)}, dst_entries={len(dst_entries)}, "
++                f"src_lens={len(src_lens)}, dst_lens={len(dst_lens)}"
++            )
++        num_draft = self.kv_args.num_draft_entries or 0
++        if num_draft < 0 or num_draft > len(src_entries):
++            raise ValueError(f"PD DCP got invalid local draft count {num_draft}")
++        if num_draft and registration_info.num_draft_entries != num_draft:
++            raise ValueError(
++                "PD DCP draft count mismatch: "
++                f"prefill={num_draft}, decode={registration_info.num_draft_entries}"
++            )
++        dst_dcp_size = registration_info.dst_dcp_size
++        if not isinstance(dst_dcp_size, int) or dst_dcp_size < 1:
++            raise ValueError(f"PD DCP got invalid destination size {dst_dcp_size}")
++        page_size = self.kv_args.page_size
++        expected_src = page_size * (value_bytes + scale_bytes)
++        if (page_size * value_bytes) % scale_bytes:
++            raise ValueError("PD DCP source scale offset is not integral")
++        draft_start = len(src_entries) - num_draft
++        entries = []
++        for position, (src, dst, src_len, dst_len) in enumerate(
++            zip(src_entries, dst_entries, src_lens, dst_lens)
++        ):
++            is_draft = position >= draft_start
++            owner_only = (
++                registration_info.dst_draft_rows_dcp_collapsed
++                if is_draft
++                else target_sharded
++            )
++            if src_len and dst_len:
++                if src_len != expected_src:
++                    raise ValueError(
++                        f"PD DCP source index-K page {src_len} at position "
++                        f"{position} does not match {expected_src}"
++                    )
++                expected_dst = (
++                    src_len * dst_dcp_size
++                    if is_draft and not owner_only
++                    else src_len
++                )
++                if dst_len != expected_dst:
++                    kind = "draft" if is_draft else "target"
++                    raise ValueError(
++                        f"PD DCP {kind} index-K page mismatch at position "
++                        f"{position}: src={src_len}, dst={dst_len}, "
++                        f"expected={expected_dst}, owner_only={owner_only}"
++                    )
++                dst_page_size = dst_len // (value_bytes + scale_bytes)
++                if (dst_page_size * value_bytes) % scale_bytes:
++                    raise ValueError("PD DCP destination scale offset is not integral")
++            entries.append((src, dst, src_len, dst_len, is_draft, owner_only))
++        return i, entries
++
++    def dsa_index_k_dcp_entries(
++        self, registration_info: KVArgsRegisterInfo
++    ) -> Optional[_DcpIndexK]:
++        layout = self._dsa_index_k_layout(registration_info)
++        if layout is None:
+             return None
+-        page_bytes = {src_len for _, _, src_len in pairs}
+-        dst_page_bytes = {
+-            dst_len
+-            for src_len, dst_len in zip(src_lens, dst_lens)
+-            if src_len and dst_len
+-        }
+-        if len(page_bytes) != 1 or page_bytes != dst_page_bytes:
+-            raise RuntimeError(
+-                "PD DCP needs one DSA index-K page geometry on both peers, got "
+-                f"src={sorted(page_bytes)}, dst={sorted(dst_page_bytes)}"
+-            )
++        i, entries = layout
+         local_keys = self._local_keys.state[i]
+         peer_keys = self._peers[registration_info.mooncake_session_id].keys.state[i]
+-        return _DcpIndexK(
+-            src_keys=tuple(local_keys[src] for src, _, _ in pairs),
+-            dst_keys=tuple(peer_keys[dst] for _, dst, _ in pairs),
+-            src_ptrs=tuple(self.kv_args.state_data_ptrs[i][src] for src, _, _ in pairs),
+-            page_bytes=page_bytes.pop(),
+-        )
++
++        def group(is_draft: bool) -> Optional[_DcpIndexKEntries]:
++            live = [
++                entry
++                for entry in entries
++                if entry[4] == is_draft and entry[2] and entry[3]
++            ]
++            if not live:
++                return None
++            src_geometries = {entry[2] for entry in live}
++            dst_geometries = {entry[3] for entry in live}
++            owner_modes = {entry[5] for entry in live}
++            if (
++                len(src_geometries) != 1
++                or len(dst_geometries) != 1
++                or len(owner_modes) != 1
++            ):
++                raise RuntimeError("PD DCP mixed a validated index-K layout group")
++            return _DcpIndexKEntries(
++                src_keys=tuple(local_keys[entry[0]] for entry in live),
++                dst_keys=tuple(peer_keys[entry[1]] for entry in live),
++                src_ptrs=tuple(
++                    self.kv_args.state_data_ptrs[i][entry[0]] for entry in live
++                ),
++                src_page_bytes=src_geometries.pop(),
++                dst_page_bytes=dst_geometries.pop(),
++                owner_only=owner_modes.pop(),
++            )
++
++        target = group(False)
++        draft = group(True)
++        if target is None and draft is None:
++            return None
++        return _DcpIndexK(target=target, draft=draft)
+ 
+     def send_kvcache_dcp(
+         self,
+@@ -1989,19 +2146,39 @@
+             src_keys=src_keys[:num_target],
+             dst_keys=dst_keys[:num_target],
+         )
+-        if dsa_index_k is not None and plan.target_src_token_indices.size:
+-            entry_copies += self._dsa_index_k_dcp_copies(
+-                dsa_index_k,
+-                plan.target_src_token_indices,
+-                plan.target_dst_token_indices,
+-                pack_buffer,
+-                pack_offset_bytes=(
+-                    plan.target_src_token_indices.size
+-                    * sum(dcp_token_item_lens[:num_target])
+-                    + plan.draft_src_token_indices.size
+-                    * sum(dcp_token_item_lens[num_target:])
+-                ),
+-            )
++        if dsa_index_k is not None:
++            index_pack_offset = (
++                plan.target_src_token_indices.size
++                * sum(dcp_token_item_lens[:num_target])
++                + plan.draft_src_token_indices.size
++                * sum(dcp_token_item_lens[num_target:])
++            )
++            for index_group in (dsa_index_k.target, dsa_index_k.draft):
++                if index_group is None:
++                    continue
++                if index_group.owner_only:
++                    index_src_rows = plan.target_src_token_indices
++                    index_dst_rows = plan.target_dst_token_indices
++                else:
++                    # Replicated target and draft both use global virtual rows.
++                    # Their distinct page bytes below convert those rows into
++                    # 64-token target or 256-token draft physical addresses.
++                    index_src_rows = plan.draft_src_token_indices
++                    index_dst_rows = plan.draft_dst_token_indices
++                if not index_src_rows.size:
++                    continue
++                entry_copies += self._dsa_index_k_dcp_copies(
++                    index_group,
++                    index_src_rows,
++                    index_dst_rows,
++                    pack_buffer,
++                    pack_offset_bytes=index_pack_offset,
++                )
++                index_pack_offset += (
++                    index_src_rows.size
++                    * sum(self.kv_args.dsa_index_k_token_bytes)
++                    * len(index_group.src_ptrs)
++                )
+         draft_slices: List[_DcpDraftSlice] = []
+         if num_draft > 0 and plan.draft_src_token_indices.size:
+             draft_copies, draft_slices = self._dcp_draft_plan(
+@@ -4552,6 +4729,7 @@
+             dst_dcp_size=self.dcp_size,
+             dst_dcp_rank=self.dcp_rank,
+             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
++            dst_dsa_index_k_sharded=self.kv_args.dsa_index_k_sharded,
+             num_draft_entries=self.kv_args.num_draft_entries,
+             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+             staging_base_ptr=staging_base_ptr,
+@@ -4569,7 +4747,12 @@
+     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+         if version.header_ver == 0:
+             return self.build_receiver_registration_message()
+-        body, blobs = mooncake_v1.encode_register(self._registration())
++        encoder = (
++            mooncake_v2.encode_register
++            if version.transport_ver >= 2
++            else mooncake_v1.encode_register
++        )
++        body, blobs = encoder(self._registration())
+         return self.wire_codec.encode(body, version=version, blobs=blobs)
+ 
+     def build_transfer_frames(

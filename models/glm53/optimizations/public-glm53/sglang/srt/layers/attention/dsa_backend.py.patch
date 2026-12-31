@@ -1,0 +1,232 @@
+--- a/sglang/srt/layers/attention/dsa_backend.py
++++ b/sglang/srt/layers/attention/dsa_backend.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import (
+     TYPE_CHECKING,
+     Dict,
+@@ -51,6 +51,14 @@
+ )
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
++from sglang.srt.layers.attention import glm53_cp_kv
++from sglang.srt.layers.attention.glm53_prefill import (
++    QPREP_DIRECT as _GLM53_QPREP_DIRECT,
++    INDEXER_BATCH_PLAN,
++    IndexerBatchPlan,
++    make_indexer_batch_plan,
++    view_direct_q,
++)
+ from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
+     DeepseekSparseAttnBackendKPoolMixin,
+     _KPoolForwardInputs,
+@@ -98,6 +106,7 @@
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import is_cp_active
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
++from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+ from sglang.srt.utils import (
+     is_cuda,
+     is_gfx95_supported,
+@@ -132,6 +141,8 @@
+         return k_nope, k_pe
+     strategy = get_cp_strategy()
+     assert strategy is not None
++    if glm53_cp_kv.prepare(attn_mla, forward_batch, k_nope, k_pe, strategy):
++        return k_nope, k_pe
+     return strategy.materialize_full_mla_kv(
+         forward_batch,
+         attn_mla.attn_mqa,
+@@ -308,6 +319,7 @@
+     indexer_seq_lens: Optional[torch.Tensor] = None
+     # batch index for each token.
+     token_to_batch_idx: Optional[torch.Tensor] = None
++    glm53_indexer_plan: Optional[IndexerBatchPlan] = None
+ 
+     pooled_index_kpool: int = 1
+     pooled_cache_seqlens_int32: Optional[torch.Tensor] = None
+@@ -1422,6 +1434,24 @@
+             topk_transform_method=topk_transform_method,
+             kpool_inputs=kpool_inputs,
+         )
++        if (INDEXER_BATCH_PLAN
++                and forward_batch.forward_mode.is_extend_without_speculative()
++                and can_dsa_prefill_cp_interleave(forward_batch)
++                and self.dsa_index_kpool <= 1
++                and self.hisparse_coordinator is None
++                and topk_transform_method == TopkTransformMethod.PAGED
++                and metadata.page_table_1 is not None
++                and metadata.page_table_1.is_cuda
++                and not get_is_capture_mode()
++                and not torch.cuda.is_current_stream_capturing()
++                and torch.cuda.get_device_capability(metadata.page_table_1.device) == (12, 0)):
++            plan = make_indexer_batch_plan(
++                metadata.indexer_seq_lens_cpu,
++                metadata.token_to_batch_idx,
++                metadata.page_table_1,
++                eligible=True,
++            )
++            metadata = replace(metadata, glm53_indexer_plan=plan)
+         self.forward_metadata = metadata
+ 
+     def _cal_indexer_k_start_end(
+@@ -2207,6 +2237,10 @@
+         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
+         self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
+ 
++        packed_kv = glm53_cp_kv.consume(
++            forward_batch, layer.layer_id, k, backend=dsa_impl, save=save_kv_cache
++        )
++
+         if dsa_impl == "trtllm" and not self.use_mha:
+             return self._forward_trtllm(
+                 q,
+@@ -2233,11 +2267,13 @@
+                     if not layer.is_cross_attention
+                     else forward_batch.encoder_out_cache_loc
+                 )
++                rope_offset = self.kv_cache_dim - 128
+                 self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                     layer,
+                     cache_loc,
+-                    k,
+-                    k_rope,
++                    k if packed_kv is None else packed_kv[..., :rope_offset],
++                    k_rope if packed_kv is None else packed_kv[..., rope_offset:],
++                    **({} if packed_kv is None else {"prequantized": True}),
+                 )
+ 
+         # Use MHA kernel if in MHA_ONE_SHOT mode
+@@ -2260,7 +2296,11 @@
+         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+ 
+         if q_rope is not None:
+-            q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
++            q_nope = (
++                view_direct_q(q, layer.tp_q_head_num, layer.v_head_dim)
++                if _GLM53_QPREP_DIRECT
++                else q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
++            )
+             q_rope = q_rope.view(
+                 q_nope.shape[0],
+                 layer.tp_q_head_num,
+@@ -2481,6 +2521,9 @@
+                 page_table_1=page_table_1,
+                 seq_lens=metadata.dsa_cache_seqlens_int32,
+                 sm_scale=layer.scaling,
++                layer_id=layer.layer_id,
++                metadata=metadata,
++                shared_topk_indices=topk_indices,
+                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+             )
+         elif dsa_impl == "flashmla_kv":
+@@ -2619,6 +2662,21 @@
+         # Align topk_indices with q dimensions
+         if topk_indices is not None:
+             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
++
++        # Draft eager DP batches can contain padding absent from their metadata.
++        # Reuse the native TRT-LLM slice/restore contract for the SM120 backend.
++        decode_padding_rows = 0
++        if (
++            dsa_impl == "flashinfer_sparse_mla"
++            and self.hisparse_coordinator is None
++            and not self.use_fused_topk
++            and metadata.page_table_1 is not None
++        ):
++            if q_all is None:
++                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
++            q_all, topk_indices, decode_padding_rows = _trim_trtllm_decode_dp_padding(
++                q_all, topk_indices, metadata.page_table_1.shape[0]
++            )
+ 
+         if self.hisparse_coordinator is not None:
+             page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
+@@ -2651,14 +2709,35 @@
+         elif dsa_impl == "flashinfer_sparse_mla":
+             if q_all is None:
+                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+-            return self._forward_flashinfer_sparse_mla(
++            if decode_padding_rows and q_all.shape[0] == 0:
++                out = q_all.new_zeros(
++                    (decode_padding_rows, q_all.shape[1], self.kv_lora_rank)
++                )
++                if self.dcp_size > 1:
++                    return out, torch.full(
++                        (decode_padding_rows, q_all.shape[1]), -torch.inf,
++                        dtype=torch.float32, device=q_all.device,
++                    )
++                return out
++            output = self._forward_flashinfer_sparse_mla(
+                 q_all=q_all,
+                 kv_cache=kv_cache,
+                 page_table_1=page_table_1,
+                 seq_lens=metadata.dsa_cache_seqlens_int32,
+                 sm_scale=layer.scaling,
++                layer_id=layer.layer_id,
++                metadata=metadata,
++                shared_topk_indices=topk_indices,
+                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+             )
++            if self.dcp_size > 1:
++                output, lse = output
++                if decode_padding_rows:
++                    lse = torch.cat([lse, lse.new_full(
++                        (decode_padding_rows, lse.shape[1]), -torch.inf,
++                    )])
++                return _restore_trtllm_decode_dp_padding(output, decode_padding_rows), lse
++            return _restore_trtllm_decode_dp_padding(output, decode_padding_rows)
+         elif dsa_impl == "flashmla_kv":
+             if q_rope is not None:
+                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+@@ -3285,13 +3364,27 @@
+         seq_lens: torch.Tensor,
+         sm_scale: float,
+         skip_softmax_threshold_scale_factor: float | None,
+-    ) -> torch.Tensor:
++        layer_id: int,
++        metadata: DSAMetadata,
++        shared_topk_indices: Optional[torch.Tensor],
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+         from sglang.kernels.ops.attention.flash_mla_sm120 import (
+             flashinfer_sparse_mla_forward,
+         )
+ 
+         assert self.workspace_buffer is not None
+-        return flashinfer_sparse_mla_forward(
++        use_dcp = self.dcp_size > 1
++        if use_dcp:
++            import os
++            if os.environ.get("METAINFER_GLM53_ENABLE_SM120_DCP_ATTENTION") != "1":
++                raise RuntimeError("SM120 DSA DCP attention requires its experimental component.")
++            page_table_1, seq_lens = localize_dcp_page_table(
++                self._dcp_page_table_cache,
++                metadata=metadata, layer_id=layer_id,
++                topk_indices=shared_topk_indices, page_table=page_table_1,
++                dcp_size=self.dcp_size, dcp_rank=self.dcp_rank,
++            )
++        result = flashinfer_sparse_mla_forward(
+             q=q_all,
+             kv_cache=kv_cache,
+             indices=page_table_1,
+@@ -3304,7 +3397,16 @@
+             qk_rope_head_dim=self.qk_rope_head_dim,
+             sm_scale=sm_scale,
+             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
++            return_lse=use_dcp,
+         )
++        if not use_dcp:
++            return result
++        from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
++        out, lse = result
++        fixup_zero_kv_rows(
++            out, lse, seq_lens, self.get_device_int32_arange(out.shape[0] + 1), 1,
++        )
++        return out, lse
+ 
+     def _forward_flashmla_kv(
+         self,

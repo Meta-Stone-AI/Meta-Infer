@@ -1,0 +1,272 @@
+--- a/mla/_sparse_mla_sm120/_calibration.py
++++ b/mla/_sparse_mla_sm120/_calibration.py
+@@ -59,6 +59,7 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import contextlib
+ import functools
+@@ -502,6 +503,32 @@
+     return count
+ 
+ 
++if not _mi_hy4:
++    _cold_call_streams = {}
++    _cold_call_streams_lock = threading.Lock()
++
++
++    def _cold_call_stream(device_index: int):
++        with _cold_call_streams_lock:
++            if device_index not in _cold_call_streams:
++                from cuda.bindings import runtime
++
++                # A calibration graph must not reset cuBLAS state for a pooled
++                # stream that is still used by a live serving graph.
++                error, handle = runtime.cudaStreamCreateWithFlags(
++                    runtime.cudaStreamNonBlocking
++                )
++                if error != runtime.cudaError_t.cudaSuccess:
++                    raise CalibrationError(f"cannot create calibration stream: {error}")
++                try:
++                    stream = torch.cuda.ExternalStream(int(handle), device=device_index)
++                except BaseException:
++                    runtime.cudaStreamDestroy(handle)
++                    raise
++                # Keep the stream alive for the CUDA context lifetime. The torch
++                # allocator may still associate cached blocks with this stream.
++                _cold_call_streams[device_index] = (stream, threading.Lock())
++            return _cold_call_streams[device_index]
+ class _ColdCallGraph:
+     """Stable per-call external-event intervals, each preceded by L2 eviction.
+ 
+@@ -510,63 +537,116 @@
+     constant cache lines. Eviction is capacity traffic, not a cache invalidate.
+     """
+ 
+-    def __init__(self, call, argument_sets, device):
+-        if not argument_sets:
+-            raise ValueError("calibration requires at least one argument set")
+-        self.device = device
+-        self.call = call
+-        self.argument_sets = argument_sets
+-        with torch.cuda.device(device):
+-            if torch.cuda.is_current_stream_capturing():
+-                raise CalibrationError(
+-                    "calibration timing must not run under CUDA graph capture"
+-                )
+-            l2 = _device_l2(device)
+-            props = torch.cuda.get_device_properties(device)
+-            if int(getattr(props, "multi_processor_count", 0) or 0) <= 0:
+-                raise CalibrationError("calibration requires a queried device SM count")
+-            self.stream = torch.cuda.Stream(device=device)
+-            self.stream.wait_stream(torch.cuda.current_stream(device))
+-            with torch.cuda.stream(self.stream):
+-                try:
+-                    self.eviction = torch.randint(
+-                        -(1 << 31),
+-                        1 << 31,
+-                        (l2,),
+-                        dtype=torch.int32,
+-                        device=device,
+-                        generator=torch.Generator(device=device).manual_seed(17),
+-                    )
+-                except RuntimeError as error:
+-                    if not _is_cuda_oom(error):
+-                        raise
++    if _mi_hy4:
++        def __init__(self, call, argument_sets, device):
++            if not argument_sets:
++                raise ValueError("calibration requires at least one argument set")
++            self.device = device
++            self.call = call
++            self.argument_sets = argument_sets
++            with torch.cuda.device(device):
++                if torch.cuda.is_current_stream_capturing():
+                     raise CalibrationError(
+-                        "cannot allocate 4xL2 eviction buffer"
+-                    ) from error
+-                for i in range(_WARMUP_ITERS):
+-                    self.eviction.add_(1)
+-                    call(*argument_sets[i % len(argument_sets)])
+-                self.events = [
+-                    (
+-                        torch.cuda.Event(enable_timing=True, external=True),
+-                        torch.cuda.Event(enable_timing=True, external=True),
++                        "calibration timing must not run under CUDA graph capture"
+                     )
+-                    for _ in argument_sets
+-                ]
+-                for start, end in self.events:
+-                    start.record(self.stream)
+-                    end.record(self.stream)
+-                self.stream.synchronize()
+-                self.graph = torch.cuda.CUDAGraph()
+-                with torch.cuda.graph(self.graph, stream=self.stream):
+-                    for args, (start, end) in zip(
+-                        argument_sets, self.events, strict=True
+-                    ):
++                l2 = _device_l2(device)
++                props = torch.cuda.get_device_properties(device)
++                if int(getattr(props, "multi_processor_count", 0) or 0) <= 0:
++                    raise CalibrationError("calibration requires a queried device SM count")
++                self.stream = torch.cuda.Stream(device=device)
++                self.stream.wait_stream(torch.cuda.current_stream(device))
++                with torch.cuda.stream(self.stream):
++                    try:
++                        self.eviction = torch.randint(
++                            -(1 << 31),
++                            1 << 31,
++                            (l2,),
++                            dtype=torch.int32,
++                            device=device,
++                            generator=torch.Generator(device=device).manual_seed(17),
++                        )
++                    except RuntimeError as error:
++                        if not _is_cuda_oom(error):
++                            raise
++                        raise CalibrationError(
++                            "cannot allocate 4xL2 eviction buffer"
++                        ) from error
++                    for i in range(_WARMUP_ITERS):
+                         self.eviction.add_(1)
+-                        start.record(self.stream)
+-                        call(*args)
++                        call(*argument_sets[i % len(argument_sets)])
++                    self.events = [
++                        (
++                            torch.cuda.Event(enable_timing=True, external=True),
++                            torch.cuda.Event(enable_timing=True, external=True),
++                        )
++                        for _ in argument_sets
++                    ]
++                    for start, end in self.events:
++                        start.record(self.stream)
+                         end.record(self.stream)
+-            self.sample()
++                    self.stream.synchronize()
++                    self.graph = torch.cuda.CUDAGraph()
++                    with torch.cuda.graph(self.graph, stream=self.stream):
++                        for args, (start, end) in zip(
++                            argument_sets, self.events, strict=True
++                        ):
++                            self.eviction.add_(1)
++                            start.record(self.stream)
++                            call(*args)
++                            end.record(self.stream)
++                self.sample()
++    else:
++        def __init__(self, call, argument_sets, device, stream, graph):
++            self.device = device
++            self.call = call
++            self.argument_sets = argument_sets
++            self.stream = stream
++            self.graph = graph
++            with torch.cuda.device(device):
++                l2 = _device_l2(device)
++                props = torch.cuda.get_device_properties(device)
++                if int(getattr(props, "multi_processor_count", 0) or 0) <= 0:
++                    raise CalibrationError("calibration requires a queried device SM count")
++                self.stream.wait_stream(torch.cuda.current_stream(device))
++                with torch.cuda.stream(self.stream):
++                    try:
++                        self.eviction = torch.randint(
++                            -(1 << 31),
++                            1 << 31,
++                            (l2,),
++                            dtype=torch.int32,
++                            device=device,
++                            generator=torch.Generator(device=device).manual_seed(17),
++                        )
++                    except RuntimeError as error:
++                        if not _is_cuda_oom(error):
++                            raise
++                        raise CalibrationError(
++                            "cannot allocate 4xL2 eviction buffer"
++                        ) from error
++                    for i in range(_WARMUP_ITERS):
++                        self.eviction.add_(1)
++                        call(*argument_sets[i % len(argument_sets)])
++                    self.events = [
++                        (
++                            torch.cuda.Event(enable_timing=True, external=True),
++                            torch.cuda.Event(enable_timing=True, external=True),
++                        )
++                        for _ in argument_sets
++                    ]
++                    for start, end in self.events:
++                        start.record(self.stream)
++                        end.record(self.stream)
++                    self.stream.synchronize()
++                    with torch.cuda.graph(self.graph, stream=self.stream):
++                        for args, (start, end) in zip(
++                            argument_sets, self.events, strict=True
++                        ):
++                            self.eviction.add_(1)
++                            start.record(self.stream)
++                            call(*args)
++                            end.record(self.stream)
++                self.sample()
+ 
+     def sample(self) -> list[float]:
+         """Replay once and read every seconds/call sample before event reuse."""
+@@ -579,19 +659,49 @@
+         return samples
+ 
+ 
+-def time_calibration_calls(
+-    call: Callable[..., None],
+-    argument_sets: list[tuple[Any, ...]],
+-    device: torch.device,
+-) -> float:
+-    """Mean seconds/call; each graph invocation starts with cold L2.
++if _mi_hy4:
++    def time_calibration_calls(
++        call: Callable[..., None],
++        argument_sets: list[tuple[Any, ...]],
++        device: torch.device,
++    ) -> float:
++        """Mean seconds/call; each graph invocation starts with cold L2.
+ 
+     Eviction, event setup, host enqueue and synchronization are outside each
+     measured interval. The initial graph replay is discarded.
+     """
+-    graph = _ColdCallGraph(call, argument_sets, device)
+-    samples = [value for _ in range(_TIMED_BATCHES) for value in graph.sample()]
+-    return sum(samples) / len(samples)
++        graph = _ColdCallGraph(call, argument_sets, device)
++        samples = [value for _ in range(_TIMED_BATCHES) for value in graph.sample()]
++        return sum(samples) / len(samples)
++else:
++    def time_calibration_calls(
++        call: Callable[..., None],
++        argument_sets: list[tuple[Any, ...]],
++        device: torch.device,
++    ) -> float:
++        """Mean seconds/call; each graph invocation starts with cold L2.
++
++    Eviction, event setup, host enqueue and synchronization are outside each
++    measured interval. The initial graph replay is discarded.
++    """
++        if not argument_sets:
++            raise ValueError("calibration requires at least one argument set")
++        with torch.cuda.device(device):
++            if torch.cuda.is_current_stream_capturing():
++                raise CalibrationError(
++                    "calibration timing must not run under CUDA graph capture"
++                )
++            stream, lock = _cold_call_stream(torch.cuda.current_device())
++            with lock:
++                cuda_graph = torch.cuda.CUDAGraph()
++                try:
++                    graph = _ColdCallGraph(call, argument_sets, device, stream, cuda_graph)
++                    samples = [
++                        value for _ in range(_TIMED_BATCHES) for value in graph.sample()
++                    ]
++                    return sum(samples) / len(samples)
++                finally:
++                    cuda_graph.reset()
+ 
+ 
+ def _balanced_timings(candidates, measure) -> dict:

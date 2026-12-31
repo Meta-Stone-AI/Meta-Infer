@@ -1,0 +1,134 @@
+--- a/eagle_worker_v2.py
++++ b/eagle_worker_v2.py
+@@ -790,7 +790,23 @@
+             return verify_input, parent_list, top_scores_index
+         return verify_input
+ 
+-    def draft_forward(self, forward_batch: ForwardBatch):
++    def _draft_top1_eligible(self, forward_batch):
++        return (
++            _is_cuda and self.draft_runner.is_draft_worker
++            and type(self.draft_runner.model).__name__ == "Glm5NextForConditionalGenerationNextN"
++            and forward_batch.global_num_tokens_cpu is None
++            and not forward_batch.return_logprob
++            and not get_spec().speculative_use_rejection_sampling
++            and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
++            and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
++            and not envs.SGLANG_INVARIANT_CHECK.get()
++            and self.draft_runner.msprobe_debugger is None
++            and self.draft_runner.canary_manager is None
++            and self.hot_token_id is None
++            and self.topk == 1 and self.speculative_num_steps == 3
++        )
++
++    def draft_forward(self, forward_batch: ForwardBatch, *, _draft_graph_rows: int = 0):
+         # Parse args
+         spec_info: EagleDraftInput = forward_batch.spec_info
+         if forward_batch.forward_mode.is_idle():
+@@ -871,6 +887,12 @@
+             ):
+                 mrope = None  # aliased operands keep the sequential updates
+ 
++        direct_top1 = (
++            fold is None and _draft_graph_rows > 0
++            and forward_batch.batch_size == _draft_graph_rows
++            and draft_tokens_topk1 is not None
++            and forward_batch.forward_mode.is_decode() and self._draft_top1_eligible(forward_batch)
++        )
+         # Forward multiple steps
+         scores = None
+         with IndexTopKShareState.mtp_iteration(
+@@ -904,7 +926,9 @@
+                 with (
+                     forward_context(
+                         ForwardContext(
+-                            attn_backend=self.draft_attn_backend.attn_backends[i]
++                            attn_backend=self.draft_attn_backend.attn_backends[i],
++                            draft_graph_rows=_draft_graph_rows,
++                            draft_top1_only="propose" if direct_top1 else "",
+                         ),
+                         forward_batch=forward_batch,
+                     ),
+@@ -913,13 +937,21 @@
+                     logits_output = self.draft_runner.forward(
+                         forward_batch
+                     ).logits_output
+-                maybe_detect_nan(
+-                    logits_output.next_token_logits, f"draft_forward step {i}"
+-                )
+-                maybe_detect_inf(
+-                    logits_output.next_token_logits, f"draft_forward step {i}"
+-                )
+-                if needs_draft_probs:
++                ids = getattr(logits_output, "_draft_top1_ids", None)
++                if ids is None:
++                    maybe_detect_nan(
++                        logits_output.next_token_logits, f"draft_forward step {i}"
++                    )
++                    maybe_detect_inf(
++                        logits_output.next_token_logits, f"draft_forward step {i}"
++                    )
++                if ids is not None:
++                    assert direct_top1 and not needs_draft_probs
++                    topk_index = ids
++                    topk_p = torch.ones_like(topk_index, dtype=torch.float32)
++                    draft_tokens_topk1[:, i+1:i+2].copy_(topk_index)
++                    forward_batch.positions.add_(1)
++                elif needs_draft_probs:
+                     probs, topk_p, topk_index = sample_draft_proposal(
+                         logits_output.next_token_logits,
+                         forward_batch.sampling_info.temperatures,
+@@ -962,11 +994,10 @@
+                     forward_batch.positions.add_(1)
+                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                     forward_batch.mrope_positions.add_(1)
++                limit = 154880 if ids is not None else logits_output.next_token_logits.shape[-1]
+                 maybe_detect_oob(
+-                    topk_index,
+-                    0,
+-                    logits_output.next_token_logits.shape[-1],
+-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
++                    topk_index, 0, limit,
++                    f"draft_forward step {i}: topk_index OOB vs vocab_size={limit}",
+                 )
+                 if self.hot_token_id is not None:
+                     topk_index = self.hot_token_id[topk_index]
+@@ -1315,14 +1346,21 @@
+                     forward_batch
+                 ).logits_output
+ 
+-        maybe_detect_nan(
+-            draft_logits_output.next_token_logits,
+-            f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
+-        )
+-        maybe_detect_inf(
+-            draft_logits_output.next_token_logits,
+-            f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
+-        )
++        chosen = getattr(draft_logits_output, "_draft_top1_ids", None)
++        if chosen is None:
++            maybe_detect_nan(
++                draft_logits_output.next_token_logits,
++                f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
++            )
++            maybe_detect_inf(
++                draft_logits_output.next_token_logits,
++                f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
++            )
++        else:
++            assert can_run_decode_cuda_graph and self.topk == 1 and not get_spec().speculative_use_rejection_sampling
++            from sglang.srt.layers.logits_processor import _DRAFT_TOP1_COMPARE, _draft_top1_observe
++            if _DRAFT_TOP1_COMPARE:
++                _draft_top1_observe()
+ 
+         # Gather the per-request last-position indexer top-k as the next loop's
+         # seed (select_index already picks the last accepted position per req).
+@@ -1348,6 +1386,8 @@
+         # The always-present strategy returns captured top-1 or invokes this
+         # unchanged selected-row stock sampler.
+         def stock_extend_tokens():
++            if chosen is not None:
++                return None, torch.ones_like(chosen, dtype=torch.float32), chosen
+             if get_spec().speculative_use_rejection_sampling:
+                 return sample_draft_proposal(
+                     draft_logits_output.next_token_logits,

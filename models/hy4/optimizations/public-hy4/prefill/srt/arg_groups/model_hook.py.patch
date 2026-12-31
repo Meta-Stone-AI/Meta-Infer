@@ -1,0 +1,11 @@
+--- a/srt/arg_groups/model_hook.py
++++ b/srt/arg_groups/model_hook.py
+@@ -285,6 +285,8 @@
+         "Glm5NextForConditionalGeneration",
+         "HYV4ForCausalLM",
+         "HYV4ForCausalLMNextN",
++        "HYV4VLForConditionalGeneration",
++        "HYV4FlashForConditionalGeneration",
+         "LongcatFlashForCausalLM",
+         "Dots3NoteForCausalLM",
+         "Xing4_0ForCausalLM",

@@ -1,0 +1,144 @@
+--- a/kernels/ops/kvcache/pd_dcp_gather.py
++++ b/kernels/ops/kvcache/pd_dcp_gather.py
+@@ -1,4 +1,8 @@
+-from typing import Optional, Sequence
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
++if _mi_hy4:
++    from typing import Optional, Sequence
++else:
++    from typing import Callable, Optional, Sequence
+ 
+ import torch
+ import triton
+@@ -31,42 +35,95 @@
+     tl.store(pack + pack_offset + offsets, values, mask=mask)
+ 
+ 
+-def copy_mla_rows_into_pack(
+-    kv_data_ptrs: Sequence[int],
+-    row_indices: torch.Tensor,
+-    pack: torch.Tensor,
+-    token_item_lens: Sequence[int],
+-    src_token_item_lens: Optional[Sequence[int]] = None,
+-) -> None:
+-    if src_token_item_lens is None:
+-        src_token_item_lens = token_item_lens
+-    if not (len(kv_data_ptrs) == len(token_item_lens) == len(src_token_item_lens)):
+-        raise ValueError(
+-            "KV pointers, copy widths, and source strides length mismatch: "
+-            f"{len(kv_data_ptrs)}, {len(token_item_lens)}, {len(src_token_item_lens)}"
++if _mi_hy4:
++    def copy_mla_rows_into_pack(
++        kv_data_ptrs: Sequence[int],
++        row_indices: torch.Tensor,
++        pack: torch.Tensor,
++        token_item_lens: Sequence[int],
++        src_token_item_lens: Optional[Sequence[int]] = None,
++    ) -> None:
++        if src_token_item_lens is None:
++            src_token_item_lens = token_item_lens
++        if not (len(kv_data_ptrs) == len(token_item_lens) == len(src_token_item_lens)):
++            raise ValueError(
++                "KV pointers, copy widths, and source strides length mismatch: "
++                f"{len(kv_data_ptrs)}, {len(token_item_lens)}, {len(src_token_item_lens)}"
++            )
++        if not kv_data_ptrs:
++            return
++
++        n = int(row_indices.numel())
++        metadata = []
++        offset = 0
++        for ptr, item_len, src_item_len in zip(
++            kv_data_ptrs, token_item_lens, src_token_item_lens
++        ):
++            item_len = int(item_len)
++            if item_len <= 0:
++                raise ValueError(f"MLA token item length must be positive, got {item_len}")
++            metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
++            offset += n * item_len
++
++        src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
++        max_item_len = max(int(item_len) for item_len in token_item_lens)
++        grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
++        _copy_mla_rows_into_pack_kernel[grid](
++            src_metadata,
++            row_indices,
++            pack,
++            n,
++            BLOCK_SIZE=1024,
+         )
+-    if not kv_data_ptrs:
+-        return
++else:
++    def copy_mla_rows_into_pack(
++        kv_data_ptrs: Sequence[int],
++        row_indices: torch.Tensor,
++        pack: torch.Tensor,
++        token_item_lens: Sequence[int],
++        src_token_item_lens: Optional[Sequence[int]] = None,
++        metadata_factory: Optional[Callable] = None,
++    ) -> None:
++        if src_token_item_lens is None:
++            src_token_item_lens = token_item_lens
++        if not (len(kv_data_ptrs) == len(token_item_lens) == len(src_token_item_lens)):
++            raise ValueError(
++                "KV pointers, copy widths, and source strides length mismatch: "
++                f"{len(kv_data_ptrs)}, {len(token_item_lens)}, {len(src_token_item_lens)}"
++            )
++        if not kv_data_ptrs:
++            return
+ 
+-    n = int(row_indices.numel())
+-    metadata = []
+-    offset = 0
+-    for ptr, item_len, src_item_len in zip(
+-        kv_data_ptrs, token_item_lens, src_token_item_lens
+-    ):
+-        item_len = int(item_len)
+-        if item_len <= 0:
+-            raise ValueError(f"MLA token item length must be positive, got {item_len}")
+-        metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
+-        offset += n * item_len
++        n = int(row_indices.numel())
++        metadata = []
++        offset = 0
++        for ptr, item_len, src_item_len in zip(
++            kv_data_ptrs, token_item_lens, src_token_item_lens
++        ):
++            item_len = int(item_len)
++            if item_len <= 0:
++                raise ValueError(f"MLA token item length must be positive, got {item_len}")
++            metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
++            offset += n * item_len
+ 
+-    src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
+-    max_item_len = max(int(item_len) for item_len in token_item_lens)
+-    grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
+-    _copy_mla_rows_into_pack_kernel[grid](
+-        src_metadata,
+-        row_indices,
+-        pack,
+-        n,
+-        BLOCK_SIZE=1024,
+-    )
++        if metadata_factory is None:
++            src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
++        else:
++            src_metadata = metadata_factory(metadata, pack.device)
++            if (
++                not isinstance(src_metadata, torch.Tensor)
++                or src_metadata.dtype != torch.int64
++                or src_metadata.device != pack.device
++                or src_metadata.numel() != len(metadata)
++                or not src_metadata.is_contiguous()
++            ):
++                raise ValueError("DCP metadata factory returned an incompatible tensor")
++        max_item_len = max(int(item_len) for item_len in token_item_lens)
++        grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
++        _copy_mla_rows_into_pack_kernel[grid](
++            src_metadata,
++            row_indices,
++            pack,
++            n,
++            BLOCK_SIZE=1024,
++        )

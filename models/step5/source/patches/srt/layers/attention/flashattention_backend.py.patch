@@ -1,0 +1,105 @@
+--- a/srt/layers/attention/flashattention_backend.py
++++ b/srt/layers/attention/flashattention_backend.py
+@@ -252,6 +252,11 @@
+             IdSpaceKind.SLIDING_WINDOW
+         )
+ 
++        from mi_runtime import MODEL
++        self.step5_fp8_swa = False
++        if MODEL == "step5" and self.use_sliding_window_kv_pool:
++            from sglang.srt.mem_cache.step5_swa_fp8 import Step5Fp8SwaKVPool
++            self.step5_fp8_swa = isinstance(self.token_to_kv_pool.swa_kv_pool, Step5Fp8SwaKVPool)
+         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
+         # begin_shard_extend builds the owner-major gather plan from host-side
+         # prefix/final lengths. Normal FA3 metadata is device-only, so opt the
+@@ -452,6 +457,14 @@
+         return self._fa_kernels[ver][0](*args, **kwargs)
+ 
+     def flash_attn_with_kvcache(self, *args, ver: int, **kwargs):
++        if getattr(self, "step5_fp8_swa", False):
++            from sglang.srt.mem_cache.step5_swa_fp8 import flash_attn_with_step5_fp8_swa
++            return flash_attn_with_step5_fp8_swa(
++                self._mi_fa_kv_dispatch, ver=ver, **kwargs
++            ) if not args else self._mi_fa_kv_dispatch(*args,ver=ver,**kwargs)
++        return self._mi_fa_kv_dispatch(*args,ver=ver,**kwargs)
++
++    def _mi_fa_kv_dispatch(self, *args, ver: int, **kwargs):
+         # The FP8 k/v descales are one per-layer scalar expanded over the request
+         # batch (prepare_paged_mha_query), but the kernel takes one row per
+         # sequence of its own call. Calls on another batch layout (the expanded
+@@ -1503,6 +1516,16 @@
+         head_group_num: int = 1,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
++        if (
++            self.step5_fp8_swa
++            and layer.sliding_window_size is not None
++            and layer.sliding_window_size >= 0
++        ):
++            return (
++                key_cache.unflatten(0, (-1, self.page_size)),
++                value_cache.unflatten(0, (-1, self.page_size)),
++            )
++
+         key_cache = paged_kv_view(
+             key_cache, self.page_size, layer.tp_k_head_num, layer.head_dim
+         )
+@@ -1870,16 +1893,17 @@
+             if cp_active:
+ 
+                 def _fa_cp_attn(
+-                    q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp
++                    q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp,
++                    cp_table=page_table, cp_ks=cu_seqlens_k,
+                 ):
+                     return self.flash_attn_with_kvcache(
+                         q=q_chunk,
+                         k_cache=key_cache,
+                         v_cache=value_cache,
+-                        page_table=page_table,
++                        page_table=cp_table,
+                         cache_seqlens=cache_seqlens_cp,
+                         cu_seqlens_q=cu_seqlens_q_cp,
+-                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
++                        cu_seqlens_k_new=cp_ks if not use_local_attn else None,
+                         max_seqlen_q=max_seqlen_q_cp,
+                         softmax_scale=layer.scaling,
+                         causal=False if use_cascade_attn else causal,
+@@ -1894,13 +1918,30 @@
+                 q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                 cp_strategy = get_cp_strategy()
+                 assert cp_strategy is not None
+-                result = cp_strategy.run_attention(
+-                    q,
+-                    forward_batch,
+-                    self.device,
+-                    _fa_cp_attn,
+-                    attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
+-                )
++                def baseline():
++                    return cp_strategy.run_attention(
++                        q,
++                        forward_batch,
++                        self.device,
++                        _fa_cp_attn,
++                        attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
++                    )
++
++                result = None
++                if (
++                    self.step5_fp8_swa
++                    and is_swa_layer
++                    and ver == 4
++                    and not use_cascade_attn
++                    and not use_local_attn
++                    and not any(isinstance(v, torch.Tensor) for v in kwargs.values())
++                    and forward_batch.forward_mode.is_extend()
++                ):
++                    from .step5.cp_pair import try_pair
++
++                    result = try_pair(self, forward_batch, q, page_table, _fa_cp_attn, baseline)
++                if result is None:
++                    result = baseline()
+             elif self.fa_skip_kv_cache:
+                 # Embedding mode: skip KV cache read and use raw K/V tensors
+                 # directly via flash_attn_varlen_func. The KV cache write is

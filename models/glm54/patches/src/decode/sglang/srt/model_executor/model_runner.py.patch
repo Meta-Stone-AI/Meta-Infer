@@ -1,0 +1,56 @@
+--- a/sglang/srt/model_executor/model_runner.py
++++ b/sglang/srt/model_executor/model_runner.py
+@@ -1559,6 +1559,40 @@
+                     qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
+             elif _is_block_fp8(qp):
+                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
++            elif (
++                not self.is_draft_worker
++                and dcp_group.world_size == 4
++                and qp.weight.dtype == torch.float8_e4m3fn
++                and qp.weight.shape == (2048, 2048)
++                and qp.weight.t().is_contiguous()
++                and getattr(qp, "weight_scale", None) is not None
++                and qp.weight_scale.numel() == 2048
++                and qp.input_scale is None
++                and type(qp.quant_method).__name__ == "Fp8LinearMethod"
++                and not (
++                    qp.quant_method.block_quant or qp.quant_method.use_marlin or qp.quant_method.use_mxfp8
++                )
++            ):
++                # Ordered DCP head shards [N,K] and their unmodified per-channel scales.
++                w = qp.weight.data.t().view(torch.uint8)
++                sc = qp.weight_scale.data.contiguous()
++                full = dcp_group.all_gather(w, dim=0).view(torch.float8_e4m3fn)
++                scales = dcp_group.all_gather(sc.reshape(-1), dim=0)
++                r = dcp_group.rank_in_group
++                if n_prepared < 3:
++                    assert torch.equal(full.view(torch.uint8)[r * 2048 : (r + 1) * 2048], w)
++                    assert torch.equal(scales[r * 2048 : (r + 1) * 2048], sc.reshape(-1))
++                    print(
++                        "GLM54 replicated Q exact", n_prepared, tuple(sc.shape), tuple(full.shape), flush=True
++                    )
++                replica = torch.nn.Module()
++                replica.weight = torch.nn.Parameter(full.t(), requires_grad=False)
++                replica.weight_scale = torch.nn.Parameter(
++                    scales.reshape(8192, 1) if sc.ndim == 2 else scales, requires_grad=False
++                )
++                replica.input_scale = None
++                replica.quant_method = qp.quant_method
++                m.q_b_proj_qrep = replica
+             elif _is_npu:
+                 if not (
+                     npu_dcp.is_modelslim_dynamic_int8(qp)
+@@ -1574,6 +1608,12 @@
+                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
+                 if w_vc is not None:
+                     m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
++                    if (
++                        not self.is_draft_worker
++                        and __import__("os").getenv("METAINFER_GLM54_ENABLE_REPLICA_CHECK") == "1"
++                    ):
++                        m._dcp_v_weights = m.w_vc_qrep
++                        m.dcp_v_preproject = True
+             n_prepared += 1
+         logger.info(
+             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",

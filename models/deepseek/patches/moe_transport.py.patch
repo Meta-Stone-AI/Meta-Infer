@@ -1,0 +1,53 @@
+--- a/srt/models/deepseek_common/moe_transport.py
++++ b/srt/models/deepseek_common/moe_transport.py
+@@ -163,10 +163,26 @@
+         # its output is added after returning the routed experts' local slice.
+         _shared_local = None
+         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
++        self.mi_local_mxfp8 = False
++        self.mi_pipelined_mxfp8 = False
++        self.mi_cp_reduced = False
+         if _use_cp:
+             moe_a2a_backend = get_moe_a2a_backend()
+             if moe_a2a_backend.is_none():
+-                hidden_states = attn_cp_interleave_gather(hidden_states)
++                if cp_return_contiguous:
++                    from models.deepseek.cp import eligible
++
++                    from sglang.srt import dsv41_context_parallel
++
++                    self.mi_pipelined_mxfp8 = (
++                        input_ids_global is not None
++                        and input_ids_global.numel() == 8 * hidden_states.shape[0]
++                        and forward_batch.forward_mode.is_extend_without_speculative()
++                        and dsv41_context_parallel.eligible(moe, hidden_states)
++                    )
++                    self.mi_local_mxfp8 = self.mi_pipelined_mxfp8 or eligible(moe, hidden_states)
++                if not self.mi_local_mxfp8:
++                    hidden_states = attn_cp_interleave_gather(hidden_states)
+             else:
+                 assert (
+                     moe_a2a_backend.is_deepep()
+@@ -224,6 +240,10 @@
+         self.gathered_rows = gathered_rows
+ 
+     def return_output(self, hidden_states):
++        if self.mi_cp_reduced:
++            # The pipelined path returns a reduced local tensor, even for a
++            # partially populated last tile. Do not sum its rows a second time.
++            return hidden_states
+         forward_batch = self.batch
+         _use_cp = self._use_cp
+         _use_tp_moe_gather = self._use_tp_moe_gather
+@@ -247,6 +267,11 @@
+                 ):
+                     # CP and TP rank order coincide when CP spans the whole TP
+                     # group. Return only this rank's reduced contiguous rows.
++                    from sglang.srt.layers.dsv41_cp_fp8_collectives import reduce_scatter
++
++                    reduced = reduce_scatter(hidden_states, parallel.tp_group)
++                    if reduced is not None:
++                        return reduced
+                     local = hidden_states.new_empty(
+                         (rows // cp_size, *hidden_states.shape[1:])
+                     )

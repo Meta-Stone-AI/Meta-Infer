@@ -1,0 +1,76 @@
+{
+  "PR": 4393,
+  "source": "Installed FlashInfer0.7.1; author-prescribed tactic selection",
+  "rows": [
+    {
+      "M": 8,
+      "config": {
+        "blocks": 128,
+        "threads": 256,
+        "variant": 0
+      }
+    },
+    {
+      "M": 16,
+      "config": {
+        "blocks": 16,
+        "threads": 512,
+        "variant": 0
+      }
+    },
+    {
+      "M": 24,
+      "config": {
+        "blocks": 96,
+        "threads": 256,
+        "variant": 0
+      }
+    },
+    {
+      "M": 32,
+      "config": {
+        "blocks": 64,
+        "threads": 256,
+        "variant": 0
+      }
+    },
+    {
+      "M": 40,
+      "config": {
+        "blocks": 96,
+        "threads": 512,
+        "variant": 0
+      }
+    },
+    {
+      "M": 48,
+      "config": {
+        "blocks": 32,
+        "threads": 1024,
+        "variant": 0
+      }
+    },
+    {
+      "M": 56,
+      "config": {
+        "blocks": 32,
+        "threads": 1024,
+        "variant": 0
+      }
+    },
+    {
+      "M": 64,
+      "config": {
+        "blocks": 128,
+        "threads": 1024,
+        "variant": 0
+      }
+    }
+  ],
+  "profile": "pcieswitch-pairs",
+  "max_numel": 262144,
+  "qualification_sha256": "26c68472ec541399e4df47bc3c6b0a99f34e9e980f13284ef718a38dab90d48e",
+  "frozen_before_formal": true,
+  "other_shapes_use_original_dispatch": true,
+  "scope_basis": "Complete observed captured-row inventory; no prompt/answer-dependent selection"
+}

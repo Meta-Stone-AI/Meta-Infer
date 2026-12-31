@@ -1,0 +1,23 @@
+--- a/sglang/srt/speculative/base_spec_worker.py
++++ b/sglang/srt/speculative/base_spec_worker.py
+@@ -387,7 +387,19 @@
+             return HiCacheDraftPlan(
+                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
+             )
+-        if _can_pack_hicache_mtp(
++        replicate_draft_cache = (
++            __import__("os").environ.get("METAINFER_GLM54_ENABLE_DCP_HOST_CACHE") == "1"
++            and get_parallel().attn_dcp_size == 4
++        )
++        if replicate_draft_cache:
++            if not all(p.dcp_replicated and p.kv_cache_dim == 416 for p in draft_pools):
++                raise ValueError("GLM54 replicated draft layout mismatch")
++            logger.info(
++                "GLM54_HC replicated draft sidecar size=%s page=%s",
++                draft_pools[0].size,
++                draft_pools[0].page_size,
++            )
++        if not replicate_draft_cache and _can_pack_hicache_mtp(
+             spec_algorithm,
+             draft_runners,
+             target_pool=target_model_runner.token_to_kv_pool,

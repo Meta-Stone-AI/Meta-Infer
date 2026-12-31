@@ -1,0 +1,132 @@
+--- a/tilelang_kernel.py
++++ b/tilelang_kernel.py
+@@ -912,6 +912,7 @@
+     block_I=64,
+     inner_iter=1,
+     threads=256,
++    fp4_kv=False,
+ ):
+     assert d_v in (256, 512), f"only support d_v=256 or d_v=512, got {d_v}"
+     assert topk % block_I == 0, (
+@@ -932,7 +933,14 @@
+     assert d_tail in (0, 64), f"only support d_tail=0 or d_tail=64, got {d_tail}"
+     num_main_tiles = d_v // group_size
+     has_tail = d_tail > 0
+-    dim_quant_fp8 = d_v + d_tail
++    if fp4_kv:
++        from sglang.kernels.ops.attention.dsa.flash_fp4_reader import SM120_READER_SOURCE
++
++        assert d_v == 512 and d_tail == 0 and not _is_hip
++    else:
++        SM120_READER_SOURCE = None
++    kv_dtype = UINT8 if fp4_kv else fp8_dtype
++    dim_quant_fp8 = 320 if fp4_kv else d_v + d_tail
+     rope_offset_fp8 = d_v
+     n_groups = topk // (BI * inner_iter)
+ 
+@@ -966,7 +974,7 @@
+     @T.prim_func
+     def main(
+         q_fp8: T.Tensor(q_fp8_shape, fp8_dtype),
+-        kv_fp8: T.Tensor(kv_fp8_shape, fp8_dtype),
++        kv_fp8: T.Tensor(kv_fp8_shape, kv_dtype),
+         indices: T.Tensor(idx_shape, T.int32),
+         partial_o: T.Tensor(partial_o_shape, dtype_bf16),
+         partial_lse: T.Tensor(partial_lse_shape, accum_dtype),
+@@ -975,6 +983,8 @@
+             bx,
+             by,
+         ):
++            if fp4_kv:
++                T.import_source(SM120_READER_SOURCE)
+             b_i, g_i = 0, 0
+             s_i = bx // head_blocks_per_seq
+             group_i = by
+@@ -998,6 +1008,8 @@
+                 k_tail_shared = T.alloc_shared([BI, d_tail], fp8_dtype)
+             s_fp8_shared = T.alloc_shared([h_per_block, BI], fp8_dtype)
+             page_idx_shared = T.alloc_shared([BI], T.int32)
++            if fp4_kv:
++                packed_tile = T.alloc_shared([BI, 320], UINT8)
+ 
+             mask = T.alloc_fragment([BI], T.bool)
+             acc_s = T.alloc_fragment([h_per_block, BI], accum_dtype)
+@@ -1047,13 +1059,46 @@
+                     page_idx_shared[bi_i] = T.if_then_else(valid, idx, 0)
+                     mask[bi_i] = valid
+ 
+-                for bi_i, j in T.Parallel(BI, group_size):
+-                    page = page_idx_shared[bi_i]
+-                    kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
+-                    kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
+-                    if num_main_tiles == 4:
+-                        kv_tile2[bi_i, j] = kv_fp8[b_i, page, g_i, 2 * group_size + j]
+-                        kv_tile3[bi_i, j] = kv_fp8[b_i, page, g_i, 3 * group_size + j]
++                if fp4_kv:
++                    T.sync_threads()
++                    T.call_extern("int32", "flash_stage_rows",
++                        T.access_ptr(kv_fp8[0, 0, 0, 0], "r", 1),
++                        T.access_ptr(packed_tile[0, 0], "w", BI * 320),
++                        T.access_ptr(page_idx_shared[0], "r", BI), BI, num_pages)
++                    for bi_i, g in T.Parallel(BI, group_size // 16):
++                        page = page_idx_shared[bi_i]
++                        T.call_extern(
++                            "int32", "flash_fp4_load_group",
++                            T.access_ptr(packed_tile[0, 0], "r", BI * 320),
++                            T.access_ptr(kv_tile0[bi_i, g * 16], "w", 16),
++                            bi_i, BI, g + 0,
++                        )
++                        T.call_extern(
++                            "int32", "flash_fp4_load_group",
++                            T.access_ptr(packed_tile[0, 0], "r", BI * 320),
++                            T.access_ptr(kv_tile1[bi_i, g * 16], "w", 16),
++                            bi_i, BI, g + 8,
++                        )
++                        T.call_extern(
++                            "int32", "flash_fp4_load_group",
++                            T.access_ptr(packed_tile[0, 0], "r", BI * 320),
++                            T.access_ptr(kv_tile2[bi_i, g * 16], "w", 16),
++                            bi_i, BI, g + 16,
++                        )
++                        T.call_extern(
++                            "int32", "flash_fp4_load_group",
++                            T.access_ptr(packed_tile[0, 0], "r", BI * 320),
++                            T.access_ptr(kv_tile3[bi_i, g * 16], "w", 16),
++                            bi_i, BI, g + 24,
++                        )
++                else:
++                    for bi_i, j in T.Parallel(BI, group_size):
++                        page = page_idx_shared[bi_i]
++                        kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
++                        kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
++                        if num_main_tiles == 4:
++                            kv_tile2[bi_i, j] = kv_fp8[b_i, page, g_i, 2 * group_size + j]
++                            kv_tile3[bi_i, j] = kv_fp8[b_i, page, g_i, 3 * group_size + j]
+ 
+                 if has_tail:
+                     for bi_i, j in T.Parallel(BI, d_tail):
+@@ -1193,10 +1238,12 @@
+     assert topk % 64 == 0, "topk must be padded to a multiple of 64"
+ 
+     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+-    if _is_hip or is_fp8_kv:
+-        if is_fp8_kv:
+-            if q.dtype != kv.dtype:
+-                q = q.to(kv.dtype)
++    fp4_kv = kv.dtype == torch.uint8 and kv.shape[-1] == 320
++    if _is_hip or is_fp8_kv or fp4_kv:
++        if is_fp8_kv or fp4_kv:
++            q_dtype = FP8_DTYPE if fp4_kv else kv.dtype
++            if q.dtype != q_dtype:
++                q = q.to(q_dtype)
+             if not _is_hip:
+                 block_I, threads, block_per_cu = 32, 128, 1
+                 cu = current_arch().num_sms
+@@ -1215,6 +1262,7 @@
+                 block_I=block_I,
+                 inner_iter=inner_iter,
+                 threads=threads,
++                fp4_kv=fp4_kv,
+             )
+         else:
+             if _is_gfx95_supported:

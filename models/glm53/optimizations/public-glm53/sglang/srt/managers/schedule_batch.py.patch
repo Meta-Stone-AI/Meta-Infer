@@ -1,0 +1,225 @@
+--- a/sglang/srt/managers/schedule_batch.py
++++ b/sglang/srt/managers/schedule_batch.py
+@@ -57,6 +57,7 @@
+ import dataclasses
+ import hashlib
+ import logging
++import os
+ import re
+ import sys
+ from array import array
+@@ -1052,8 +1053,107 @@
+     def mark_kv_released(self) -> None:
+         self.kv_allocated_len = 0
+         self.component_evicted_seqlens.clear()
++
++
++_GLM53_STATEFUL_STOP_ENV = "METAINFER_GLM53_ENABLE_STATEFUL_ASSISTANT_STOP"
++_GLM53_STATEFUL_STOP_KEY = "__glm53_stateful_assistant_stop"
++_GLM53_ASSISTANT_TOKEN_ID = 154828
++_GLM53_THINK_START_TOKEN_ID = 154841
++_GLM53_THINK_END_TOKEN_ID = 154842
++_GLM53_TOOL_STRUCTURE_TOKEN_IDS = frozenset((154843, 154844, 154849, 154850))
++_GLM53_SPECIAL_TOKEN_MIN_ID = 154820
++_GLM53_SPECIAL_TOKEN_MAX_ID = 154850
++
++
++def _glm53_stateful_assistant_stop_enabled(custom_params) -> bool:
++    if os.getenv(_GLM53_STATEFUL_STOP_ENV, "0").lower() not in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    ):
++        return False
++    return isinstance(custom_params, dict) and custom_params.get(
++        _GLM53_STATEFUL_STOP_KEY
++    ) is True
++
++
++def _glm53_inside_fenced_code(text: str) -> bool:
++    fence_char = None
++    fence_length = 0
++    for line in text.splitlines():
++        leading = line[: len(line) - len(line.lstrip())]
++        if len(leading.expandtabs(4)) > 3:
++            continue
++        stripped = line.lstrip()
++        if fence_char is None:
++            match = re.match(r"(`{3,}|~{3,})", stripped)
++            if match:
++                fence = match.group(1)
++                fence_char = fence[0]
++                fence_length = len(fence)
++            continue
++        match = re.match(r"^(`+|~+)\s*$", stripped)
++        if (
++            match
++            and match.group(1)[0] == fence_char
++            and len(match.group(1)) >= fence_length
++        ):
++            fence_char = None
++            fence_length = 0
++    return fence_char is not None
+ 
+ 
++def _glm53_inside_literal_context(text: str) -> bool:
++    """Conservatively protect quoted strings and inline/fenced code literals."""
++    in_double_string = False
++    in_single_string = False
++    inline_backticks = 0
++    escaped = False
++    index = 0
++    while index < len(text):
++        char = text[index]
++        if escaped:
++            escaped = False
++            index += 1
++            continue
++        if char == "\\":
++            escaped = True
++            index += 1
++            continue
++        if char == '"' and not in_single_string and not inline_backticks:
++            in_double_string = not in_double_string
++        elif char == "'" and not in_double_string and not inline_backticks:
++            previous_is_ascii_word = index > 0 and text[index - 1].isascii() and text[index - 1].isalnum()
++            next_is_ascii_word = index + 1 < len(text) and text[index + 1].isascii() and text[index + 1].isalnum()
++            if in_single_string:
++                # A closing quote is valid only outside an ASCII word. This
++                # keeps contractions and possessives from becoming openers,
++                # while still allowing CJK and other non-ASCII literals.
++                if not next_is_ascii_word:
++                    in_single_string = False
++            elif not previous_is_ascii_word:
++                in_single_string = True
++        elif char == "`" and not in_double_string and not in_single_string:
++            end = index
++            while end < len(text) and text[end] == "`":
++                end += 1
++            run_length = end - index
++            if run_length >= 1:
++                if inline_backticks == 0:
++                    inline_backticks = run_length
++                elif inline_backticks == run_length:
++                    inline_backticks = 0
++            index = end - 1
++        index += 1
++    return (
++        in_double_string
++        or in_single_string
++        or inline_backticks != 0
++        or _glm53_inside_fenced_code(text)
++    )
++
++
+ class Req(ReqDllmMixin):
+     """The input and output status of a request."""
+ 
+@@ -1169,6 +1269,16 @@
+         self._think_end_match_len = 0
+         self._think_start_match_len = 0
+ 
++        # Incremental state for the opt-in GLM assistant-turn guard. These
++        # fields avoid rescanning and decoding the full prefix per marker.
++        self._glm53_structure_scan_pos = 0
++        self._glm53_think_end: Optional[int] = None
++        self._glm53_structure_invalid = False
++        self._glm53_before_think_literal = False
++        self._glm53_has_final_content = False
++        self._glm53_final_text = ""
++        self._glm53_final_text_token_start = 0
++
+         # Only custom logit processors need the "__req__" reference cycle.
+         if custom_logit_processor is not None and isinstance(
+             sampling_params.custom_params, dict
+@@ -1875,7 +1985,75 @@
+                     return True
+ 
+         return False
++
++    def _glm53_stateful_assistant_stop(self, token_id: int, token_position: int) -> bool:
++        """Stop only at a non-literal assistant boundary after final content."""
++        if token_id != _GLM53_ASSISTANT_TOKEN_ID:
++            return False
++        if not _glm53_stateful_assistant_stop_enabled(
++            self.sampling_params.custom_params
++        ):
++            return False
++        if self._glm53_structure_invalid or self.tokenizer is None:
++            return False
++
++        # Consume only newly appended tokens for structural state. The final
++        # text is decoded as a whole below because independently decoded chunks
++        # are not equivalent at split UTF-8/BPE boundaries.
++        for index in range(self._glm53_structure_scan_pos, token_position):
++            output_id = self.output_ids[index]
++            if (
++                output_id == _GLM53_THINK_START_TOKEN_ID
++                or output_id in _GLM53_TOOL_STRUCTURE_TOKEN_IDS
++            ):
++                self._glm53_structure_invalid = True
++                return False
++            if output_id == _GLM53_THINK_END_TOKEN_ID:
++                if self._glm53_think_end is not None:
++                    self._glm53_structure_invalid = True
++                    return False
++                self._glm53_think_end = index
++                try:
++                    before_think_text = self.tokenizer.decode(
++                        self.output_ids[:index],
++                        skip_special_tokens=False,
++                    )
++                    self._glm53_before_think_literal = _glm53_inside_literal_context(
++                        before_think_text
++                    )
++                except Exception:
++                    self._glm53_structure_invalid = True
++                    return False
++                self._glm53_final_text_token_start = index + 1
++            elif self._glm53_think_end is not None and not (
++                _GLM53_SPECIAL_TOKEN_MIN_ID
++                <= output_id
++                <= _GLM53_SPECIAL_TOKEN_MAX_ID
++            ):
++                self._glm53_has_final_content = True
++        self._glm53_structure_scan_pos = token_position
+ 
++        if self._glm53_structure_invalid or self._glm53_before_think_literal:
++            return False
++        think_end = self._glm53_think_end
++        if think_end is None or not self._glm53_has_final_content:
++            return False
++        try:
++            if self._glm53_final_text_token_start < token_position:
++                # This function runs only for 154828. Decode the complete final
++                # segment at that boundary instead of concatenating chunk
++                # decodes, which can corrupt split multi-byte characters.
++                self._glm53_final_text = self.tokenizer.decode(
++                    self.output_ids[
++                        self._glm53_final_text_token_start : token_position
++                    ],
++                    skip_special_tokens=False,
++                )
++        except Exception:
++            # Fail closed: an inability to prove the boundary must not add a stop.
++            return False
++        return not _glm53_inside_literal_context(self._glm53_final_text)
++
+     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
+         if self.sampling_params.ignore_eos:
+             return False
+@@ -1884,6 +2062,13 @@
+         matched_eos = False
+ 
+         for i, token_id in enumerate(new_accepted_tokens):
++            matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
++            if token_id == _GLM53_ASSISTANT_TOKEN_ID and self._glm53_stateful_assistant_stop(
++                token_id, matched_pos
++            ):
++                self.finished_reason = FINISH_MATCHED_TOKEN(matched=token_id)
++                self.finished_len = matched_pos + 1
++                return True
+             if self.sampling_params.stop_token_ids:
+                 matched_eos |= token_id in self.sampling_params.stop_token_ids
+             if self.eos_token_ids:

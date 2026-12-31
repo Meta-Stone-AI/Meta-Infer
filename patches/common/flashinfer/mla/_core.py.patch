@@ -1,0 +1,131 @@
+--- a/mla/_core.py
++++ b/mla/_core.py
+@@ -13,6 +13,7 @@
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ """
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import functools
+ import os
+@@ -532,36 +533,72 @@
+     return cake_dsv4_nvfp4_functional_run
+ 
+ 
+-def _check_sm120_sparse_v32_kv_cache(
+-    kv_cache: torch.Tensor, *, glm53_nope: bool = False
+-) -> torch.Tensor:
+-    if kv_cache.dtype != torch.uint8:
+-        raise ValueError(
+-            "SM120 sparse MLA v32/GLM backend expects packed uint8 kv_cache, "
+-            f"got {kv_cache.dtype}"
+-        )
+-    # v32/GLM_NSA rows are exactly 656B. GLM-5.3 NoPE has a 528B payload and
+-    # the kernels take the row advance as a runtime stride, so padded rows
+-    # (e.g. a legacy 656B vLLM pool) are accepted as long as the row starts
+-    # with the 528B payload.
+-    min_row_bytes = 528 if glm53_nope else 656
+-    layout_desc = ">=528 (528B payload, padded rows allowed)" if glm53_nope else "656"
+-    if kv_cache.ndim == 3:
+-        if kv_cache.size(-1) < min_row_bytes:
++if _mi_hy4:
++    def _check_sm120_sparse_v32_kv_cache(
++        kv_cache: torch.Tensor, *, glm53_nope: bool = False, glm_fp4: bool = False
++    ) -> torch.Tensor:
++        if kv_cache.dtype != torch.uint8:
+             raise ValueError(
+-                "SM120 sparse MLA v32/GLM expects packed kv_cache last dim "
+-                f"{layout_desc}, got {tuple(kv_cache.shape)}"
++                "SM120 sparse MLA v32/GLM backend expects packed uint8 kv_cache, "
++                f"got {kv_cache.dtype}"
+             )
+-        return kv_cache
+-    if kv_cache.ndim == 4:
+-        if kv_cache.size(1) != 1 or kv_cache.size(-1) < min_row_bytes:
+-            raise ValueError(
+-                "SM120 sparse MLA v32/GLM expects public HND kv_cache shape "
+-                f"[num_pages, 1, page_size, {layout_desc}] or 3D shorthand "
+-                f"[num_pages, page_size, {layout_desc}], got {tuple(kv_cache.shape)}"
++        # v32/GLM_NSA rows are exactly 656B. GLM-5.3 NoPE has a 528B payload and
++        # the kernels take the row advance as a runtime stride, so padded rows
++        # (e.g. a legacy 656B vLLM pool) are accepted as long as the row starts
++        # with the 528B payload.
++        min_row_bytes = 528 if glm53_nope else 656
++        layout_desc = ">=528 (528B payload, padded rows allowed)" if glm53_nope else "656"
++        if glm_fp4:
++            min_row_bytes, layout_desc = 432, '432 (packed GLM FP4)'
++        if kv_cache.ndim == 3:
++            if kv_cache.size(-1) < min_row_bytes:
++                raise ValueError(
++                    "SM120 sparse MLA v32/GLM expects packed kv_cache last dim "
++                    f"{layout_desc}, got {tuple(kv_cache.shape)}"
++                )
++            return kv_cache
++        if kv_cache.ndim == 4:
++            if kv_cache.size(1) != 1 or kv_cache.size(-1) < min_row_bytes:
++                raise ValueError(
++                    "SM120 sparse MLA v32/GLM expects public HND kv_cache shape "
++                    f"[num_pages, 1, page_size, {layout_desc}] or 3D shorthand "
++                    f"[num_pages, page_size, {layout_desc}], got {tuple(kv_cache.shape)}"
++                )
++            return kv_cache
++        raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
++else:
++    def _check_sm120_sparse_v32_kv_cache(
++        kv_cache: torch.Tensor, *, glm53_nope: bool = False, glm_fp4: bool = False
++    ) -> torch.Tensor:
++        if kv_cache.dtype != torch.uint8:
++            raise ValueError(
++                "SM120 sparse MLA v32/GLM backend expects packed uint8 kv_cache, "
++                f"got {kv_cache.dtype}"
+             )
+-        return kv_cache
+-    raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
++        # v32/GLM_NSA rows are exactly 656B. GLM-5.3 NoPE has a 528B payload and
++        # the kernels take the row advance as a runtime stride, so padded rows
++        # (e.g. a legacy 656B vLLM pool) are accepted as long as the row starts
++        # with the 528B payload.
++        min_row_bytes = 528 if glm53_nope else 656
++        layout_desc = ">=528 (528B payload, padded rows allowed)" if glm53_nope else "656"
++        if glm_fp4:
++            min_row_bytes, layout_desc = 464, '464 (packed GLM FP4)'
++        if kv_cache.ndim == 3:
++            if kv_cache.size(-1) < min_row_bytes:
++                raise ValueError(
++                    "SM120 sparse MLA v32/GLM expects packed kv_cache last dim "
++                    f"{layout_desc}, got {tuple(kv_cache.shape)}"
++                )
++            return kv_cache
++        if kv_cache.ndim == 4:
++            if kv_cache.size(1) != 1 or kv_cache.size(-1) < min_row_bytes:
++                raise ValueError(
++                    "SM120 sparse MLA v32/GLM expects public HND kv_cache shape "
++                    f"[num_pages, 1, page_size, {layout_desc}] or 3D shorthand "
++                    f"[num_pages, page_size, {layout_desc}], got {tuple(kv_cache.shape)}"
++                )
++            return kv_cache
++        raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
+ 
+ 
+ def _normalize_sm120_sparse_v32_topk_length(
+@@ -680,7 +717,19 @@
+             f"{expected_block_tables_shape}, got {tuple(block_tables.shape)}"
+         )
+ 
+-    kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache, glm53_nope=glm53_nope)
++    if _mi_hy4:
++        glm_fp4 = (
++            rope_v32 and kv_cache.shape[-1] == 432
++            and str(kv_scale_format).lower().replace("-", "_") == "arbitrary_fp32"
++        )
++    else:
++        glm_fp4 = (
++            rope_v32 and kv_cache.shape[-1] == 464
++            and str(kv_scale_format).lower().replace("-", "_") == "arbitrary_fp32"
++        )
++    kv_cache = _check_sm120_sparse_v32_kv_cache(
++        kv_cache, glm53_nope=glm53_nope, glm_fp4=glm_fp4
++    )
+     topk_length = _normalize_sm120_sparse_v32_topk_length(
+         seq_lens,
+         batch_size=batch_size,

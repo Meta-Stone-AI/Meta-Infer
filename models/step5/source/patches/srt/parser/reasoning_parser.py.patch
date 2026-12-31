@@ -1,0 +1,53 @@
+--- a/srt/parser/reasoning_parser.py
++++ b/srt/parser/reasoning_parser.py
+@@ -443,7 +443,34 @@
+             reasoning_default="enable_thinking",
+         )
+ 
++
++class Step5Detector(DeepSeekR1Detector):
++    """Reasoning detector for Step5 models.
++
++    Step models follow DeepSeek-R1's always-on reasoning behavior, but may
++    begin ``<tool_call>`` without first emitting ``</think>``. Treat the tool
++    marker as an implicit reasoning boundary so the downstream tool parser
++    receives the complete tool-call payload.
++    """
+ 
++    def __init__(
++        self,
++        stream_reasoning: bool = True,
++        force_reasoning: bool = True,
++        continue_final_message: bool = False,
++        previous_content: str = "",
++        force_nonempty_content: bool = False,
++    ):
++        super().__init__(
++            stream_reasoning=stream_reasoning,
++            force_reasoning=force_reasoning,
++            continue_final_message=continue_final_message,
++            previous_content=previous_content,
++            force_nonempty_content=force_nonempty_content,
++        )
++        self.tool_start_token = "<tool_call>"
++        self._prefer_tool_start_boundary = True
++
+ class Qwen3Detector(BaseReasoningFormatDetector):
+     """
+     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
+@@ -2341,6 +2368,7 @@
+         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+ 
+ 
++from mi_runtime import MODEL as _mi_model
+ class ReasoningParser:
+     """
+     Parser that handles both streaming and non-streaming scenarios for extracting
+@@ -2384,6 +2412,7 @@
+         "nanbeige": Qwen3Detector,
+         "step3": DeepSeekR1Detector,
+         "step3p5": DeepSeekR1Detector,
++        **({"step5": Step5Detector} if _mi_model == "step5" else {}),
+         "mistral": MistralDetector,
+         "nemotron_3": Nemotron3Detector,
+         "granite_thinking_parser": GraniteThinkingDetector,

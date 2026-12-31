@@ -1,0 +1,2072 @@
+--- a/srt/entrypoints/openai/serving_chat.py
++++ b/srt/entrypoints/openai/serving_chat.py
+@@ -1,8 +1,11 @@
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import copy
+ import json
+ import logging
++if not _mi_hy4:
++    import os
+ import time
+ import uuid
+ from collections import OrderedDict
+@@ -152,6 +155,79 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++if not _mi_hy4:
++    _GLM53_STATEFUL_STOP_ENV = "METAINFER_GLM53_ENABLE_STATEFUL_ASSISTANT_STOP"
++    _GLM53_STATEFUL_STOP_KEY = "__glm53_stateful_assistant_stop"
++    _GLM53_LITERAL_MARKERS = (
++        "<|assistant|>",
++        "<think>",
++        "</think>",
++        "<tool_call>",
++        "</tool_call>",
++        "<arg_value>",
++        "</arg_value>",
++    )
++
++
++    def _glm53_nested_mentions_literal_marker(value) -> bool:
++        if isinstance(value, str):
++            return any(marker in value for marker in _GLM53_LITERAL_MARKERS)
++        if isinstance(value, dict):
++            return any(_glm53_nested_mentions_literal_marker(item) for item in value.values())
++        if isinstance(value, (list, tuple)):
++            return any(_glm53_nested_mentions_literal_marker(item) for item in value)
++        return False
++
++
++    def _glm53_message_mentions_literal_marker(message) -> bool:
++        if hasattr(message, "model_dump"):
++            value = message.model_dump(exclude_none=True)
++        elif isinstance(message, dict):
++            value = message
++        else:
++            value = vars(message)
++        return _glm53_nested_mentions_literal_marker(value)
++
++
++    def _glm53_maybe_enable_stateful_assistant_stop(
++        serving, request, sampling_params, explicit_reasoning_effort
++    ) -> None:
++        """Mark only the narrow GLM-5.3 explicit-low/high non-tool scope."""
++        updated_params = dict(sampling_params.get("custom_params") or {})
++        reserved_value = updated_params.pop(_GLM53_STATEFUL_STOP_KEY, None)
++        had_reserved_value = _GLM53_STATEFUL_STOP_KEY in (
++            sampling_params.get("custom_params") or {}
++        )
++        if os.getenv(_GLM53_STATEFUL_STOP_ENV, "0").lower() not in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        ):
++            if had_reserved_value:
++                sampling_params["custom_params"] = updated_params
++            return
++
++        eligible = explicit_reasoning_effort in ("low", "high")
++        eligible = eligible and serving.reasoning_parser in ("glm45", None)
++        eligible = eligible and serving.tool_call_parser == "glm47"
++        model_path = getattr(serving.tokenizer_manager.model_config, "model_path", "")
++        eligible = eligible and "glm-5.3" in (model_path or "").lower()
++        eligible = eligible and not request.tools
++        eligible = eligible and not any(
++            getattr(message, "tools", None) for message in request.messages
++        )
++        eligible = eligible and not any(
++            _glm53_message_mentions_literal_marker(message)
++            for message in request.messages
++        )
++        eligible = eligible and reserved_value is not False
++        if eligible:
++            updated_params[_GLM53_STATEFUL_STOP_KEY] = True
++            sampling_params["custom_params"] = updated_params
++        elif had_reserved_value:
++            # The key is reserved: excluded/public requests can never forward a mark.
++            sampling_params["custom_params"] = updated_params
+ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+ 
+@@ -1261,6 +1337,12 @@
+         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+ 
+         # Process messages and apply chat template
++        if not _mi_hy4:
++            explicit_reasoning_effort = (
++                request.reasoning_effort
++                if "reasoning_effort" in getattr(request, "model_fields_set", set())
++                else None
++            )
+         processed_messages = self._process_messages(request, is_multimodal)
+         # Build sampling parameters
+         sampling_params = request.to_sampling_params(
+@@ -1275,6 +1357,14 @@
+         set_request_reasoning_end_token_ids(
+             sampling_params, processed_messages.reasoning_end_token_ids
+         )
++        if _mi_hy4:
++            sampling_params = self._resolve_speculative_sampling_defaults(
++                request, sampling_params
++            )
++        else:
++            _glm53_maybe_enable_stateful_assistant_stop(
++                self, request, sampling_params, explicit_reasoning_effort
++            )
+ 
+         # Handle single vs multiple requests
+         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
+@@ -1804,75 +1894,149 @@
+         kimi_k3_tool_grammar = (
+             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
+         )
+-        if effective_tools and request.tool_choice != "none":
+-            request.skip_special_tokens = False
+-            if not isinstance(request.tool_choice, str):
+-                tools = [
+-                    item.model_dump()
+-                    for item in request.tools or []
+-                    if item.function.name == request.tool_choice.function.name
+-                ] or None
+-            elif request.tools:
+-                tools = [item.model_dump() for item in request.tools]
+-                if self.tool_call_parser == "muse" and request._template_tools:
+-                    tools = request._template_tools
+-            if self.tool_call_parser and not glm_constraint:
+-                parser = FunctionCallParser(
+-                    effective_tools,
+-                    self.tool_call_parser,
+-                    tokenizer=self.tokenizer_manager.tokenizer,
+-                )
+-                tool_call_constraint = parser.get_structure_constraint(
+-                    request.tool_choice,
+-                    parallel_tool_calls=request.parallel_tool_calls,
+-                    thinking_mode=xgrammar_reasoning,
+-                )
+-                if (
+-                    tool_call_constraint is not None
+-                    and tool_call_constraint[0] == "structural_tag"
+-                    and self._reasoning_detector is not None
+-                    # Template tags exclude their own field closers,
+-                    # which can be the think literals (Beam's <|end|>).
+-                    and not isinstance(parser.detector, ResponseTemplateToolDetector)
+-                ):
+-                    # Same ownership rule: the reasoning parser handles think
+-                    # tokens, so the grammar must not forbid them in free text.
+-                    strip_structural_tag_excludes(
+-                        tool_call_constraint[1],
+-                        (
+-                            self._reasoning_detector.think_start_token,
+-                            self._reasoning_detector.think_end_token,
+-                        ),
++        if _mi_hy4:
++            if effective_tools and request.tool_choice != "none":
++                request.skip_special_tokens = False
++                if not isinstance(request.tool_choice, str):
++                    tools = [
++                        item.model_dump()
++                        for item in request.tools or []
++                        if item.function.name == request.tool_choice.function.name
++                    ] or None
++                elif request.tools:
++                    tools = [item.model_dump() for item in request.tools]
++                    if self.tool_call_parser == "muse" and request._template_tools:
++                        tools = request._template_tools
++                if self.tool_call_parser and not glm_constraint:
++                    parser = FunctionCallParser(
++                        effective_tools,
++                        self.tool_call_parser,
++                        tokenizer=self.tokenizer_manager.tokenizer,
+                     )
+-                required_parsed_natively = parser.detector.parses_required_natively()
+-                if isinstance(parser.detector, ResponseTemplateToolDetector):
+-                    template_tool_parser = parser
+-                if self.chat_encoding_spec == "kimi_k3":
+-                    tool_call_stop = parser.detector.eot_token
+-            if (
+-                tool_call_constraint is None
+-                and not required_parsed_natively
+-                and not kimi_k3_tool_grammar
+-                and (
+-                    request.tool_choice == "required"
+-                    or isinstance(request.tool_choice, ToolChoice)
++                    tool_call_constraint = parser.get_structure_constraint(
++                        request.tool_choice,
++                        parallel_tool_calls=request.parallel_tool_calls,
++                        thinking_mode=xgrammar_reasoning,
++                    )
++                    # Hunyuan excludes think tokens only inside the call payload, where
++                    # the reasoning parser would otherwise split them out of an argument.
++                    if (
++                        tool_call_constraint is not None
++                        and tool_call_constraint[0] == "structural_tag"
++                        and self._reasoning_detector is not None
++                        and self.tool_call_parser != "hunyuan"
++                        # Template tags exclude their own field closers,
++                        # which can be the think literals (Beam's <|end|>).
++                        and not isinstance(parser.detector, ResponseTemplateToolDetector)
++                    ):
++                        # Same ownership rule: the reasoning parser handles think
++                        # tokens, so the grammar must not forbid them in free text.
++                        strip_structural_tag_excludes(
++                            tool_call_constraint[1],
++                            (
++                                self._reasoning_detector.think_start_token,
++                                self._reasoning_detector.think_end_token,
++                            ),
++                        )
++                    required_parsed_natively = parser.detector.parses_required_natively()
++                    if isinstance(parser.detector, ResponseTemplateToolDetector):
++                        template_tool_parser = parser
++                    if self.chat_encoding_spec == "kimi_k3":
++                        tool_call_stop = parser.detector.eot_token
++                if (
++                    tool_call_constraint is None
++                    and not required_parsed_natively
++                    and not kimi_k3_tool_grammar
++                    and (
++                        request.tool_choice == "required"
++                        or isinstance(request.tool_choice, ToolChoice)
++                    )
++                ):
++                    json_schema = get_json_schema_constraint(
++                        effective_tools,
++                        request.tool_choice,
++                        parallel_tool_calls=request.parallel_tool_calls,
++                    )
++                    tool_call_constraint = ("json_schema", json_schema)
++            elif effective_tools and kimi_k3_tool_grammar:
++                tool_call_constraint = (
++                    "structural_tag",
++                    KimiK3Detector().get_structural_tag(
++                        effective_tools,
++                        tool_choice="none",
++                        thinking_mode=xgrammar_reasoning,
++                    ),
+                 )
+-            ):
+-                json_schema = get_json_schema_constraint(
+-                    effective_tools,
+-                    request.tool_choice,
+-                    parallel_tool_calls=request.parallel_tool_calls,
++        else:
++            if effective_tools and request.tool_choice != "none":
++                request.skip_special_tokens = False
++                if not isinstance(request.tool_choice, str):
++                    tools = [
++                        item.model_dump()
++                        for item in request.tools or []
++                        if item.function.name == request.tool_choice.function.name
++                    ] or None
++                elif request.tools:
++                    tools = [item.model_dump() for item in request.tools]
++                    if self.tool_call_parser == "muse" and request._template_tools:
++                        tools = request._template_tools
++                if self.tool_call_parser and not glm_constraint:
++                    parser = FunctionCallParser(
++                        effective_tools,
++                        self.tool_call_parser,
++                        tokenizer=self.tokenizer_manager.tokenizer,
++                    )
++                    tool_call_constraint = parser.get_structure_constraint(
++                        request.tool_choice,
++                        parallel_tool_calls=request.parallel_tool_calls,
++                        thinking_mode=xgrammar_reasoning,
++                    )
++                    if (
++                        tool_call_constraint is not None
++                        and tool_call_constraint[0] == "structural_tag"
++                        and self._reasoning_detector is not None
++                        # Template tags exclude their own field closers,
++                        # which can be the think literals (Beam's <|end|>).
++                        and not isinstance(parser.detector, ResponseTemplateToolDetector)
++                    ):
++                        # Same ownership rule: the reasoning parser handles think
++                        # tokens, so the grammar must not forbid them in free text.
++                        strip_structural_tag_excludes(
++                            tool_call_constraint[1],
++                            (
++                                self._reasoning_detector.think_start_token,
++                                self._reasoning_detector.think_end_token,
++                            ),
++                        )
++                    required_parsed_natively = parser.detector.parses_required_natively()
++                    if isinstance(parser.detector, ResponseTemplateToolDetector):
++                        template_tool_parser = parser
++                    if self.chat_encoding_spec == "kimi_k3":
++                        tool_call_stop = parser.detector.eot_token
++                if (
++                    tool_call_constraint is None
++                    and not required_parsed_natively
++                    and not kimi_k3_tool_grammar
++                    and (
++                        request.tool_choice == "required"
++                        or isinstance(request.tool_choice, ToolChoice)
++                    )
++                ):
++                    json_schema = get_json_schema_constraint(
++                        effective_tools,
++                        request.tool_choice,
++                        parallel_tool_calls=request.parallel_tool_calls,
++                    )
++                    tool_call_constraint = ("json_schema", json_schema)
++            elif effective_tools and kimi_k3_tool_grammar:
++                tool_call_constraint = (
++                    "structural_tag",
++                    KimiK3Detector().get_structural_tag(
++                        effective_tools,
++                        tool_choice="none",
++                        thinking_mode=xgrammar_reasoning,
++                    ),
+                 )
+-                tool_call_constraint = ("json_schema", json_schema)
+-        elif effective_tools and kimi_k3_tool_grammar:
+-            tool_call_constraint = (
+-                "structural_tag",
+-                KimiK3Detector().get_structural_tag(
+-                    effective_tools,
+-                    tool_choice="none",
+-                    thinking_mode=xgrammar_reasoning,
+-                ),
+-            )
+ 
+         if tool_call_constraint is None and self._takes_turn_grammar(
+             request, output_constrained=output_constrained
+@@ -1911,6 +2075,23 @@
+         else:
+             result = self._apply_conversation_template(request, is_multimodal)
+ 
++        # With no reasoning parser to gate the grammar, a prompt that opens the
++        # thinking span needs the native tag to cover that span itself.
++        if _mi_hy4:
++            if (
++                tool_call_constraint is not None
++                and self.tool_call_parser == "hunyuan"
++                and self.reasoning_parser is None
++                and self._prompt_ends_with(
++                    result.prompt_ids, parser.detector.think_start_token
++                )
++            ):
++                tool_call_constraint = parser.get_structure_constraint(
++                    request.tool_choice,
++                    parallel_tool_calls=request.parallel_tool_calls,
++                    thinking_mode=True,
++                )
++
+         if tool_call_stop is not None:
+             if isinstance(result.stop, str):
+                 result.stop = [result.stop]
+@@ -1960,6 +2141,17 @@
+             result.reasoning_end_token_ids = list(token_ids)
+         return result
+ 
++    if _mi_hy4:
++        def _string_content_media_placeholders(
++            self, content_format: Optional[str], is_multimodal: bool
++        ) -> Optional[Dict[str, str]]:
++            if content_format != "string" or not is_multimodal:
++                return None
++            mm_processor = self.tokenizer_manager.mm_processor
++            if mm_processor is None:
++                return None
++            return mm_processor.string_content_media_placeholders
++
+     def _apply_jinja_template(
+         self,
+         request: ChatCompletionRequest,
+@@ -2004,164 +2196,152 @@
+             image_data=image_data,
+         )
+ 
+-        if prompt_ids is not None:
+-            if image_data and not is_multimodal:
+-                raise ValueError("image input is not supported for this model")
+-            if (
+-                self._encoding_adapter is not None
+-                and self._encoding_adapter.collects_openai_media
+-            ):
+-                for message in request.messages:
+-                    msg_dict = message.model_dump()
++        if _mi_hy4:
++            if prompt_ids is not None:
++                if image_data and not is_multimodal:
++                    raise ValueError("image input is not supported for this model")
++                if (
++                    self._encoding_adapter is not None
++                    and self._encoding_adapter.collects_openai_media
++                ):
++                    for message in request.messages:
++                        msg_dict = message.model_dump()
++                        if msg_dict.get("content") is None:
++                            msg_dict["content"] = ""
++                        process_content_for_template_format(
++                            msg_dict,
++                            "openai",
++                            image_data,
++                            video_data,
++                            audio_data,
++                            modalities,
++                        )
++            elif self.chat_encoding_spec is not None:
++                # dsv32 encoding path
++                messages = copy.deepcopy(messages)
++                for msg in messages:
++                    if msg.get("content") is None:
++                        msg["content"] = ""
++
++                # The dsv32 encoder is text-only, so parts-list content is flattened first.
++                for i, msg in enumerate(messages):
++                    if isinstance(msg.get("content"), list):
++                        messages[i] = process_content_for_template_format(
++                            msg, "string", [], [], [], []
++                        )
++
++                for msg in messages:
++                    processed_msg = process_content_for_template_format(
++                        msg,
++                        template_content_format,
++                        image_data,
++                        video_data,
++                        audio_data,
++                        modalities,
++                        use_dpsk_v32_encoding=self.chat_encoding_spec == "dsv32",
++                    )
++                    msg.update(processed_msg)
++
++                # Handle continue_final_message: separate final assistant message
++                messages, assistant_prefix = self._handle_last_assistant_message(
++                    messages, request
++                )
++
++                request_tools = request.tools if tools else None
++
++                # An empty system message hosts the request tools.
++                if messages[0]["role"] != "system":
++                    messages.insert(0, {"role": "system", "content": ""})
++                if request_tools:
++                    messages[0]["tools"] = [tool.model_dump() for tool in request_tools]
++
++                real_input = encoding_dsv32.encode_messages(
++                    messages, thinking_mode=thinking_mode
++                )
++                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
++
++                # Append assistant prefix if continue_final_message is enabled
++                if assistant_prefix:
++                    prompt_ids = self._append_assistant_prefix_to_prompt_ids(
++                        prompt_ids, assistant_prefix
++                    )
++            else:
++                # The M3 template renders tool results by position, not by tool_call_id.
++                if (
++                    self.template_manager.jinja_template_may_reorder_tool_results
++                    or self.is_minimax_m3
++                ):
++                    messages = self._canonicalize_tool_message_order(
++                        messages, sort_text_runs=self.is_minimax_m3
++                    )
++                media_placeholders = self._string_content_media_placeholders(
++                    template_content_format, is_multimodal
++                )
++                for msg_dict in copy.deepcopy(messages):
+                     if msg_dict.get("content") is None:
+                         msg_dict["content"] = ""
+-                    process_content_for_template_format(
++
++                    # Process content based on detected template format
++                    processed_msg = process_content_for_template_format(
+                         msg_dict,
+-                        "openai",
++                        template_content_format,
+                         image_data,
+                         video_data,
+                         audio_data,
+                         modalities,
++                        media_placeholders=media_placeholders,
+                     )
+-        elif self.chat_encoding_spec is not None:
+-            # dsv32 encoding path
+-            messages = copy.deepcopy(messages)
+-            for msg in messages:
+-                if msg.get("content") is None:
+-                    msg["content"] = ""
+ 
+-            # The dsv32 encoder is text-only, so parts-list content is flattened first.
+-            for i, msg in enumerate(messages):
+-                if isinstance(msg.get("content"), list):
+-                    messages[i] = process_content_for_template_format(
+-                        msg, "string", [], [], [], []
++                    processed_msg["content"] = normalize_tool_content(
++                        processed_msg["role"], processed_msg.get("content")
+                     )
+ 
+-            for msg in messages:
+-                processed_msg = process_content_for_template_format(
+-                    msg,
+-                    template_content_format,
+-                    image_data,
+-                    video_data,
+-                    audio_data,
+-                    modalities,
+-                    use_dpsk_v32_encoding=self.chat_encoding_spec == "dsv32",
+-                )
+-                msg.update(processed_msg)
+-
+-            # Handle continue_final_message: separate final assistant message
+-            messages, assistant_prefix = self._handle_last_assistant_message(
+-                messages, request
+-            )
+-
+-            request_tools = request.tools if tools else None
+-
+-            # An empty system message hosts the request tools.
+-            if messages[0]["role"] != "system":
+-                messages.insert(0, {"role": "system", "content": ""})
+-            if request_tools:
+-                messages[0]["tools"] = [tool.model_dump() for tool in request_tools]
+-
+-            real_input = encoding_dsv32.encode_messages(
+-                messages, thinking_mode=thinking_mode
+-            )
+-            prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+-
+-            # Append assistant prefix if continue_final_message is enabled
+-            if assistant_prefix:
+-                prompt_ids = self._append_assistant_prefix_to_prompt_ids(
+-                    prompt_ids, assistant_prefix
+-                )
+-        else:
+-            # The M3 template renders tool results by position, not by tool_call_id.
+-            if (
+-                self.template_manager.jinja_template_may_reorder_tool_results
+-                or self.is_minimax_m3
+-            ):
+-                messages = self._canonicalize_tool_message_order(
+-                    messages, sort_text_runs=self.is_minimax_m3
+-                )
+-            for msg_dict in copy.deepcopy(messages):
+-                if msg_dict.get("content") is None:
+-                    msg_dict["content"] = ""
+-
+-                # Process content based on detected template format
+-                processed_msg = process_content_for_template_format(
+-                    msg_dict,
+-                    template_content_format,
+-                    image_data,
+-                    video_data,
+-                    audio_data,
+-                    modalities,
+-                )
+-
+-                processed_msg["content"] = normalize_tool_content(
+-                    processed_msg["role"], processed_msg.get("content")
+-                )
+-
+-                openai_compatible_messages.append(processed_msg)
+-
+-            # Handle continue_final_message: separate final assistant message
+-            add_generation_prompt = request._format_add_generation_prompt
+-            assistant_prefix = None
+-            if add_generation_prompt is None or request.continue_final_message:
+-                openai_compatible_messages, assistant_prefix = (
+-                    self._handle_last_assistant_message(
+-                        openai_compatible_messages, request
++                    openai_compatible_messages.append(processed_msg)
++
++                # Handle continue_final_message: separate final assistant message
++                add_generation_prompt = request._format_add_generation_prompt
++                assistant_prefix = None
++                if add_generation_prompt is None or request.continue_final_message:
++                    openai_compatible_messages, assistant_prefix = (
++                        self._handle_last_assistant_message(
++                            openai_compatible_messages, request
++                        )
+                     )
+-                )
+ 
+-            extra_template_kwargs = {}
+-            if request.reasoning_effort is not None:
+-                extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
+-            if request.chat_template_kwargs:
+-                extra_template_kwargs.update(request.chat_template_kwargs)
++                extra_template_kwargs = {}
++                if request.reasoning_effort is not None:
++                    extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
++                if request.chat_template_kwargs:
++                    extra_template_kwargs.update(request.chat_template_kwargs)
+ 
+-            rc = self.template_manager.reasoning_config
+-            if rc is not None and rc.effort_kwarg is not None:
+-                if request.reasoning_effort == "low":
+-                    extra_template_kwargs.setdefault(rc.effort_kwarg, True)
+-                elif request.reasoning_effort in ("medium", "high", "max"):
+-                    logger.warning(
+-                        "Model '%s' supports only 'low' reasoning effort; "
+-                        "requested '%s' treated as default thinking",
+-                        self.tokenizer_manager.served_model_name,
+-                        request.reasoning_effort,
+-                    )
++                rc = self.template_manager.reasoning_config
++                if rc is not None and rc.effort_kwarg is not None:
++                    if request.reasoning_effort == "low":
++                        extra_template_kwargs.setdefault(rc.effort_kwarg, True)
++                    elif request.reasoning_effort in ("medium", "high", "max"):
++                        logger.warning(
++                            "Model '%s' supports only 'low' reasoning effort; "
++                            "requested '%s' treated as default thinking",
++                            self.tokenizer_manager.served_model_name,
++                            request.reasoning_effort,
++                        )
+ 
+-            # Split apply_chat_template(tokenize=True) into render + encode so we
+-            # can skip add_special_tokens=False on tokenizers that don't auto-add
+-            # specials (Kimi-like, OpenAI-chat analogue of #25265). Chat
+-            # templates already include role/special tokens, so the encode must
+-            # avoid double BOS on tokenizers that would add it.
+-            add_special_tokens = request._format_add_special_tokens
+-            if add_special_tokens and self._prompt_text_round_trip_is_lossy:
+-                raise ValueError(
+-                    "add_special_tokens is not supported with this tokenizer's "
+-                    "chat template"
++                # Split apply_chat_template(tokenize=True) into render + encode so we
++                # can skip add_special_tokens=False on tokenizers that don't auto-add
++                # specials (Kimi-like, OpenAI-chat analogue of #25265). Chat
++                # templates already include role/special tokens, so the encode must
++                # avoid double BOS on tokenizers that would add it.
++                add_special_tokens = request._format_add_special_tokens
++                if add_special_tokens and self._prompt_text_round_trip_is_lossy:
++                    raise ValueError(
++                        "add_special_tokens is not supported with this tokenizer's "
++                        "chat template"
++                    )
++                encode_kwargs = (
++                    {"add_special_tokens": add_special_tokens}
++                    if self._tokenizer_auto_adds_specials or add_special_tokens
++                    else {}
+                 )
+-            encode_kwargs = (
+-                {"add_special_tokens": add_special_tokens}
+-                if self._tokenizer_auto_adds_specials or add_special_tokens
+-                else {}
+-            )
+-            try:
+-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+-                    openai_compatible_messages,
+-                    tools=tools,
+-                    template_kwargs=extra_template_kwargs,
+-                    encode_kwargs=encode_kwargs,
+-                    use_cache=is_multimodal,
+-                    add_generation_prompt=add_generation_prompt is not False,
+-                )
+-            except Exception:
+-                # If the first attempt fails, try with flat function-only format.
+-                # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
+-                tools = (
+-                    [t["function"] if "function" in t else t for t in tools]
+-                    if tools
+-                    else None
+-                )
+                 try:
+                     prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                         openai_compatible_messages,
+@@ -2171,27 +2351,232 @@
+                         use_cache=is_multimodal,
+                         add_generation_prompt=add_generation_prompt is not False,
+                     )
+-                except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
+-                    # Template errors (e.g., from raise_exception in Jinja templates)
+-                    # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
+-                    # should be treated as client errors (400 BadRequest)
+-                    raise ValueError(str(template_error)) from template_error
++                except Exception:
++                    # If the first attempt fails, try with flat function-only format.
++                    # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
++                    tools = (
++                        [t["function"] if "function" in t else t for t in tools]
++                        if tools
++                        else None
++                    )
++                    try:
++                        prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
++                            openai_compatible_messages,
++                            tools=tools,
++                            template_kwargs=extra_template_kwargs,
++                            encode_kwargs=encode_kwargs,
++                            use_cache=is_multimodal,
++                            add_generation_prompt=add_generation_prompt is not False,
++                        )
++                    except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
++                        # Template errors (e.g., from raise_exception in Jinja templates)
++                        # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
++                        # should be treated as client errors (400 BadRequest)
++                        raise ValueError(str(template_error)) from template_error
+ 
+-            # Append assistant prefix if continue_final_message is enabled
+-            if assistant_prefix:
+-                prompt_ids = self._append_assistant_prefix_to_prompt_ids(
+-                    prompt_ids, assistant_prefix
++                # Append assistant prefix if continue_final_message is enabled
++                if assistant_prefix:
++                    prompt_ids = self._append_assistant_prefix_to_prompt_ids(
++                        prompt_ids, assistant_prefix
++                    )
++                    # The cached decode corresponds to prompt_ids before the prefix.
++                    decoded_prompt = None
++
++                if is_multimodal:
++                    prompt = (
++                        decoded_prompt
++                        if decoded_prompt is not None
++                        else self.tokenizer_manager.tokenizer.decode(prompt_ids)
++                    )
++        else:
++            if prompt_ids is not None:
++                if image_data and not is_multimodal:
++                    raise ValueError("image input is not supported for this model")
++                if (
++                    self._encoding_adapter is not None
++                    and self._encoding_adapter.collects_openai_media
++                ):
++                    for message in request.messages:
++                        msg_dict = message.model_dump()
++                        if msg_dict.get("content") is None:
++                            msg_dict["content"] = ""
++                        process_content_for_template_format(
++                            msg_dict,
++                            "openai",
++                            image_data,
++                            video_data,
++                            audio_data,
++                            modalities,
++                        )
++            elif self.chat_encoding_spec is not None:
++                # dsv32 encoding path
++                messages = copy.deepcopy(messages)
++                for msg in messages:
++                    if msg.get("content") is None:
++                        msg["content"] = ""
++
++                # The dsv32 encoder is text-only, so parts-list content is flattened first.
++                for i, msg in enumerate(messages):
++                    if isinstance(msg.get("content"), list):
++                        messages[i] = process_content_for_template_format(
++                            msg, "string", [], [], [], []
++                        )
++
++                for msg in messages:
++                    processed_msg = process_content_for_template_format(
++                        msg,
++                        template_content_format,
++                        image_data,
++                        video_data,
++                        audio_data,
++                        modalities,
++                        use_dpsk_v32_encoding=self.chat_encoding_spec == "dsv32",
++                    )
++                    msg.update(processed_msg)
++
++                # Handle continue_final_message: separate final assistant message
++                messages, assistant_prefix = self._handle_last_assistant_message(
++                    messages, request
+                 )
+-                # The cached decode corresponds to prompt_ids before the prefix.
+-                decoded_prompt = None
+ 
+-            if is_multimodal:
+-                prompt = (
+-                    decoded_prompt
+-                    if decoded_prompt is not None
+-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
++                request_tools = request.tools if tools else None
++
++                # An empty system message hosts the request tools.
++                if messages[0]["role"] != "system":
++                    messages.insert(0, {"role": "system", "content": ""})
++                if request_tools:
++                    messages[0]["tools"] = [tool.model_dump() for tool in request_tools]
++
++                real_input = encoding_dsv32.encode_messages(
++                    messages, thinking_mode=thinking_mode
+                 )
++                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+ 
++                # Append assistant prefix if continue_final_message is enabled
++                if assistant_prefix:
++                    prompt_ids = self._append_assistant_prefix_to_prompt_ids(
++                        prompt_ids, assistant_prefix
++                    )
++            else:
++                # The M3 template renders tool results by position, not by tool_call_id.
++                if (
++                    self.template_manager.jinja_template_may_reorder_tool_results
++                    or self.is_minimax_m3
++                ):
++                    messages = self._canonicalize_tool_message_order(
++                        messages, sort_text_runs=self.is_minimax_m3
++                    )
++                for msg_dict in copy.deepcopy(messages):
++                    if msg_dict.get("content") is None:
++                        msg_dict["content"] = ""
++
++                    # Process content based on detected template format
++                    processed_msg = process_content_for_template_format(
++                        msg_dict,
++                        template_content_format,
++                        image_data,
++                        video_data,
++                        audio_data,
++                        modalities,
++                    )
++
++                    processed_msg["content"] = normalize_tool_content(
++                        processed_msg["role"], processed_msg.get("content")
++                    )
++
++                    openai_compatible_messages.append(processed_msg)
++
++                # Handle continue_final_message: separate final assistant message
++                add_generation_prompt = request._format_add_generation_prompt
++                assistant_prefix = None
++                if add_generation_prompt is None or request.continue_final_message:
++                    openai_compatible_messages, assistant_prefix = (
++                        self._handle_last_assistant_message(
++                            openai_compatible_messages, request
++                        )
++                    )
++
++                extra_template_kwargs = {}
++                if request.reasoning_effort is not None:
++                    extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
++                if request.chat_template_kwargs:
++                    extra_template_kwargs.update(request.chat_template_kwargs)
++
++                rc = self.template_manager.reasoning_config
++                if rc is not None and rc.effort_kwarg is not None:
++                    if request.reasoning_effort == "low":
++                        extra_template_kwargs.setdefault(rc.effort_kwarg, True)
++                    elif request.reasoning_effort in ("medium", "high", "max"):
++                        logger.warning(
++                            "Model '%s' supports only 'low' reasoning effort; "
++                            "requested '%s' treated as default thinking",
++                            self.tokenizer_manager.served_model_name,
++                            request.reasoning_effort,
++                        )
++
++                # Split apply_chat_template(tokenize=True) into render + encode so we
++                # can skip add_special_tokens=False on tokenizers that don't auto-add
++                # specials (Kimi-like, OpenAI-chat analogue of #25265). Chat
++                # templates already include role/special tokens, so the encode must
++                # avoid double BOS on tokenizers that would add it.
++                add_special_tokens = request._format_add_special_tokens
++                if add_special_tokens and self._prompt_text_round_trip_is_lossy:
++                    raise ValueError(
++                        "add_special_tokens is not supported with this tokenizer's "
++                        "chat template"
++                    )
++                encode_kwargs = (
++                    {"add_special_tokens": add_special_tokens}
++                    if self._tokenizer_auto_adds_specials or add_special_tokens
++                    else {}
++                )
++                try:
++                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
++                        openai_compatible_messages,
++                        tools=tools,
++                        template_kwargs=extra_template_kwargs,
++                        encode_kwargs=encode_kwargs,
++                        use_cache=is_multimodal,
++                        add_generation_prompt=add_generation_prompt is not False,
++                    )
++                except Exception:
++                    # If the first attempt fails, try with flat function-only format.
++                    # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
++                    tools = (
++                        [t["function"] if "function" in t else t for t in tools]
++                        if tools
++                        else None
++                    )
++                    try:
++                        prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
++                            openai_compatible_messages,
++                            tools=tools,
++                            template_kwargs=extra_template_kwargs,
++                            encode_kwargs=encode_kwargs,
++                            use_cache=is_multimodal,
++                            add_generation_prompt=add_generation_prompt is not False,
++                        )
++                    except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
++                        # Template errors (e.g., from raise_exception in Jinja templates)
++                        # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
++                        # should be treated as client errors (400 BadRequest)
++                        raise ValueError(str(template_error)) from template_error
++
++                # Append assistant prefix if continue_final_message is enabled
++                if assistant_prefix:
++                    prompt_ids = self._append_assistant_prefix_to_prompt_ids(
++                        prompt_ids, assistant_prefix
++                    )
++                    # The cached decode corresponds to prompt_ids before the prefix.
++                    decoded_prompt = None
++
++                if is_multimodal:
++                    prompt = (
++                        decoded_prompt
++                        if decoded_prompt is not None
++                        else self.tokenizer_manager.tokenizer.decode(prompt_ids)
++                    )
++
+         stop = request.stop
+         image_data = image_data if image_data else None
+         audio_data = audio_data if audio_data else None
+@@ -2446,322 +2831,8 @@
+         interrupted = False
+         ended_choices: set[int] = set()
+ 
+-        def end_frames(close_open_choices: bool):
+-            finishes = dict(finish_reasons)
+-            if close_open_choices:
+-                for idx in range(request.n):
+-                    finishes.setdefault(idx, {"type": "abort"})
+-            for idx, finish_reason_data in finishes.items():
+-                if idx in ended_choices:
+-                    continue
+-                ended_choices.add(idx)
+-                finish_reason_type = finish_reason_data["type"]
+-
+-                # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
+-                final_finish_reason = finish_reason_type
+-                if (
+-                    has_tool_calls.get(idx, False)
+-                    and finish_reason_type == "stop"
+-                    and not _incomplete_tool_call_indices(parser_dict.get(idx))
+-                ):
+-                    final_finish_reason = "tool_calls"
+-
+-                matched_stop = finish_reason_data.get("matched")
+-                yield build_sse_content(
+-                    omit_null_reasoning=wire.omit_null_delta,
+-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
+-                    created=created,
+-                    model=request.model,
+-                    index=idx,
+-                    finish_reason=wire.finish_reason(final_finish_reason),
+-                    matched_stop=matched_stop,
+-                    choice_usage=wire.choice_usage(
+-                        prompt_tokens=prompt_tokens.get(idx, 0),
+-                        completion_tokens=completion_tokens.get(idx, 0),
+-                        reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
+-                        cached_tokens=cached_tokens.get(idx, 0) or 0,
+-                    ),
+-                )
+-
+-        stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
+-        try:
+-            include_usage, continuous_usage_stats = should_include_usage(
+-                request.stream_options,
+-                get_serving().stream_response_default_include_usage,
+-            )
+-            continuous_usage_stats &= wire.continuous_usage
+-
+-            return_input_ids = self._should_return_input_ids(request)
+-            return_output_ids = self._should_return_output_ids(request)
+-
+-            ids_framed = (
+-                raw_request is not None
+-                and raw_request.headers.get("x-sglext-ids-framed") == "1"
+-            )
+-
+-            async for content in stream:
+-                index = content.get("index", 0)
+-
+-                prompt_tokens[index] = self._reported_prompt_tokens(
+-                    content["meta_info"]
+-                )
+-                completion_tokens[index] = content["meta_info"].get(
+-                    "completion_tokens", 0
+-                )
+-                reasoning_tokens[index] = content["meta_info"].get(
+-                    "reasoning_tokens", 0
+-                )
+-                cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
+-                hidden_states[index] = content["meta_info"].get("hidden_states", None)
+-                routed_experts[index] = content["meta_info"].get("routed_experts", None)
+-                cached_tokens_details[index] = content["meta_info"].get(
+-                    "cached_tokens_details", None
+-                )
+-                if request.return_spec_tokens_details:
+-                    spec_tokens_details[index] = spec_tokens_details_from_meta_info(
+-                        content["meta_info"]
+-                    )
+-                image_tokens[index] = content["meta_info"].get("image_tokens", 0)
+-                audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
+-                video_tokens[index] = content["meta_info"].get("video_tokens", 0)
+-
+-                finish_reason = content["meta_info"].get("finish_reason", None)
+-                finish_reason_type = finish_reason["type"] if finish_reason else None
+-
+-                if return_input_ids and input_ids is None:
+-                    # The prompt is the full, shared prompt (same across choices
+-                    # and constant across chunks), so capture it once.
+-                    chunk_input_ids = content.get("prompt_token_ids")
+-                    if chunk_input_ids is not None:
+-                        input_ids = list(chunk_input_ids)
+-
+-                if return_output_ids:
+-                    chunk_output_ids = content.get("output_ids")
+-                    if chunk_output_ids is not None:
+-                        if get_serving().incremental_streaming_output:
+-                            accumulated = output_ids.setdefault(index, [])
+-                            if finish_reason_type == "abort":
+-                                # The abort chunk re-sends the last token plus any coalesced deltas;
+-                                # keep only what brings the total up to completion_tokens.
+-                                keep = completion_tokens[index] - len(accumulated)
+-                                chunk_output_ids = chunk_output_ids[: max(keep, 0)]
+-                            accumulated.extend(chunk_output_ids)
+-                        else:
+-                            # Intermediate chunks share the live state.output_ids
+-                            # list; the final chunk is a stable copy.
+-                            output_ids[index] = chunk_output_ids
+-
+-                # Handle logprobs
+-                choice_logprobs = None
+-                if request.logprobs:
+-                    n_prev_token = n_prev_tokens.get(index, 0)
+-                    total_output_logprobs = content["meta_info"][
+-                        "output_token_logprobs_length"
+-                    ]
+-                    if n_prev_token < total_output_logprobs:
+-                        choice_logprobs = self._process_streaming_logprobs(
+-                            content, n_prev_token, total_output_logprobs
+-                        ).model_dump()
+-                    n_prev_tokens[index] = total_output_logprobs
+-
+-                # Track finish_reason for each index
+-                if finish_reason_type:
+-                    # Abort with an explicit error status_code is a system error
+-                    # (timeout, OOM, validation): emit a streaming error chunk.
+-                    # A graceful abort (no status_code, e.g. user-initiated via
+-                    # /abort_request or session lifecycle cleanup) falls through
+-                    # to the normal chunk path, matching the non-stream behavior
+-                    # in tokenizer_manager._handle_abort_finish_reason.
+-                    if finish_reason_type == "abort" and isinstance(
+-                        finish_reason.get("status_code"), HTTPStatus
+-                    ):
+-                        wire.check_abort(finish_reason, stream_started=stream_started)
+-                        if wire.errors_end_choices:
+-                            finish_reasons[index] = finish_reason
+-                            interrupted = True
+-                            break
+-                        code = finish_reason["status_code"]
+-                        error = self.create_streaming_error_response(
+-                            finish_reason.get("message", "Generation aborted."),
+-                            code.name,
+-                            code.value,
+-                        )
+-                        yield f"data: {error}\n\n"
+-                        error_aborted = True
+-                        break
+-                    finish_reasons[index] = finish_reason
+-
+-                wire.observe(index, content)
+-
+-                # First chunk with role
+-                if is_firsts.get(index, True):
+-                    is_firsts[index] = False
+-                    # K2 templates require preserved thinking, including empty reasoning.
+-                    yield build_sse_content(
+-                        omit_null_reasoning=wire.omit_null_delta,
+-                        chunk_id=wire.response_id(content["meta_info"]["id"]),
+-                        created=created,
+-                        model=request.model,
+-                        index=index,
+-                        role="assistant",
+-                        content="",
+-                        reasoning_content=(
+-                            ""
+-                            if self.reasoning_parser == "k2_horizon"
+-                            and request.separate_reasoning
+-                            else None
+-                        ),
+-                    )
+-                    stream_started = True
+-
+-                # Settle the stop token here, where the whole generated text is
+-                # known even when chunks carry only increments.
+-                if (
+-                    request._response_parser_grammar_start is not None
+-                    or request._response_parser_tool_grammar
+-                ):
+-                    incremental = get_serving().incremental_streaming_output
+-                    if incremental:
+-                        generated_parts.setdefault(index, []).append(content["text"])
+-                    if finish_reason_type is not None:
+-                        output = (
+-                            "".join(generated_parts[index])
+-                            if incremental
+-                            else content["text"]
+-                        )
+-                        text = self._settle_response_template_stop(
+-                            content["text"], finish_reason, request, output
+-                        )
+-                        content = {**content, "text": text}
+-
+-                # Generate streaming content (override in subclass for custom behavior)
+-                async for chunk in self._generate_stream_content(
+-                    content=content,
+-                    index=index,
+-                    request=request,
+-                    created=created,
+-                    stream_offsets=stream_offsets,
+-                    reasoning_parser_dict=reasoning_parser_dict,
+-                    parser_dict=parser_dict,
+-                    has_tool_calls=has_tool_calls,
+-                    choice_logprobs=choice_logprobs,
+-                    finish_reason_type=finish_reason_type,
+-                    continuous_usage_stats=continuous_usage_stats,
+-                    prompt_tokens=prompt_tokens,
+-                    reasoning_tokens=reasoning_tokens,
+-                    completion_tokens=completion_tokens,
+-                    wire=wire,
+-                ):
+-                    yield chunk
+-
+-            # Send finish_reason chunks for each index that completed
+-            for chunk in end_frames(close_open_choices=interrupted):
+-                yield chunk
+-
+-            # Send hidden states if requested
+-            if request.return_hidden_states and hidden_states:
+-                for index, choice_hidden_states in hidden_states.items():
+-                    if choice_hidden_states:
+-                        response_hidden_states = process_hidden_states_for_response(
+-                            choice_hidden_states, request.return_hidden_states
+-                        )
+-                        hidden_states_chunk = ChatCompletionStreamResponse(
+-                            id=wire.response_id(content["meta_info"]["id"]),
+-                            created=created,
+-                            choices=[
+-                                ChatCompletionResponseStreamChoice(
+-                                    index=index,
+-                                    delta=DeltaMessage(
+-                                        hidden_states=response_hidden_states
+-                                    ),
+-                                    finish_reason=None,  # Hidden states don't need finish_reason
+-                                )
+-                            ],
+-                            model=request.model,
+-                        )
+-                        yield f"data: {hidden_states_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+-
+-            sglext_routed = None
+-            if request.return_routed_experts and routed_experts:
+-                sglext_routed = next(
+-                    (v for v in routed_experts.values() if v is not None), None
+-                )
+-
+-            sglext_cached_tokens_details = None
+-            if request.return_cached_tokens_details and cached_tokens_details:
+-                first_details = next(
+-                    (v for v in cached_tokens_details.values() if v is not None), None
+-                )
+-                if first_details is not None:
+-                    sglext_cached_tokens_details = cached_tokens_details_from_dict(
+-                        first_details
+-                    )
+-
+-            sglext_spec_tokens_details = None
+-            if request.return_spec_tokens_details and spec_tokens_details:
+-                spec_details = [
+-                    spec_tokens_details[index]
+-                    for index in sorted(spec_tokens_details)
+-                    if spec_tokens_details[index] is not None
+-                ]
+-                if spec_details:
+-                    sglext_spec_tokens_details = (
+-                        spec_details if request.n > 1 else spec_details[0]
+-                    )
+-
+-            # Omit token ids after an error abort.
+-            sglext_input_ids = None
+-            if return_input_ids and input_ids and not error_aborted:
+-                sglext_input_ids = list(input_ids)
+-
+-            sglext_output_ids = None
+-            if return_output_ids and output_ids and not error_aborted:
+-                sglext_output_ids = [
+-                    list(output_ids.get(i, [])) for i in range(request.n)
+-                ]
+-
+-            sglext_full = SglExt(
+-                routed_experts=sglext_routed,
+-                cached_tokens_details=sglext_cached_tokens_details,
+-                spec_tokens_details=sglext_spec_tokens_details,
+-                input_ids=sglext_input_ids,
+-                output_ids=sglext_output_ids,
+-            )
+-            sglext_non_ids, sglext_ids = sglext_full.split_ids()
+-
+-            if ids_framed:
+-                # A named SSE event lets transit hops pick the ids out without parsing JSON;
+-                # the other sglext fields keep the plain data-chunk shape.
+-                if sglext_non_ids is not None:
+-                    sglext_chunk = ChatCompletionStreamResponse(
+-                        id=wire.response_id(content["meta_info"]["id"]),
+-                        created=created,
+-                        choices=[],
+-                        model=request.model,
+-                        sglext=sglext_non_ids,
+-                    )
+-                    yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+-                if sglext_ids is not None:
+-                    sglext_ids_chunk = ChatCompletionStreamResponse(
+-                        id=wire.response_id(content["meta_info"]["id"]),
+-                        created=created,
+-                        choices=[],
+-                        model=request.model,
+-                        sglext=sglext_ids,
+-                    )
+-                    yield f"event: sglext_ids\ndata: {sglext_ids_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+-            elif sglext_non_ids is not None or sglext_ids is not None:
+-                sglext_chunk = ChatCompletionStreamResponse(
+-                    id=wire.response_id(content["meta_info"]["id"]),
+-                    created=created,
+-                    choices=[],  # sglext is at response level
+-                    model=request.model,
+-                    sglext=sglext_full,
+-                )
+-                yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+-
+-            # Additional usage chunk
+-            if include_usage:
++        if _mi_hy4:
++            def final_usage():
+                 # Multimodal tokens are per-prompt (input side), so aggregate
+                 # once per prompt (first choice), matching prompt/cached semantics.
+                 total_image_tokens = sum(
+@@ -2784,7 +2855,7 @@
+                     audio_tokens=total_audio_tokens,
+                     video_tokens=total_video_tokens,
+                 )
+-                usage = wire.finalize_usage(
++                return wire.finalize_usage(
+                     usage,
+                     cached_tokens=sum(
+                         tok or 0
+@@ -2792,35 +2863,768 @@
+                         if idx % request.n == 0
+                     ),
+                 )
+-                usage_chunk = ChatCompletionStreamResponse(
+-                    id=wire.response_id(content["meta_info"]["id"]),
+-                    created=created,
+-                    choices=[],  # Empty choices array as per OpenAI spec
+-                    model=request.model,
+-                    usage=usage,
+-                )
+-                yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++        else:
++            finish_choices = []
+ 
+-        except Exception as e:
+-            if not stream_started or not (
+-                wire.errors_end_choices or isinstance(e, ValueError)
+-            ):
+-                raise
+-            if wire.errors_end_choices:
+-                logger.warning(
+-                    "Stream failed mid-response, ending its open choices: %s",
+-                    e,
+-                    exc_info=not isinstance(e, ValueError),
++        if _mi_hy4:
++            def end_frames(close_open_choices: bool, usage: dict | None = None):
++                finishes = dict(finish_reasons)
++                if close_open_choices:
++                    for idx in range(request.n):
++                        finishes.setdefault(idx, {"type": "abort"})
++                pending = [idx for idx in finishes if idx not in ended_choices]
++                for idx in pending:
++                    finish_reason_data = finishes[idx]
++                    ended_choices.add(idx)
++                    finish_reason_type = finish_reason_data["type"]
++
++                    # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
++                    final_finish_reason = finish_reason_type
++                    if (
++                        has_tool_calls.get(idx, False)
++                        and finish_reason_type == "stop"
++                        and not _incomplete_tool_call_indices(parser_dict.get(idx))
++                    ):
++                        final_finish_reason = "tool_calls"
++
++                    matched_stop = finish_reason_data.get("matched")
++                    yield build_sse_content(
++                        omit_null_reasoning=wire.omit_null_delta,
++                        chunk_id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        model=request.model,
++                        index=idx,
++                        finish_reason=wire.finish_reason(final_finish_reason),
++                        matched_stop=matched_stop,
++                        usage=usage if idx == pending[-1] else None,
++                        choice_usage=wire.choice_usage(
++                            prompt_tokens=prompt_tokens.get(idx, 0),
++                            completion_tokens=completion_tokens.get(idx, 0),
++                            reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
++                            cached_tokens=cached_tokens.get(idx, 0) or 0,
++                        ),
++                    )
++        else:
++            def end_frames(close_open_choices: bool, *, combine_usage: bool = False):
++                finishes = dict(finish_reasons)
++                if close_open_choices:
++                    for idx in range(request.n):
++                        finishes.setdefault(idx, {"type": "abort"})
++                for idx, finish_reason_data in finishes.items():
++                    if idx in ended_choices:
++                        continue
++                    ended_choices.add(idx)
++                    finish_reason_type = finish_reason_data["type"]
++
++                    # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
++                    final_finish_reason = finish_reason_type
++                    if (
++                        has_tool_calls.get(idx, False)
++                        and finish_reason_type == "stop"
++                        and not _incomplete_tool_call_indices(parser_dict.get(idx))
++                    ):
++                        final_finish_reason = "tool_calls"
++
++                    matched_stop = finish_reason_data.get("matched")
++                    if combine_usage:
++                        finish_choices.append(
++                            ChatCompletionResponseStreamChoice(
++                                index=idx,
++                                delta=DeltaMessage(role="assistant", content=""),
++                                finish_reason=wire.finish_reason(final_finish_reason),
++                                matched_stop=matched_stop,
++                            )
++                        )
++                        continue
++                    yield build_sse_content(
++                        omit_null_reasoning=wire.omit_null_delta,
++                        chunk_id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        model=request.model,
++                        index=idx,
++                        finish_reason=wire.finish_reason(final_finish_reason),
++                        matched_stop=matched_stop,
++                        choice_usage=wire.choice_usage(
++                            prompt_tokens=prompt_tokens.get(idx, 0),
++                            completion_tokens=completion_tokens.get(idx, 0),
++                            reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
++                            cached_tokens=cached_tokens.get(idx, 0) or 0,
++                        ),
++                    )
++
++        stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
++        if _mi_hy4:
++            try:
++                include_usage, continuous_usage_stats = should_include_usage(
++                    request.stream_options,
++                    get_serving().stream_response_default_include_usage,
+                 )
+-                for chunk in end_frames(close_open_choices=True):
++                continuous_usage_stats &= wire.continuous_usage
++
++                return_input_ids = self._should_return_input_ids(request)
++                return_output_ids = self._should_return_output_ids(request)
++
++                ids_framed = (
++                    raw_request is not None
++                    and raw_request.headers.get("x-sglext-ids-framed") == "1"
++                )
++
++                async for content in stream:
++                    index = content.get("index", 0)
++
++                    prompt_tokens[index] = self._reported_prompt_tokens(
++                        content["meta_info"]
++                    )
++                    completion_tokens[index] = content["meta_info"].get(
++                        "completion_tokens", 0
++                    )
++                    reasoning_tokens[index] = content["meta_info"].get(
++                        "reasoning_tokens", 0
++                    )
++                    cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
++                    hidden_states[index] = content["meta_info"].get("hidden_states", None)
++                    routed_experts[index] = content["meta_info"].get("routed_experts", None)
++                    cached_tokens_details[index] = content["meta_info"].get(
++                        "cached_tokens_details", None
++                    )
++                    if request.return_spec_tokens_details:
++                        spec_tokens_details[index] = spec_tokens_details_from_meta_info(
++                            content["meta_info"]
++                        )
++                    image_tokens[index] = content["meta_info"].get("image_tokens", 0)
++                    audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
++                    video_tokens[index] = content["meta_info"].get("video_tokens", 0)
++
++                    finish_reason = content["meta_info"].get("finish_reason", None)
++                    finish_reason_type = finish_reason["type"] if finish_reason else None
++
++                    if return_input_ids and input_ids is None:
++                        # The prompt is the full, shared prompt (same across choices
++                        # and constant across chunks), so capture it once.
++                        chunk_input_ids = content.get("prompt_token_ids")
++                        if chunk_input_ids is not None:
++                            input_ids = list(chunk_input_ids)
++
++                    if return_output_ids:
++                        chunk_output_ids = content.get("output_ids")
++                        if chunk_output_ids is not None:
++                            if get_serving().incremental_streaming_output:
++                                accumulated = output_ids.setdefault(index, [])
++                                if finish_reason_type == "abort":
++                                    # The abort chunk re-sends the last token plus any coalesced deltas;
++                                    # keep only what brings the total up to completion_tokens.
++                                    keep = completion_tokens[index] - len(accumulated)
++                                    chunk_output_ids = chunk_output_ids[: max(keep, 0)]
++                                accumulated.extend(chunk_output_ids)
++                            else:
++                                # Intermediate chunks share the live state.output_ids
++                                # list; the final chunk is a stable copy.
++                                output_ids[index] = chunk_output_ids
++
++                    # Handle logprobs
++                    choice_logprobs = None
++                    if request.logprobs:
++                        n_prev_token = n_prev_tokens.get(index, 0)
++                        total_output_logprobs = content["meta_info"][
++                            "output_token_logprobs_length"
++                        ]
++                        if n_prev_token < total_output_logprobs:
++                            choice_logprobs = self._process_streaming_logprobs(
++                                content, n_prev_token, total_output_logprobs
++                            ).model_dump()
++                        n_prev_tokens[index] = total_output_logprobs
++
++                    # Track finish_reason for each index
++                    if finish_reason_type:
++                        # Abort with an explicit error status_code is a system error
++                        # (timeout, OOM, validation): emit a streaming error chunk.
++                        # A graceful abort (no status_code, e.g. user-initiated via
++                        # /abort_request or session lifecycle cleanup) falls through
++                        # to the normal chunk path, matching the non-stream behavior
++                        # in tokenizer_manager._handle_abort_finish_reason.
++                        if finish_reason_type == "abort" and isinstance(
++                            finish_reason.get("status_code"), HTTPStatus
++                        ):
++                            wire.check_abort(finish_reason, stream_started=stream_started)
++                            if wire.errors_end_choices:
++                                finish_reasons[index] = finish_reason
++                                interrupted = True
++                                break
++                            code = finish_reason["status_code"]
++                            error = self.create_streaming_error_response(
++                                finish_reason.get("message", "Generation aborted."),
++                                code.name,
++                                code.value,
++                            )
++                            yield f"data: {error}\n\n"
++                            error_aborted = True
++                            break
++                        finish_reasons[index] = finish_reason
++
++                    wire.observe(index, content)
++
++                    # First chunk with role
++                    if is_firsts.get(index, True):
++                        is_firsts[index] = False
++                        # K2 templates require preserved thinking, including empty reasoning.
++                        yield build_sse_content(
++                            omit_null_reasoning=wire.omit_null_delta,
++                            chunk_id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            model=request.model,
++                            index=index,
++                            role="assistant",
++                            content="",
++                            reasoning_content=(
++                                ""
++                                if self.reasoning_parser == "k2_horizon"
++                                and request.separate_reasoning
++                                else None
++                            ),
++                        )
++                        stream_started = True
++
++                    # Settle the stop token here, where the whole generated text is
++                    # known even when chunks carry only increments.
++                    if (
++                        request._response_parser_grammar_start is not None
++                        or request._response_parser_tool_grammar
++                    ):
++                        incremental = get_serving().incremental_streaming_output
++                        if incremental:
++                            generated_parts.setdefault(index, []).append(content["text"])
++                        if finish_reason_type is not None:
++                            output = (
++                                "".join(generated_parts[index])
++                                if incremental
++                                else content["text"]
++                            )
++                            text = self._settle_response_template_stop(
++                                content["text"], finish_reason, request, output
++                            )
++                            content = {**content, "text": text}
++
++                    # Generate streaming content (override in subclass for custom behavior)
++                    async for chunk in self._generate_stream_content(
++                        content=content,
++                        index=index,
++                        request=request,
++                        created=created,
++                        stream_offsets=stream_offsets,
++                        reasoning_parser_dict=reasoning_parser_dict,
++                        parser_dict=parser_dict,
++                        has_tool_calls=has_tool_calls,
++                        choice_logprobs=choice_logprobs,
++                        finish_reason_type=finish_reason_type,
++                        continuous_usage_stats=continuous_usage_stats,
++                        prompt_tokens=prompt_tokens,
++                        reasoning_tokens=reasoning_tokens,
++                        completion_tokens=completion_tokens,
++                        wire=wire,
++                    ):
++                        yield chunk
++
++                if not continuous_usage_stats or interrupted or error_aborted:
++                    for chunk in end_frames(close_open_choices=interrupted):
++                        yield chunk
++
++                # Send hidden states if requested
++                if request.return_hidden_states and hidden_states:
++                    for index, choice_hidden_states in hidden_states.items():
++                        if choice_hidden_states:
++                            response_hidden_states = process_hidden_states_for_response(
++                                choice_hidden_states, request.return_hidden_states
++                            )
++                            hidden_states_chunk = ChatCompletionStreamResponse(
++                                id=wire.response_id(content["meta_info"]["id"]),
++                                created=created,
++                                choices=[
++                                    ChatCompletionResponseStreamChoice(
++                                        index=index,
++                                        delta=DeltaMessage(
++                                            hidden_states=response_hidden_states
++                                        ),
++                                        finish_reason=None,  # Hidden states don't need finish_reason
++                                    )
++                                ],
++                                model=request.model,
++                            )
++                            yield f"data: {hidden_states_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++
++                sglext_routed = None
++                if request.return_routed_experts and routed_experts:
++                    sglext_routed = next(
++                        (v for v in routed_experts.values() if v is not None), None
++                    )
++
++                sglext_cached_tokens_details = None
++                if request.return_cached_tokens_details and cached_tokens_details:
++                    first_details = next(
++                        (v for v in cached_tokens_details.values() if v is not None), None
++                    )
++                    if first_details is not None:
++                        sglext_cached_tokens_details = cached_tokens_details_from_dict(
++                            first_details
++                        )
++
++                sglext_spec_tokens_details = None
++                if request.return_spec_tokens_details and spec_tokens_details:
++                    spec_details = [
++                        spec_tokens_details[index]
++                        for index in sorted(spec_tokens_details)
++                        if spec_tokens_details[index] is not None
++                    ]
++                    if spec_details:
++                        sglext_spec_tokens_details = (
++                            spec_details if request.n > 1 else spec_details[0]
++                        )
++
++                # Omit token ids after an error abort.
++                sglext_input_ids = None
++                if return_input_ids and input_ids and not error_aborted:
++                    sglext_input_ids = list(input_ids)
++
++                sglext_output_ids = None
++                if return_output_ids and output_ids and not error_aborted:
++                    sglext_output_ids = [
++                        list(output_ids.get(i, [])) for i in range(request.n)
++                    ]
++
++                sglext_full = SglExt(
++                    routed_experts=sglext_routed,
++                    cached_tokens_details=sglext_cached_tokens_details,
++                    spec_tokens_details=sglext_spec_tokens_details,
++                    input_ids=sglext_input_ids,
++                    output_ids=sglext_output_ids,
++                )
++                sglext_non_ids, sglext_ids = sglext_full.split_ids()
++
++                if ids_framed:
++                    # A named SSE event lets transit hops pick the ids out without parsing JSON;
++                    # the other sglext fields keep the plain data-chunk shape.
++                    if sglext_non_ids is not None:
++                        sglext_chunk = ChatCompletionStreamResponse(
++                            id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            choices=[],
++                            model=request.model,
++                            sglext=sglext_non_ids,
++                        )
++                        yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++                    if sglext_ids is not None:
++                        sglext_ids_chunk = ChatCompletionStreamResponse(
++                            id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            choices=[],
++                            model=request.model,
++                            sglext=sglext_ids,
++                        )
++                        yield f"event: sglext_ids\ndata: {sglext_ids_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++                elif sglext_non_ids is not None or sglext_ids is not None:
++                    sglext_chunk = ChatCompletionStreamResponse(
++                        id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        choices=[],  # sglext is at response level
++                        model=request.model,
++                        sglext=sglext_full,
++                    )
++                    yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++
++                if continuous_usage_stats:
++                    if finish_reasons and not interrupted and not error_aborted:
++                        for chunk in end_frames(
++                            close_open_choices=False, usage=final_usage().model_dump()
++                        ):
++                            yield chunk
++                elif include_usage:
++                    usage = final_usage()
++                    usage_chunk = ChatCompletionStreamResponse(
++                        id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        choices=[],  # Empty choices array as per OpenAI spec
++                        model=request.model,
++                        usage=usage,
++                    )
++                    yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++
++            except Exception as e:
++                if not stream_started or not (
++                    wire.errors_end_choices or isinstance(e, ValueError)
++                ):
++                    raise
++                if wire.errors_end_choices:
++                    logger.warning(
++                        "Stream failed mid-response, ending its open choices: %s",
++                        e,
++                        exc_info=not isinstance(e, ValueError),
++                    )
++                    for chunk in end_frames(close_open_choices=True):
++                        yield chunk
++                else:
++                    error = self.create_streaming_error_response(str(e))
++                    yield f"data: {error}\n\n"
++            finally:
++                # Closing generate_request runs its cleanup, which aborts the
++                # request only while this request still owns its rid.
++                await stream.aclose()
++        else:
++            try:
++                include_usage, continuous_usage_stats = should_include_usage(
++                    request.stream_options,
++                    get_serving().stream_response_default_include_usage,
++                )
++                continuous_usage_stats &= wire.continuous_usage
++
++                return_input_ids = self._should_return_input_ids(request)
++                return_output_ids = self._should_return_output_ids(request)
++
++                ids_framed = (
++                    raw_request is not None
++                    and raw_request.headers.get("x-sglext-ids-framed") == "1"
++                )
++
++                async for content in stream:
++                    index = content.get("index", 0)
++
++                    prompt_tokens[index] = self._reported_prompt_tokens(
++                        content["meta_info"]
++                    )
++                    completion_tokens[index] = content["meta_info"].get(
++                        "completion_tokens", 0
++                    )
++                    reasoning_tokens[index] = content["meta_info"].get(
++                        "reasoning_tokens", 0
++                    )
++                    cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
++                    hidden_states[index] = content["meta_info"].get("hidden_states", None)
++                    routed_experts[index] = content["meta_info"].get("routed_experts", None)
++                    cached_tokens_details[index] = content["meta_info"].get(
++                        "cached_tokens_details", None
++                    )
++                    if request.return_spec_tokens_details:
++                        spec_tokens_details[index] = spec_tokens_details_from_meta_info(
++                            content["meta_info"]
++                        )
++                    image_tokens[index] = content["meta_info"].get("image_tokens", 0)
++                    audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
++                    video_tokens[index] = content["meta_info"].get("video_tokens", 0)
++
++                    finish_reason = content["meta_info"].get("finish_reason", None)
++                    finish_reason_type = finish_reason["type"] if finish_reason else None
++
++                    if return_input_ids and input_ids is None:
++                        # The prompt is the full, shared prompt (same across choices
++                        # and constant across chunks), so capture it once.
++                        chunk_input_ids = content.get("prompt_token_ids")
++                        if chunk_input_ids is not None:
++                            input_ids = list(chunk_input_ids)
++
++                    if return_output_ids:
++                        chunk_output_ids = content.get("output_ids")
++                        if chunk_output_ids is not None:
++                            if get_serving().incremental_streaming_output:
++                                accumulated = output_ids.setdefault(index, [])
++                                if finish_reason_type == "abort":
++                                    # The abort chunk re-sends the last token plus any coalesced deltas;
++                                    # keep only what brings the total up to completion_tokens.
++                                    keep = completion_tokens[index] - len(accumulated)
++                                    chunk_output_ids = chunk_output_ids[: max(keep, 0)]
++                                accumulated.extend(chunk_output_ids)
++                            else:
++                                # Intermediate chunks share the live state.output_ids
++                                # list; the final chunk is a stable copy.
++                                output_ids[index] = chunk_output_ids
++
++                    # Handle logprobs
++                    choice_logprobs = None
++                    if request.logprobs:
++                        n_prev_token = n_prev_tokens.get(index, 0)
++                        total_output_logprobs = content["meta_info"][
++                            "output_token_logprobs_length"
++                        ]
++                        if n_prev_token < total_output_logprobs:
++                            choice_logprobs = self._process_streaming_logprobs(
++                                content, n_prev_token, total_output_logprobs
++                            ).model_dump()
++                        n_prev_tokens[index] = total_output_logprobs
++
++                    # Track finish_reason for each index
++                    if finish_reason_type:
++                        # Abort with an explicit error status_code is a system error
++                        # (timeout, OOM, validation): emit a streaming error chunk.
++                        # A graceful abort (no status_code, e.g. user-initiated via
++                        # /abort_request or session lifecycle cleanup) falls through
++                        # to the normal chunk path, matching the non-stream behavior
++                        # in tokenizer_manager._handle_abort_finish_reason.
++                        if finish_reason_type == "abort" and isinstance(
++                            finish_reason.get("status_code"), HTTPStatus
++                        ):
++                            wire.check_abort(finish_reason, stream_started=stream_started)
++                            if wire.errors_end_choices:
++                                finish_reasons[index] = finish_reason
++                                interrupted = True
++                                break
++                            code = finish_reason["status_code"]
++                            error = self.create_streaming_error_response(
++                                finish_reason.get("message", "Generation aborted."),
++                                code.name,
++                                code.value,
++                            )
++                            yield f"data: {error}\n\n"
++                            error_aborted = True
++                            break
++                        finish_reasons[index] = finish_reason
++
++                    wire.observe(index, content)
++
++                    # With continuous usage, put the role on the first visible delta.
++                    if not continuous_usage_stats and is_firsts.get(index, True):
++                        is_firsts[index] = False
++                        # K2 templates require preserved thinking, including empty reasoning.
++                        yield build_sse_content(
++                            omit_null_reasoning=wire.omit_null_delta,
++                            chunk_id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            model=request.model,
++                            index=index,
++                            role="assistant",
++                            content="",
++                            reasoning_content=(
++                                ""
++                                if self.reasoning_parser == "k2_horizon"
++                                and request.separate_reasoning
++                                else None
++                            ),
++                        )
++                        stream_started = True
++
++                    # Settle the stop token here, where the whole generated text is
++                    # known even when chunks carry only increments.
++                    if (
++                        request._response_parser_grammar_start is not None
++                        or request._response_parser_tool_grammar
++                    ):
++                        incremental = get_serving().incremental_streaming_output
++                        if incremental:
++                            generated_parts.setdefault(index, []).append(content["text"])
++                        if finish_reason_type is not None:
++                            output = (
++                                "".join(generated_parts[index])
++                                if incremental
++                                else content["text"]
++                            )
++                            text = self._settle_response_template_stop(
++                                content["text"], finish_reason, request, output
++                            )
++                            content = {**content, "text": text}
++
++                    # Generate streaming content (override in subclass for custom behavior)
++                    async for chunk in self._generate_stream_content(
++                        content=content,
++                        index=index,
++                        request=request,
++                        created=created,
++                        stream_offsets=stream_offsets,
++                        reasoning_parser_dict=reasoning_parser_dict,
++                        parser_dict=parser_dict,
++                        has_tool_calls=has_tool_calls,
++                        choice_logprobs=choice_logprobs,
++                        finish_reason_type=finish_reason_type,
++                        continuous_usage_stats=continuous_usage_stats,
++                        prompt_tokens=prompt_tokens,
++                        reasoning_tokens=reasoning_tokens,
++                        completion_tokens=completion_tokens,
++                        wire=wire,
++                    ):
++                        if continuous_usage_stats and is_firsts.get(index, True):
++                            payload = orjson.loads(chunk.removeprefix("data: "))
++                            if choices := payload.get("choices"):
++                                choices[0]["delta"]["role"] = "assistant"
++                                if payload.get("usage") is None:
++                                    payload["usage"] = UsageProcessor.calculate_token_usage(
++                                        prompt_tokens=prompt_tokens[index],
++                                        reasoning_tokens=reasoning_tokens[index],
++                                        completion_tokens=completion_tokens[index],
++                                        cached_tokens=self._continuous_usage_cached_details(
++                                            content
++                                        ),
++                                    ).model_dump()
++                                chunk = f"data: {orjson.dumps(payload).decode()}\n\n"
++                                is_firsts[index] = False
++                        stream_started = True
++                        yield chunk
++
++                # Send finish_reason chunks for each index that completed
++                for chunk in end_frames(
++                    close_open_choices=interrupted,
++                    combine_usage=continuous_usage_stats and not error_aborted and not interrupted,
++                ):
+                     yield chunk
+-            else:
+-                error = self.create_streaming_error_response(str(e))
+-                yield f"data: {error}\n\n"
+-        finally:
+-            # Closing generate_request runs its cleanup, which aborts the
+-            # request only while this request still owns its rid.
+-            await stream.aclose()
++
++                # Send hidden states if requested
++                if request.return_hidden_states and hidden_states:
++                    for index, choice_hidden_states in hidden_states.items():
++                        if choice_hidden_states:
++                            response_hidden_states = process_hidden_states_for_response(
++                                choice_hidden_states, request.return_hidden_states
++                            )
++                            hidden_states_chunk = ChatCompletionStreamResponse(
++                                id=wire.response_id(content["meta_info"]["id"]),
++                                created=created,
++                                choices=[
++                                    ChatCompletionResponseStreamChoice(
++                                        index=index,
++                                        delta=DeltaMessage(
++                                            hidden_states=response_hidden_states
++                                        ),
++                                        finish_reason=None,  # Hidden states don't need finish_reason
++                                    )
++                                ],
++                                model=request.model,
++                            )
++                            yield f"data: {hidden_states_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++
++                sglext_routed = None
++                if request.return_routed_experts and routed_experts:
++                    sglext_routed = next(
++                        (v for v in routed_experts.values() if v is not None), None
++                    )
++
++                sglext_cached_tokens_details = None
++                if request.return_cached_tokens_details and cached_tokens_details:
++                    first_details = next(
++                        (v for v in cached_tokens_details.values() if v is not None), None
++                    )
++                    if first_details is not None:
++                        sglext_cached_tokens_details = cached_tokens_details_from_dict(
++                            first_details
++                        )
++
++                sglext_spec_tokens_details = None
++                if request.return_spec_tokens_details and spec_tokens_details:
++                    spec_details = [
++                        spec_tokens_details[index]
++                        for index in sorted(spec_tokens_details)
++                        if spec_tokens_details[index] is not None
++                    ]
++                    if spec_details:
++                        sglext_spec_tokens_details = (
++                            spec_details if request.n > 1 else spec_details[0]
++                        )
++
++                # Omit token ids after an error abort.
++                sglext_input_ids = None
++                if return_input_ids and input_ids and not error_aborted:
++                    sglext_input_ids = list(input_ids)
++
++                sglext_output_ids = None
++                if return_output_ids and output_ids and not error_aborted:
++                    sglext_output_ids = [
++                        list(output_ids.get(i, [])) for i in range(request.n)
++                    ]
++
++                sglext_full = SglExt(
++                    routed_experts=sglext_routed,
++                    cached_tokens_details=sglext_cached_tokens_details,
++                    spec_tokens_details=sglext_spec_tokens_details,
++                    input_ids=sglext_input_ids,
++                    output_ids=sglext_output_ids,
++                )
++                sglext_non_ids, sglext_ids = sglext_full.split_ids()
++
++                if ids_framed:
++                    # A named SSE event lets transit hops pick the ids out without parsing JSON;
++                    # the other sglext fields keep the plain data-chunk shape.
++                    if sglext_non_ids is not None:
++                        sglext_chunk = ChatCompletionStreamResponse(
++                            id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            choices=[],
++                            model=request.model,
++                            sglext=sglext_non_ids,
++                        )
++                        yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++                    if sglext_ids is not None:
++                        sglext_ids_chunk = ChatCompletionStreamResponse(
++                            id=wire.response_id(content["meta_info"]["id"]),
++                            created=created,
++                            choices=[],
++                            model=request.model,
++                            sglext=sglext_ids,
++                        )
++                        yield f"event: sglext_ids\ndata: {sglext_ids_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++                elif sglext_non_ids is not None or sglext_ids is not None:
++                    sglext_chunk = ChatCompletionStreamResponse(
++                        id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        choices=[],  # sglext is at response level
++                        model=request.model,
++                        sglext=sglext_full,
++                    )
++                    yield f"data: {sglext_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
++
++                # Continuous usage ends with one frame containing all finishes and totals.
++                if include_usage or finish_choices:
++                    # Multimodal tokens are per-prompt (input side), so aggregate
++                    # once per prompt (first choice), matching prompt/cached semantics.
++                    total_image_tokens = sum(
++                        tok for idx, tok in image_tokens.items() if idx % request.n == 0
++                    )
++                    total_audio_tokens = sum(
++                        tok for idx, tok in audio_tokens.items() if idx % request.n == 0
++                    )
++                    total_video_tokens = sum(
++                        tok for idx, tok in video_tokens.items() if idx % request.n == 0
++                    )
++                    usage = UsageProcessor.calculate_streaming_usage(
++                        prompt_tokens,
++                        reasoning_tokens,
++                        completion_tokens,
++                        cached_tokens=cached_tokens,
++                        n_choices=request.n,
++                        enable_cache_report=get_serving().enable_cache_report,
++                        image_tokens=total_image_tokens,
++                        audio_tokens=total_audio_tokens,
++                        video_tokens=total_video_tokens,
++                    )
++                    usage = wire.finalize_usage(
++                        usage,
++                        cached_tokens=sum(
++                            tok or 0
++                            for idx, tok in cached_tokens.items()
++                            if idx % request.n == 0
++                        ),
++                    )
++                    usage_chunk = ChatCompletionStreamResponse(
++                        id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        choices=finish_choices,
++                        model=request.model,
++                        usage=usage,
++                    )
++                    payload = usage_chunk.model_dump_json(exclude_none=bool(finish_choices), context=wire.serialization_context)
++                    yield f"data: {payload}\n\n"
++
++            except Exception as e:
++                if not stream_started or not (
++                    wire.errors_end_choices or isinstance(e, ValueError)
++                ):
++                    raise
++                if wire.errors_end_choices:
++                    logger.warning(
++                        "Stream failed mid-response, ending its open choices: %s",
++                        e,
++                        exc_info=not isinstance(e, ValueError),
++                    )
++                    for chunk in end_frames(close_open_choices=True):
++                        yield chunk
++                else:
++                    error = self.create_streaming_error_response(str(e))
++                    yield f"data: {error}\n\n"
++            finally:
++                # Closing generate_request runs its cleanup, which aborts the
++                # request only while this request still owns its rid.
++                await stream.aclose()
+ 
+         yield "data: [DONE]\n\n"
+ 
+@@ -3600,6 +4404,18 @@
+             "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+         )
+ 
++    if _mi_hy4:
++        def _prompt_ends_with(self, prompt_ids: str | list[int], token: str) -> bool:
++            if isinstance(prompt_ids, str):
++                tail = prompt_ids
++            elif prompt_ids:
++                tail = self.tokenizer_manager.tokenizer.decode(
++                    prompt_ids[-4:], skip_special_tokens=False
++                )
++            else:
++                return False
++            return tail.rstrip().endswith(token)
++
+     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
+         """Determine whether reasoning mode should be enabled for this request.
+ 

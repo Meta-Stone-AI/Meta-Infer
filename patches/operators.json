@@ -1,0 +1,20 @@
+{
+  "kernels/ops/kvcache/glm_fp4_cache.py": "kv_cache/glm_fp4_cache.py",
+  "kernels/ops/kvcache/hy4_nvfp4_kv.py": "kv_cache/hy4_nvfp4_kv.py",
+  "kernels/ops/speculative/dfly.py": "speculative/dfly.py",
+  "srt/distributed/device_communicators/int8_all_reduce.cu": "communication/int8_all_reduce.cu",
+  "srt/distributed/device_communicators/int8_all_reduce.py": "communication/int8_all_reduce.py",
+  "srt/layers/attention/dsa/fused_sm120/README.md": "attention/fused_sm120/README.md",
+  "srt/layers/attention/dsa/fused_sm120/README.zh-CN.md": "attention/fused_sm120/README.zh-CN.md",
+  "srt/layers/attention/dsa/fused_sm120/__init__.py": "attention/fused_sm120/__init__.py",
+  "srt/layers/attention/dsa/fused_sm120/_api.py": "attention/fused_sm120/_api.py",
+  "srt/layers/attention/dsa/fused_sm120/batched.enabled": "attention/fused_sm120/batched.enabled",
+  "srt/layers/attention/dsa/fused_sm120/csrc/binding.cu": "attention/fused_sm120/csrc/binding.cu",
+  "srt/layers/attention/dsa/fused_sm120/csrc/decode_common.cuh": "attention/fused_sm120/csrc/decode_common.cuh",
+  "srt/layers/attention/dsa/fused_sm120/csrc/decode_scan.cuh": "attention/fused_sm120/csrc/decode_scan.cuh",
+  "srt/layers/attention/dsa/fused_sm120/csrc/decode_select_long.cuh": "attention/fused_sm120/csrc/decode_select_long.cuh",
+  "srt/layers/attention/dsa/fused_sm120/csrc/decode_select_row.cuh": "attention/fused_sm120/csrc/decode_select_row.cuh",
+  "srt/layers/attention/dsa/fused_sm120/csrc/sm120_dsa_indexer.cuh": "attention/fused_sm120/csrc/sm120_dsa_indexer.cuh",
+  "srt/layers/moe/moe_runner/glm53_b12x_decode.py": "moe/glm53_b12x_decode.py",
+  "srt/layers/moe/moe_runner/glm53_b12x_prefill.py": "moe/glm53_b12x_prefill.py"
+}

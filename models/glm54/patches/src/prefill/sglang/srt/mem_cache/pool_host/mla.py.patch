@@ -1,0 +1,38 @@
+--- a/sglang/srt/mem_cache/pool_host/mla.py
++++ b/sglang/srt/mem_cache/pool_host/mla.py
+@@ -162,6 +162,27 @@
+             infos = (buffer_info, *draft_buffer_infos)
+             for index, info in enumerate(infos):
+                 info.validate()
++                if __import__("os").environ.get("METAINFER_GLM54_ENABLE_DCP_HOST_CACHE") == "1":
++                    if not (
++                        info.kv_cache_dim == self.kv_cache_dim == 416
++                        and info.dtype == torch.uint8
++                        and info.scales is None
++                        and all(t.shape[-1] == 416 for t in info.buffers)
++                    ):
++                        raise ValueError(
++                            f"GLM54 invalid host KV: {info.kv_cache_dim}, {info.dtype}, {self.kv_cache_dim}"
++                        )
++                    print(
++                        "GLM54_HC row verified",
++                        pool_label,
++                        len(info.buffers),
++                        info.dtype,
++                        self.kv_cache_dim,
++                        device_capacity_tokens,
++                        page_size,
++                        dcp_size,
++                        flush=True,
++                    )
+                 if info.scales is not None:
+                     role = "target" if index == 0 else f"draft[{index - 1}]"
+                     raise ValueError(
+@@ -778,6 +799,7 @@
+                     )
+                 else:
+                     transfer_kv_per_layer_mla_pf_lf(
++                        block_quota=128,
+                         src=self.kv_buffer,
+                         dst=device_buffer,
+                         src_indices=host_indices,

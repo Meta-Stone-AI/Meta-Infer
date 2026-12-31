@@ -1,0 +1,196 @@
+--- a/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -3,6 +3,7 @@
+ import copy
+ import json
+ import logging
++import os
+ import time
+ import uuid
+ from collections import OrderedDict
+@@ -134,7 +135,82 @@
+     from sglang.srt.parser.template_manager import TemplateManager
+ 
+ logger = logging.getLogger(__name__)
++
++
++_GLM53_STATEFUL_STOP_ENV = "METAINFER_GLM53_ENABLE_STATEFUL_ASSISTANT_STOP"
++_GLM53_STATEFUL_STOP_KEY = "__glm53_stateful_assistant_stop"
++_GLM53_LITERAL_MARKERS = (
++    "<|assistant|>",
++    "<think>",
++    "</think>",
++    "<tool_call>",
++    "</tool_call>",
++    "<arg_value>",
++    "</arg_value>",
++)
++
++
++def _glm53_nested_mentions_literal_marker(value) -> bool:
++    if isinstance(value, str):
++        return any(marker in value for marker in _GLM53_LITERAL_MARKERS)
++    if isinstance(value, dict):
++        return any(_glm53_nested_mentions_literal_marker(item) for item in value.values())
++    if isinstance(value, (list, tuple)):
++        return any(_glm53_nested_mentions_literal_marker(item) for item in value)
++    return False
++
++
++def _glm53_message_mentions_literal_marker(message) -> bool:
++    if hasattr(message, "model_dump"):
++        value = message.model_dump(exclude_none=True)
++    elif isinstance(message, dict):
++        value = message
++    else:
++        value = vars(message)
++    return _glm53_nested_mentions_literal_marker(value)
++
++
++def _glm53_maybe_enable_stateful_assistant_stop(
++    serving, request, sampling_params, explicit_reasoning_effort
++) -> None:
++    """Mark only the narrow GLM-5.3 explicit-low/high non-tool scope."""
++    updated_params = dict(sampling_params.get("custom_params") or {})
++    reserved_value = updated_params.pop(_GLM53_STATEFUL_STOP_KEY, None)
++    had_reserved_value = _GLM53_STATEFUL_STOP_KEY in (
++        sampling_params.get("custom_params") or {}
++    )
++    if os.getenv(_GLM53_STATEFUL_STOP_ENV, "0").lower() not in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    ):
++        if had_reserved_value:
++            sampling_params["custom_params"] = updated_params
++        return
++
++    eligible = explicit_reasoning_effort in ("low", "high")
++    eligible = eligible and serving.reasoning_parser in ("glm45", None)
++    eligible = eligible and serving.tool_call_parser == "glm47"
++    model_path = getattr(serving.tokenizer_manager.model_config, "model_path", "")
++    eligible = eligible and "glm-5.3" in (model_path or "").lower()
++    eligible = eligible and not request.tools
++    eligible = eligible and not any(
++        getattr(message, "tools", None) for message in request.messages
++    )
++    eligible = eligible and not any(
++        _glm53_message_mentions_literal_marker(message)
++        for message in request.messages
++    )
++    eligible = eligible and reserved_value is not False
++    if eligible:
++        updated_params[_GLM53_STATEFUL_STOP_KEY] = True
++        sampling_params["custom_params"] = updated_params
++    elif had_reserved_value:
++        # The key is reserved: excluded/public requests can never forward a mark.
++        sampling_params["custom_params"] = updated_params
+ 
++
+ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+ 
+@@ -1289,6 +1365,11 @@
+                 )
+ 
+         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
++        explicit_reasoning_effort = (
++            request.reasoning_effort
++            if "reasoning_effort" in getattr(request, "model_fields_set", set())
++            else None
++        )
+ 
+         # Process messages and apply chat template
+         processed_messages = self._process_messages(request, is_multimodal)
+@@ -1302,6 +1383,9 @@
+         set_request_reasoning_end_token_ids(
+             sampling_params, processed_messages.reasoning_end_token_ids
+         )
++        _glm53_maybe_enable_stateful_assistant_stop(
++            self, request, sampling_params, explicit_reasoning_effort
++        )
+ 
+         # Handle single vs multiple requests
+         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
+@@ -2206,8 +2290,8 @@
+                         break
+                     finish_reasons[index] = finish_reason
+ 
+-                # First chunk with role
+-                if is_firsts.get(index, True):
++                # With continuous usage, put the role on the first visible delta.
++                if not continuous_usage_stats and is_firsts.get(index, True):
+                     is_firsts[index] = False
+                     # K2 templates require preserved thinking, including empty reasoning.
+                     yield build_sse_content(
+@@ -2243,9 +2327,26 @@
+                     reasoning_tokens=reasoning_tokens,
+                     completion_tokens=completion_tokens,
+                 ):
++                    if continuous_usage_stats and is_firsts.get(index, True):
++                        payload = orjson.loads(chunk.removeprefix("data: "))
++                        if choices := payload.get("choices"):
++                            choices[0]["delta"]["role"] = "assistant"
++                            if payload.get("usage") is None:
++                                payload["usage"] = UsageProcessor.calculate_token_usage(
++                                    prompt_tokens=prompt_tokens[index],
++                                    reasoning_tokens=reasoning_tokens[index],
++                                    completion_tokens=completion_tokens[index],
++                                    cached_tokens=self._continuous_usage_cached_details(
++                                        content
++                                    ),
++                                ).model_dump()
++                            chunk = f"data: {orjson.dumps(payload).decode()}\n\n"
++                            is_firsts[index] = False
++                    stream_started = True
+                     yield chunk
+ 
+             # Send finish_reason chunks for each index that completed
++            finish_choices = []
+             for idx, finish_reason_data in finish_reasons.items():
+                 finish_reason_type = finish_reason_data["type"]
+ 
+@@ -2259,6 +2360,16 @@
+                     final_finish_reason = "tool_calls"
+ 
+                 matched_stop = finish_reason_data.get("matched")
++                if continuous_usage_stats and not error_aborted:
++                    finish_choices.append(
++                        ChatCompletionResponseStreamChoice(
++                            index=idx,
++                            delta=DeltaMessage(role="assistant", content=""),
++                            finish_reason=final_finish_reason,
++                            matched_stop=matched_stop,
++                        )
++                    )
++                    continue
+                 yield build_sse_content(
+                     chunk_id=content["meta_info"]["id"],
+                     created=created,
+@@ -2370,8 +2481,8 @@
+                 )
+                 yield f"data: {sglext_chunk.model_dump_json()}\n\n"
+ 
+-            # Additional usage chunk
+-            if include_usage:
++            # Continuous usage ends with one frame containing all finishes and totals.
++            if include_usage or finish_choices:
+                 # Multimodal tokens are per-prompt (input side), so aggregate
+                 # once per prompt (first choice), matching prompt/cached semantics.
+                 total_image_tokens = sum(
+@@ -2397,11 +2508,12 @@
+                 usage_chunk = ChatCompletionStreamResponse(
+                     id=content["meta_info"]["id"],
+                     created=created,
+-                    choices=[],  # Empty choices array as per OpenAI spec
++                    choices=finish_choices,
+                     model=request.model,
+                     usage=usage,
+                 )
+-                yield f"data: {usage_chunk.model_dump_json()}\n\n"
++                payload = usage_chunk.model_dump_json(exclude_none=bool(finish_choices))
++                yield f"data: {payload}\n\n"
+ 
+         except ValueError as e:
+             if not stream_started:

@@ -1,0 +1,11 @@
+* text=auto eol=lf
+# Patch context and original line endings are part of the recorded SHA-256.
+patches/** -text -whitespace
+kernels/** -text -whitespace
+models/glm53_flash/fp8/*.patch -text -whitespace
+models/glm53_flash/nvfp4/patches/*.patch -text -whitespace
+models/step5/source/patches/** -text -whitespace
+models/step5/source/cuda/*.cu -text -whitespace
+.git_archival.txt export-subst
+models/*/optimizations/** -text -whitespace
+models/*/patches/** -text -whitespace

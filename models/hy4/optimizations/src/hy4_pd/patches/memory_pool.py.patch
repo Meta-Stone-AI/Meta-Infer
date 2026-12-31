@@ -1,0 +1,18 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/mem_cache/memory_pool.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/mem_cache/memory_pool.py
+@@ -5115,9 +5115,14 @@
+             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
+         ), "the DSA write paths have no resolved-loc variant"
+         if self.dsa_kv_cache_store_fp8 and self.kv_cache_dim == 432:
+-            from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import store_rows
++            from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import store_packed_prefill_rows, store_rows
+ 
+             span = self._write_loc_dcp_span
++            if cache_k_rope is None and cache_k_nope.dtype == torch.uint8:
++                if span != 1:
++                    raise ValueError("HY4 raw Prefill KV scatter requires replicated KV")
++                store_packed_prefill_rows(dst_buffer, loc, cache_k_nope)
++                return
+             store_rows(
+                 dst_buffer, loc, cache_k_nope, cache_k_rope,
+                 dcp_size=span,

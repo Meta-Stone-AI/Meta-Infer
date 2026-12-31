@@ -1,0 +1,12 @@
+--- a/logits_processor.py
++++ b/logits_processor.py
+@@ -1921,3 +1921,9 @@
+         )
+ 
+     return True
++
++# Optional reduced greedy head
++import sys as _metainfer_sys
++_metainfer_sys.path.insert(0,"/opt/meta-infer/glm_flash")
++from reduced_greedy_head import install_logits
++install_logits(LogitsProcessor)

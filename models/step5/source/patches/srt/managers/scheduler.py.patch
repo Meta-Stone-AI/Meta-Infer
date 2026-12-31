@@ -1,0 +1,54 @@
+--- a/srt/managers/scheduler.py
++++ b/srt/managers/scheduler.py
+@@ -5200,6 +5200,18 @@
+                 # candidate: the resumed chunk or mixed decode rows can spend it.
+                 if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                     break
++                # Avoid starting a new CP request just to fill a small tail.
++                # The partial chunk would bring another page table into this
++                # forward and force a second round for the new request.
++                if (
++                    _mi_prefill
++                    and adder.can_run_list
++                    and adder.rem_chunk_tokens is not None
++                    and self.chunked_prefill_size
++                    and adder.rem_chunk_tokens <= self.chunked_prefill_size // 8
++                    and os.environ.get("METAINFER_MODEL") == "step5"
++                ):
++                    break
+                 if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                     if bounded_active:
+                         self.policy.mark_admission_skipped(req)
+@@ -7676,6 +7688,32 @@
+             # Graceful path only: on the exception path the GPU may be wedged
+             # and the synchronize() in destroy() could itself hang.
+             if scheduler.gracefully_exit:
++                if (
++                    not hit_exception
++                    and os.environ.get("METAINFER_MODEL") == "step5"
++                    and (
++                        (
++                            scheduler.disaggregation_mode == DisaggregationMode.DECODE
++                            and os.environ.get("METAINFER_ROLE") == "decode"
++                        )
++                        or (
++                            scheduler.disaggregation_mode == DisaggregationMode.PREFILL
++                            and os.environ.get("METAINFER_ROLE") == "prefill"
++                        )
++                    )
++                ):
++                    from sglang.srt import step5_shutdown
++
++                    try:
++                        if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
++                            step5_shutdown.release_decode_graphs(scheduler)
++                        else:
++                            step5_shutdown.release_prefill_graphs()
++                    except Exception:
++                        # A failed graph reset makes later GPU synchronization unsafe.
++                        logger.exception("Failed to release Step5 CUDA graphs")
++                        scheduler.release_host_resources()
++                        raise
+                 scheduler.release_host_resources()
+                 close_custom_all_reduce()
+                 # Last: anything above may still need a working communicator.

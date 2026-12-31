@@ -1,0 +1,26 @@
+--- a/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -433,6 +433,14 @@
+             self.captured_req_width,
+             gathered_buffer_required=self.require_gathered_buffer,
+         )
++        # This file is mounted only on the PD decode instance. Its W5 graphs
++        # use IPC-covered buckets. W3 retains switchgap coverage.
++        import os
++        if (os.getenv("METAINFER_HY41_FLASH_PD_DFLY") == "1" and self.captured_req_width == 5 and
++                self.capture_forward_mode == ForwardMode.TARGET_VERIFY and
++                not model_runner.is_draft_worker):
++            self.capture_bs = [b for b in self.capture_bs if b in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 42, 44, 48]]
++            self.compile_bs = [b for b in self.compile_bs if b in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 42, 44, 48]]
+         self.max_bs = max(self.capture_bs)
+         if KTRANSFORMERS_AVAILABLE:
+             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+@@ -2250,7 +2258,7 @@
+                     dtype=self.model_runner.dtype,
+                     device=self.model_runner.device,
+                 )
+-        elif self.model_runner.spec_algorithm.is_dflash_family():
++        elif self.model_runner.spec_algorithm.uses_block_verify():
+             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+             from sglang.srt.speculative.dflash_utils import (
+                 resolve_dflash_verify_mask_policy,

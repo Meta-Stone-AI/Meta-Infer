@@ -1,0 +1,11 @@
+--- a/sglang/srt/disaggregation/base/conn.py
++++ b/sglang/srt/disaggregation/base/conn.py
+@@ -115,6 +115,8 @@
+     # PD sends a full copy of this Index-K state to each Decode DCP rank.
+     dsa_index_k_replicated_on_decode: bool = False
+     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
++    # The local target index-K pool's execution layout under DCP.
++    dsa_index_k_sharded: bool = False
+     ib_device: str
+     gpu_id: int
+     kv_head_num: int

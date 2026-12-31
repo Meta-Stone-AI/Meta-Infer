@@ -1,0 +1,81 @@
+--- a/srt/mem_cache/kv_cache_configurator.py
++++ b/srt/mem_cache/kv_cache_configurator.py
+@@ -3,6 +3,7 @@
+ import gc
+ import logging
+ import math
++import os
+ from dataclasses import dataclass, field
+ from functools import partial
+ from typing import TYPE_CHECKING, Any, Optional, Tuple
+@@ -2969,6 +2970,41 @@
+             ring_bytes / (1 << 30),
+         )
+         return ring_bytes
++
++    def _hyv4_dfly_buffer_bytes(self) -> int:
++        if self.is_draft_worker or not self.spec_algorithm.is_dfly():
++            return 0
++        from sglang.srt.configs.hy_v4 import HYV4VLConfig
++        from sglang.srt.configs.hy_v4_dfly import resolve_hyv4_dfly_spec
++        from sglang.srt.speculative.dfly_utils import vl_dfly_buffer_bytes
++        from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
++
++        hf_config = self.model_config.hf_config
++        if dfly_targets_hy4_flash(hf_config.architectures):
++            return 0
++        text_config = (
++            hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
++        )
++        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
++        num_request_rows = (
++            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
++        )
++        nbytes = vl_dfly_buffer_bytes(
++            spec=resolve_hyv4_dfly_spec(
++                text_config,
++                speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
++            ),
++            hidden_size=text_config.hidden_size,
++            hidden_dtype=self.model_dtype,
++            num_request_rows=num_request_rows,
++        )
++        logger.info(
++            "DFLY request state and verify buffers: %d request rows, %.2f GB "
++            "charged to the KV budget.",
++            num_request_rows,
++            nbytes / (1 << 30),
++        )
++        return nbytes
+ 
+     def _hybrid_full_attention_pool_class(
+         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
+@@ -3302,6 +3338,7 @@
+         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+             rest_memory = self._handle_max_mamba_cache(rest_memory)
+         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
++        rest_memory -= self._hyv4_dfly_buffer_bytes() / (1 << 30)
+ 
+         # Loaded weights (target + draft) can exceed the static budget
+         if rest_memory <= 0:
+@@ -3853,7 +3890,20 @@
+     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
+     if not is_dsa_model:
+         return kv_cache_dim
++
++    if (
++        os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") == "1"
++        and model_config.hf_config.architectures[0] in (
++            "HYV4VLForConditionalGeneration", "HYV4ForCausalLM"
++        )
++        and kv_cache_dtype == torch.float8_e4m3fn
++    ):
++        from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import ROW_BYTES
+ 
++        if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
++            raise ValueError("Hy4 FP4 MLA needs 512 latent and 64 RoPE elements")
++        return ROW_BYTES
++
+     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
+     # only the backend for the local role determines the local pool layout; the
+     # inactive role may legitimately have a different default backend.

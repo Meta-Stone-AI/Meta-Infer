@@ -1,0 +1,427 @@
+{
+  "kernels/ops/activation/silu_clamp_and_mul.py": {
+    "base": "preview",
+    "before": "deaf1e3c170d4919a7f2da1fa9c656b99c31a8f2187827efed157fa4f9ebc6e6",
+    "patch": "e354b620d1d8aafb1331c56872344530c97cde8333242f88775ac67a1f96d3b5"
+  },
+  "kernels/ops/attention/step5/csa_metadata.py": {
+    "base": "preview",
+    "before": "be153dcc039eb8472399bf7ebc25add1c59aeaf084c65778d210d15ec48e5696",
+    "patch": "a3acde4a10f8c588949a2ed9043e22b83510caa2d7698c080a3782c06dc02be7"
+  },
+  "kernels/ops/attention/step5/cute/qknorm_dispatch.py": {
+    "base": "preview",
+    "before": "19ccf7b5ca89fdbc21c20c3c85ee7804208483402125dd285d525d1832a1b524",
+    "patch": "6962d2ae2eae92552abb518c5654b7937db6945a933e1919bf6fc280f365ef2c"
+  },
+  "kernels/ops/attention/step5/indexer_norm.py": {
+    "base": "preview",
+    "before": "75e1c266a1fbf233880e128fa226ce6dd226ed210facb032514b313929b647fc",
+    "patch": "6035635d16c1b1099957c6fd1a8eb28a1301334943cf9b14c4499587a61cc135"
+  },
+  "kernels/ops/attention/step5/qknorm_rope.py": {
+    "base": "preview",
+    "before": "3dc9897fa8f206826d6d3698bedaeee0bc76922bd003fdf469f81da1a604e57b",
+    "patch": "46811209c181f6434d7652bb821803b3284ab02e4c2a86f2b75535c64b37c74c"
+  },
+  "kernels/ops/attention/step5/scoring.py": {
+    "base": "preview",
+    "before": "26e4fd635c92a3cea1bd2a44306ddac670d05b81525ed805280c1742cadbc98a",
+    "patch": "387ec2fb60d809b2e24e89e93fc60ddc62b9bc5197e3b7275b93f261486c053a"
+  },
+  "kernels/ops/attention/step5/scoring_triton.py": {
+    "base": "preview",
+    "before": "e8d87d2c8b8c268c035a0e130b598d0281eed18f9dc4d33da702b5e27c126a5b",
+    "patch": "e3f7ff2afc35eda311efe91e11f9c47c0d302a645bc53a6628fae735a0726663"
+  },
+  "kernels/ops/attention/step5/selection.py": {
+    "base": "preview",
+    "before": "b2628d80c8df341b8a64b08c7352617d682b9a07775657fce71e01c4b8c0bdb5",
+    "patch": "e38e2105c182a8e05b9aae6859fd9b0699c9f554f7bde0f0fc15075214a898e9"
+  },
+  "kernels/ops/attention/step5/selection_triton.py": {
+    "base": "preview",
+    "before": "4a2db59b125f6d8a6420f56f5167a98c16a5611008e291e323391ad5a9efa547",
+    "patch": "7fcbd2cb1ce3736cde899af31036ce9d0cb4517778583609d48313cdaad05144"
+  },
+  "kernels/ops/moe/step5_router_topk.py": {
+    "base": "preview",
+    "before": "f10821066f18901262f15868bc7c05e83dbcb3d1312fa4305237f35cd0458fe1",
+    "patch": "ab743f032e2e44bdaaad0011744c450f5b6148fe984d47a5d43d24b1d926e551"
+  },
+  "srt/arg_groups/boundary_reduction.py": {
+    "base": "upstream",
+    "before": "a846d1b1cf170bb3bec26135226825833bc1c54d911d370c7c6c18bd8a7502c4",
+    "patch": "0eb4c01ed958646bb32111f478b53518634f6cf210d6ae7f2b2b203673785e10"
+  },
+  "srt/arg_groups/kv_cache_hook.py": {
+    "base": "pd",
+    "before": "ff482c8d67d71eb54ac279cc08adb215d7ce5aff6600d5f63b11180501e508fc",
+    "patch": "5edeb039b666197c36fd9d8f09a018c0cdf2829d19f690f198770dec6f6bb424"
+  },
+  "srt/arg_groups/speculative_hook.py": {
+    "base": "pd",
+    "before": "7f200d5aa87678acff44e79845150a1ff4444152507dd8965c76323eef328667",
+    "patch": "0fe64884b3def77df2d246abc1a233125bb3f97993235dbdce9c2961b05f7d91"
+  },
+  "srt/arg_groups/validation_hook.py": {
+    "base": "upstream",
+    "before": "46fea30ac21d5807f61b70c9c240e87d68fc090adb468f15da0e743a234e76c7",
+    "patch": "52e4b6585f66c7e5a1bf24bed95d12f14e69131fec39851d0d499acbe6fb294b"
+  },
+  "srt/configs/model_config.py": {
+    "base": "pd",
+    "before": "48eb53c6ec1b0f3677f5f33c62f6fcf23f74f598229af58d51e5293c67a53b3b",
+    "patch": "a1d230706346af96ae2616f6666273f7d7552fdfca74d19fe71777036e0a220d"
+  },
+  "srt/configs/step5.py": {
+    "base": "preview",
+    "before": "c4eb3ede27004e89840f94347e1f4ea32d098cefb2be89989960badecf4b88fa",
+    "patch": "01c805f40ac96ee2676d677154372d8151caf2bafd14b32774a72610843e2ed6"
+  },
+  "srt/disaggregation/base/conn.py": {
+    "base": "upstream",
+    "before": "dc88ec03e01a400541317ff494cd6a3fe22b0cceead277a86aa40e09e27f2be0",
+    "patch": "d6fc928894b4df68aa9aa71a89ad3714ff63c8bab7724fb602223576c31a3fab"
+  },
+  "srt/disaggregation/common/conn.py": {
+    "base": "pd",
+    "before": "47781890ca451c3da531e95a9d878bf822887503ffb7b2f1b2a71c6cd02b8ccd",
+    "patch": "625c014861f87ef66ab6bad558e8d2299138395955d78219aeac5851c2202c26"
+  },
+  "srt/disaggregation/decode.py": {
+    "base": "pd",
+    "before": "6ccc230cc6e5ae7e0276e5fd33a26abb7c0f62f73e507eb1aa8a93b72b59c524",
+    "patch": "26f35f7f6d8308f16ad35d571c2279def37e20d110d032d69f033b8b739506ed"
+  },
+  "srt/disaggregation/mooncake/conn.py": {
+    "base": "pd",
+    "before": "34bb75bdda08886bc04bb7ce6abbc9bf41c0a51875fb9d0d3895b5c63b7fc2b3",
+    "patch": "8bf6816041a3bf435b4033338ab302d38c919ffb9b69054f949be2270c06dc53"
+  },
+  "srt/disaggregation/prefill.py": {
+    "base": "pd",
+    "before": "6f47b4887038c91ba45ce2d5c479cc6027bca5e3a32f87f83967321ecd59c370",
+    "patch": "42e5d6e23b651e43e3e233ff7b981f9920ce4df2a60898f56c67c22780a856ff"
+  },
+  "srt/entrypoints/http_server.py": {
+    "base": "upstream",
+    "before": "ebe14905325e1a2276d3c6b6a9a552fdc343c8a0c1f6beeb0877596c2b716516",
+    "patch": "8a30ca3e840d57362c9f4f28c39f8ac96d67e24329f4b3ac4bcde1486dd8780e"
+  },
+  "srt/entrypoints/openai/parallel_prompt_encode.py": {
+    "base": "pd",
+    "before": "5056eece488ceefa060689247e8de2ed729d51af59a117f096cb3ed867892648",
+    "patch": "600110f292d6cfb83da0522e83323bbd880ddd423552725a197beadbb38843c9"
+  },
+  "srt/entrypoints/openai/serving_chat.py": {
+    "base": "pd",
+    "before": "72f088bed40aa441ea714b46386a287fc48511913737de7be6dad98489a1e641",
+    "patch": "102fdb9b0a3d08cf502b0acf00206b5789660929ba61983f544583cfb59889d7"
+  },
+  "srt/environ.py": {
+    "base": "pd",
+    "before": "b6ee308b010f50e6c9f3663062b2becf5d57128d19fcfc29729ba678238d6eba",
+    "patch": "cf53189112db61656c5246218cfd5c7ae71564fd66f3455cf2693db6a8fc36c5"
+  },
+  "srt/hf_transformers/common.py": {
+    "base": "pd",
+    "before": "2a61011c7f1f3d89bc64628e69df9f17339dc73cdc7bd635c9e98cc2b4e563cd",
+    "patch": "6c1d1c65b510f1557fe93f20f88e18580e63737a0b0aa289dd099959b2bc5dfc"
+  },
+  "srt/hf_transformers/processor.py": {
+    "base": "upstream",
+    "before": "2ab0f3b7e2619f278dfdad9ec32650badb81802de0255ff9c346e01aba1920d7",
+    "patch": "bd06f2fbe0886d490d08df0a5d77909c862ec0eaf45f47cd505b6a8779c0c6a6"
+  },
+  "srt/layers/attention/attention_registry.py": {
+    "base": "upstream",
+    "before": "2db22e75d893f434a15bd3eadf04d74fbf5670da3e3fa2f74196c33ac892c91f",
+    "patch": "8d99fd6ef22855ce86dc616d8154f6bdcc8ddc0cf33cd518001d9d29cfabfa68"
+  },
+  "srt/layers/attention/flashattention_backend.py": {
+    "base": "upstream",
+    "before": "f62b3904ccf5cb140625706cb21b697172f792d5d3ebb24729a55295a4fee245",
+    "patch": "9d49d2d182c34b4eed85a251136af7e961cff25e536ff4c51b6decb4d0907fdf"
+  },
+  "srt/layers/attention/step5/compressor.py": {
+    "base": "preview",
+    "before": "741d69ed38f5219b02ce798dcd352ef2ee1272b0ff99def102322d55cd469bc1",
+    "patch": "824bb1db8753cdfb743ddc727599b468d308efe59dd257e763d644153a7fdf87"
+  },
+  "srt/layers/attention/step5/indexer.py": {
+    "base": "preview",
+    "before": "dad85cb2a5f8e8adf9786990d3d921eeb8d21d6eb19af9c4838d48c044ea9f6c",
+    "patch": "0ce23b50debbb039e0af3a586d61ff644f4b88f23ad8a56014ef2be5f88209cf"
+  },
+  "srt/layers/attention/step5/metadata.py": {
+    "base": "preview",
+    "before": "f18d08098fa5e186897a74524be2ed39c62175e317352f93ac2db3247c6484e5",
+    "patch": "62c7fab4d0e18b647fa53ad721790a189b75f1c4cbb66548bd80cdabca4b072d"
+  },
+  "srt/layers/attention/step5/region_selection.py": {
+    "base": "preview",
+    "before": "144ff34325d4827a2a11f15e283eeffdd41034f09ca1c92e7d9eb93ee79137e8",
+    "patch": "8c8443321cf6c3d6386b4aada36adf346dc1e7b8528dffe7fc04496a31a7749c"
+  },
+  "srt/layers/attention/step5_backend.py": {
+    "base": "preview",
+    "before": "b3fba04be547560c1c7a8ccbc43fb3e8fbcbd87e0cc5905fcbed1a56b845c868",
+    "patch": "8194a6c7ccff0f04568ed65ffd9bd0667112928d5157e409225c995ad04c96f8"
+  },
+  "srt/layers/cp/zigzag.py": {
+    "base": "upstream",
+    "before": "57d9ab9c98325f02805704f91f44b96649c1f3480b68e6027e610df02135c2c9",
+    "patch": "f67a3e4618cab24796845fc4b329b68b23224cb7f34029c7b9913611648ebcf5"
+  },
+  "srt/layers/layer_boundary/residual/access.py": {
+    "base": "upstream",
+    "before": "ab3f54c7da2da421172f5e04c077ffc2fbb460055f53dafb6ea16653a382e113",
+    "patch": "df8e618a42cc264ab887110fff91936f87d84415f84726a30492683a5acda88c"
+  },
+  "srt/layers/layer_boundary/residual/batch.py": {
+    "base": "upstream",
+    "before": "e59e317451f133f0d58bdf27781784db84a8847e89987f1f6654fe30f13f18ec",
+    "patch": "748f1ddec95f20bede6063abe1b1d8c7842df2956ecf6d1791c60a298d29e05e"
+  },
+  "srt/layers/layernorm.py": {
+    "base": "pd",
+    "before": "c72855f44c031a5ed3219ede530c35bf8dc8b8ec4729f66c2686058a961efa65",
+    "patch": "62b2bc12ba1bdc314fc668cef93ae74d96e8cc6c002d8ade4637f1c7643a64ad"
+  },
+  "srt/layers/logits_processor.py": {
+    "base": "upstream",
+    "before": "7dcfc452fe99f5750fc3117bb9a98b01c433282ddc768bd11d6140db15b1ae42",
+    "patch": "98ebc1f394dfb42ed5e20b698be0b9120f002774d33a92f4526a8df41baf6bc8"
+  },
+  "srt/layers/moe/fused_moe_triton/layer.py": {
+    "base": "upstream",
+    "before": "531cd6b51e8a2a5933755e85769f5a8eb16d354e5b82f30f1b2bf603ee48757e",
+    "patch": "921ac577311dc939f3d1255a1698af3ffabbecc203dc44c11f9ece6d31ad4711"
+  },
+  "srt/layers/moe/moe_runner/base.py": {
+    "base": "upstream",
+    "before": "8a187df3cc2d27e9e87852c5b1ba1c13e72e78127c29692dc80d05e248fd3011",
+    "patch": "bda08a5cf654c5eb1d2b8c04941ff9d15c9b36486427f818584702eada37b310"
+  },
+  "srt/layers/moe/moe_runner/flashinfer_cutlass.py": {
+    "base": "pd",
+    "before": "e7150fff0bd67c567a38ac7008946c36ac6581f9418f52879b5a781ce220b057",
+    "patch": "1bece184dcfccb3e7c87e7307ab7f43f419e456fa2f89cdd40d70f285250e491"
+  },
+  "srt/layers/moe/topk.py": {
+    "base": "upstream",
+    "before": "7768ba501c41a5d882ee4fb61b040af6dcefa2a6a700f5c658f0880b89a08ceb",
+    "patch": "08ae760c21c871a31c5824476d1ea034d3c85024545e1016985c2c028baffccf"
+  },
+  "srt/layers/quantization/modelopt_quant.py": {
+    "base": "upstream",
+    "before": "e4593c00621c9a12e2ae2e18e71420b8d6c8522887718676461b16f1b4eb89f5",
+    "patch": "cf27011bc696b68f9ea54daa5a749689dd1169ca63b1aff10aa832d88c813353"
+  },
+  "srt/layers/quantization/unquant.py": {
+    "base": "upstream",
+    "before": "9e8913168703e4f7d544b039169cdd453de78d79def1cc65badc241cb9c1fb0e",
+    "patch": "e740d950504ef1dc0032d695445c80f095fd7899ea1194a5336cf6ffb8786f82"
+  },
+  "srt/layers/rotary_embedding/factory.py": {
+    "base": "upstream",
+    "before": "eb7744ee2ac3773e6eab9e13c9a48109ef5096b6fd342fba1d3cc964e3c5bd56",
+    "patch": "2275273945f667967badb25766ccb2e1faa8f05351a9a178c55a3c6ec61fcbd3"
+  },
+  "srt/layers/step5_allreduce.py": {
+    "base": "preview",
+    "before": "af0d718cf7bc17a29b6af9c8439bdf77eeaed208a2bc3a31f550ba0c6204d33c",
+    "patch": "fae78e73fb85d0924cc5f09ab9fb5865ef284c009d3cc8e641190b20f0710bee"
+  },
+  "srt/managers/detokenizer_manager.py": {
+    "base": "upstream",
+    "before": "feb651a5ae6eaef0c5cbe018167cee0e545f139339b9316decfe9c6977e367b2",
+    "patch": "72bf4660583804ad3fb3a56e685ae3f8e2b63c7125468f0bb6b4c8b9925757e3"
+  },
+  "srt/managers/io_struct.py": {
+    "base": "upstream",
+    "before": "e27eb74c774df14a56ec9b75ed3d86f23a226f138031e0cd33c30a818419e4be",
+    "patch": "2c8acd549e6d0f119ca870d9f8476da72f89d6b2270b9ce4bdcddba7de90f677"
+  },
+  "srt/managers/schedule_batch.py": {
+    "base": "pd",
+    "before": "3e31f2e2d83eef547fd48920587a611af76c8aa9698502bd86f8ee93121c5ac9",
+    "patch": "ee523e9e427aace82fea65740e50b63c30964806aa68b978a55c576f6e90f65a"
+  },
+  "srt/managers/schedule_policy.py": {
+    "base": "pd",
+    "before": "57db258987194ad0974b71614fb00a6d814aaa521afb631c596b2f3079605cbd",
+    "patch": "5e31b3f81a21a00d1b60ee2dbaa5efd56c5aab2b6c78c20772eb8efca029ddac"
+  },
+  "srt/managers/scheduler.py": {
+    "base": "pd",
+    "before": "e6c69f0a1c896d892095b419b87118620292443ba49e42b22467dfde843724be",
+    "patch": "d5592d5b169dd74eaae656bfb4e8b173fe30fd54fe1401b8de13644cde71ce3f"
+  },
+  "srt/managers/scheduler_components/batch_result_processor.py": {
+    "base": "pd",
+    "before": "1a3f0f71ec4d9965b0a90e4da27688a0d2792756c79c660c40df8177c6a034db",
+    "patch": "9d4345405795937c88c6d005c4a4741ba51697d717e899db1641f7c593056f71"
+  },
+  "srt/managers/scheduler_components/metrics_reporter.py": {
+    "base": "upstream",
+    "before": "6df64280235c21d9f359a12ba902bae35c18446123fc47790d8f35dee39f9320",
+    "patch": "47e8e780854aa13851348af19221096af0051795ccc56f793ceb62077efd5e3b"
+  },
+  "srt/managers/scheduler_components/output_streamer.py": {
+    "base": "upstream",
+    "before": "e5b7b7b890006b00bc8790dd1bc26fd33145c2dde5cbfeacf884267bac5513d8",
+    "patch": "756c1374c471525c7764537e5d2d452006eb9796675f86b8fc1c4ca16582a84e"
+  },
+  "srt/managers/scheduler_pp_mixin.py": {
+    "base": "pd",
+    "before": "0176b7098e75c70d124a9b0d242b6c9f0623693ab9025960dcf290017fcd6038",
+    "patch": "e3a9abaf27e1d36b4281f673b1c73402e59e9b45391570716cdb7a3c7b4423d9"
+  },
+  "srt/managers/tokenizer_manager.py": {
+    "base": "pd",
+    "before": "9121e53dd03fceadc894de0eb785185d892bac664f19bb5f9662dd5728f6c475",
+    "patch": "404e15e586c25346b7bf3c71cb30271ae89a6173a1f5bb9f8057540f2fdfe70c"
+  },
+  "srt/managers/tp_worker.py": {
+    "base": "upstream",
+    "before": "973ffa5f5edd6acadde144c82a79708e172ee1da1ed18f156f57ae4545b5ec34",
+    "patch": "d9bd72ceaf35b3d47d2caaa15860f3027f570ee1550a79b537e58558301e14ee"
+  },
+  "srt/managers/utils.py": {
+    "base": "upstream",
+    "before": "dda5b2066fcb431ec44b6c0dd44e5cad90471aeea2c00c81eb3ec3aed10acc1d",
+    "patch": "b38bd8fe6354462055849d72c9b739115beed46a656c8614b5505951aa53e637"
+  },
+  "srt/mem_cache/allocation_sizing.py": {
+    "base": "upstream",
+    "before": "f04ac7c90953bed10cb5a2c0caca3a1c1925ae8d9222062c257bd7e22d6c4e8e",
+    "patch": "a522a165d9ef8158c39f7cf5099a40b5851e110e4feac15988dc4d63f59d12ae"
+  },
+  "srt/mem_cache/base_prefix_cache.py": {
+    "base": "upstream",
+    "before": "fc8c357c274e3efb5b0c3593763bc689f96ee83fe759cfc8921242d4737992dd",
+    "patch": "4645fe198efc6e1021a84cde15358ca9c8bce06b41f76e875e657b82245656e8"
+  },
+  "srt/mem_cache/common.py": {
+    "base": "upstream",
+    "before": "b9885d0060c2d24f4c5cf5b1ed8a6e8f322c7240a121b16bc457be7a2e811160",
+    "patch": "60f942d70174c1283bdaf3032f5ec18cbb673098f053435d9b3bdc622b89fbeb"
+  },
+  "srt/mem_cache/hicache_storage.py": {
+    "base": "upstream",
+    "before": "1ff7a761db98091f608e0b6f2a370212a501faef099918100ab439e149029898",
+    "patch": "bc93643d2d5c923fe4085a0590a7f31a08ee974b4e3824e9493680dd5aaa3e81"
+  },
+  "srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py": {
+    "base": "upstream",
+    "before": "37baf19149578fa9e79f209f3020d206515bbf9e3b2b028169035b670c1f1c54",
+    "patch": "76c364227ddccbcb80210ab778917070311c302da83eba6c76b010b060cc977b"
+  },
+  "srt/mem_cache/kv_cache_configurator.py": {
+    "base": "pd",
+    "before": "7fe531d0935bd8526c446db3988ef187aa1ec2e14fc9ce5a0da19d1fa61822a1",
+    "patch": "4143101a92f620654ee7eda2643a22638a0ec86773ebfd89374831ffb209398d"
+  },
+  "srt/mem_cache/step5_kv_pool.py": {
+    "base": "preview",
+    "before": "69c7191b8f11ad8a750ed03b777c08f9a11ed3c02ba512aa23cafff967fac407",
+    "patch": "c624564d8248ad01a8d152715118d41ea9184b870f65e6197e47896057bc240f"
+  },
+  "srt/mem_cache/unified_cache/components/swa.py": {
+    "base": "upstream",
+    "before": "4800aba7726ee9bdecf63d92331d47209439d2d3a8e7b4db4f870ab66a41aa48",
+    "patch": "8db7fa0ae80a73b021a95f1488bf844c0251b84089056f104eaddf3a274acba3"
+  },
+  "srt/mem_cache/unified_cache/unified_tree_core.py": {
+    "base": "upstream",
+    "before": "1437b33c53b6c1cb469209480c8d0980114833ef6918bddfc59ae94611714ad8",
+    "patch": "c32397a24a94845cb3928d559817051d242838aa3b573e0f928447a9e74a3ff5"
+  },
+  "srt/model_executor/model_runner.py": {
+    "base": "pd",
+    "before": "38d7f87e1c55780674838bb7f90954a1d3665dbb62076db6444b2aa6b97c71ab",
+    "patch": "bbe96b9c9b6628276d082eb858ccb525389f21f7e78b73cf1735c7a2c8dc2975"
+  },
+  "srt/model_executor/model_runner_components/layer_setup.py": {
+    "base": "upstream",
+    "before": "f2dddbc55f84fb91e7233db941ac242be6af214bbc259a973f03549c1343b3ae",
+    "patch": "9291ad8de89ec0b368148950ca1c610bddaa0dfec47e63f6d5b33ea4b13a44d8"
+  },
+  "srt/model_executor/pool_configurator.py": {
+    "base": "upstream",
+    "before": "bb15909b5eb60a3df8f653937efb82644cb76d8f28d99794a92e35b7f3206549",
+    "patch": "39c228b2790056040ba07236fde3990683f575f6b5d19e3da14a13dee7100015"
+  },
+  "srt/model_executor/runner/eager_runner.py": {
+    "base": "pd",
+    "before": "e8bb412d772a4ccc04377b122c7e26b8bb5d81ef1876727751a8888408010cc5",
+    "patch": "ae0cd3fec4b401a2004ad1896e2acea1ee5bece7ed440705e8283e0ed364ac27"
+  },
+  "srt/model_executor/step5_pool_configurator.py": {
+    "base": "preview",
+    "before": "41abfe663e46c8bb69a873d1f34eae942cb1d4120c7662ff097fbac3d8491af5",
+    "patch": "df6ea69b245106ca7c0a7e283e7fbad83db683c4fa883dc617c0a2397661ec76"
+  },
+  "srt/model_loader/loader.py": {
+    "base": "upstream",
+    "before": "63ce531b962a8738ac52acfb8ccc95436e27721e9f157671462cec389610b246",
+    "patch": "d69882cf26e141e074c6eb718e17e8c120c1e0f6ceaf67cd6e5b24eb1176a96f"
+  },
+  "srt/models/registry.py": {
+    "base": "upstream",
+    "before": "2394ed48eddaf315cfe8e9220969e8ebf796aebd5adb2b7394baa951f6f6e020",
+    "patch": "4e3c760f458dc4aff69f6561d2c68a748c566032f6c60c3c5e2806ab826c8fad"
+  },
+  "srt/models/step5.py": {
+    "base": "preview",
+    "before": "50ed4e576ece90e0d499af25711733e0749b0205be73b8087f12b21497494e7b",
+    "patch": "836d3efe3bd8bd7665aa65ea75d054397cdc0d3d16304c9d76b887c16f4243ff"
+  },
+  "srt/models/step5_mtp.py": {
+    "base": "preview",
+    "before": "49431101ec9a00f2228db4f1f8d2ffcc54d25e6eb66fbcf5a6a8a97162536df1",
+    "patch": "c3ae323d77d275c6aacba867ab67929771fb9f551871d114cccc121263253e61"
+  },
+  "srt/models/step5_vl.py": {
+    "base": "preview",
+    "before": "098d7cddb32933ceba01517a4ceb77dd7f13010c6112e6bac2819591bf317eb1",
+    "patch": "804cd80f818c0facce7ecda5aae9ccf8ca5c969e40d6daf774a74f91a860467a"
+  },
+  "srt/multimodal/processors/step3_vl.py": {
+    "base": "upstream",
+    "before": "7652669a2b32454c815ae5cc275cb579ba9f4129a761f4490abfcdb19d9cc8fc",
+    "patch": "47bbdb7568ff0da54c820e99aa64e6a013ecef396ba289f45c1f648b7cffcc59"
+  },
+  "srt/parser/reasoning_parser.py": {
+    "base": "upstream",
+    "before": "e9ddc69b0154e15d3bb377f711bdaf53bebb11c1e950a565d5e5843563458a62",
+    "patch": "1183cfb997a609bd1188f94a242ec5ed9558975ac21d60e0a43eb178cbc81831"
+  },
+  "srt/parser/reasoning_parser_names.py": {
+    "base": "upstream",
+    "before": "51dfcb6cd04ede44e844fb57420c1ce73c6d50aa8a5a6e791c9500f8cfd3659f",
+    "patch": "ed50866def0bc2aa483339ae29abb9e8092583f418089014f4d6da50bb2a980e"
+  },
+  "srt/speculative/eagle_utils.py": {
+    "base": "upstream",
+    "before": "6e8e6f103e36aeddddf3af972be2713ecb6fd65147e198b6b91c3a1bd5be7003",
+    "patch": "e8fd0eb951a9439723842567f8e4f31c2e0f992279e7fab895fdffc64070ae2c"
+  },
+  "srt/speculative/multi_layer_eagle_draft_extend_cuda_graph_runner.py": {
+    "base": "upstream",
+    "before": "d77ced72fa4a56965bea0a975ed82377bad33633901924ec84a3dc7fef8d5842",
+    "patch": "79ce82501066ab935773e6274de47a979947f1adfb293efec18dc87c7c53a381"
+  },
+  "srt/speculative/multi_layer_eagle_worker_v2.py": {
+    "base": "upstream",
+    "before": "2f6404ddaf18992e7a4602d91c1d3c0dcd8ca421093f00270728a381e292bf2a",
+    "patch": "9eb85dbebc2b7b99d72912ebb78e00250d4793540b4f75b3f490ca5f1ddfb7c7"
+  },
+  "srt/speculative/spec_decoding_metrics.py": {
+    "base": "upstream",
+    "before": "693489e43f995486ca92b00426bdfcb10753b95f0a296ca0dd5e2ac578073fab",
+    "patch": "3f1bc6704432c561835e50bf8e3e836f44814f340c76058e9f6767cba1302542"
+  }
+}

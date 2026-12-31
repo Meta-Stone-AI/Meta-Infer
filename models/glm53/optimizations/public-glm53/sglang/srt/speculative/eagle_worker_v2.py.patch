@@ -1,0 +1,23 @@
+--- a/sglang/srt/speculative/eagle_worker_v2.py
++++ b/sglang/srt/speculative/eagle_worker_v2.py
+@@ -593,10 +593,17 @@
+ 
+             graph_supported_backend_types.append(FlashAttentionBackend)
+             # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
+-            # FlashMLA at import time.
+-            from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
++            # FlashMLA at import time. Guarded: images without the flash_mla
++            # wheel would crash here before the isinstance check below, which
++            # can never match an absent backend anyway.
++            try:
++                from sglang.srt.layers.attention.flashmla_backend import (
++                    FlashMLABackend,
++                )
+ 
+-            graph_supported_backend_types.append(FlashMLABackend)
++                graph_supported_backend_types.append(FlashMLABackend)
++            except ImportError:
++                pass
+ 
+         graph_supported_backend = isinstance(
+             self.draft_extend_attn_backend,

@@ -1,0 +1,62 @@
+--- a/srt/mem_cache/radix_cache.py
++++ b/srt/mem_cache/radix_cache.py
+@@ -57,6 +57,8 @@
+     from sglang.srt.managers.schedule_batch import Req
+ 
+ 
++from sglang.srt import dsv41_radix as _fast_radix
++
+ class RadixKey:
+     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
+ 
+@@ -191,25 +193,31 @@
+         assert type(t0) is type(t1), (type(t0), type(t1))
+         n = min(self._raw_len(), other._raw_len() - offset)
+ 
+-        # Exponential search for the first diverging token: gallop in doubling
+-        # windows (one C-level slice compare each), then binary-search the window
+-        # holding the divergence -- no per-token Python loop on long shared prefixes.
+-        matched_tokens = n
+-        lo = 0
+-        step = 1
+-        while lo < n:
+-            hi = lo + step if lo + step < n else n
+-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+-                while hi - lo > 1:
+-                    mid = (lo + hi) // 2
+-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+-                        lo = mid
+-                    else:
+-                        hi = mid
+-                matched_tokens = lo
+-                break
+-            lo = hi
+-            step *= 2
++        direct = _fast_radix.common(t0,t1,offset,n)
++        if direct is not None and _fast_radix.mode()!=3:
++            matched_tokens = direct
++        else:
++            # Exponential search for the first diverging token: gallop in doubling
++            # windows (one C-level slice compare each), then binary-search the window
++            # holding the divergence -- no per-token Python loop on long shared prefixes.
++            matched_tokens = n
++            lo = 0
++            step = 1
++            while lo < n:
++                hi = lo + step if lo + step < n else n
++                if t0[lo:hi] != t1[offset + lo : offset + hi]:
++                    while hi - lo > 1:
++                        mid = (lo + hi) // 2
++                        if t0[lo:mid] == t1[offset + lo : offset + mid]:
++                            lo = mid
++                        else:
++                            hi = mid
++                    matched_tokens = lo
++                    break
++                lo = hi
++                step *= 2
++            if direct is not None:
++                assert matched_tokens == direct, (matched_tokens, direct, n, offset)
+ 
+         if self.is_bigram:
+             matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))

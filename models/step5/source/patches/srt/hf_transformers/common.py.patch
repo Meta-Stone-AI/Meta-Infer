@@ -1,0 +1,14 @@
+--- a/srt/hf_transformers/common.py
++++ b/srt/hf_transformers/common.py
+@@ -452,6 +452,11 @@
+ #
+ # `_LazyAutoMapping` keys on the config class `__name__`, so a differently-named
+ # shadow drops out of PROCESSOR/TOKENIZER/MODEL_MAPPING.
++if os.getenv("METAINFER_MODEL") == "step5":
++    from sglang.srt.configs.step5 import Step5Config, Step5MTPConfig, Step5VLConfig
++    for _step_cls in (Step5Config, Step5MTPConfig, Step5VLConfig):
++        _CONFIG_REGISTRY[_step_cls.model_type] = _step_cls
++
+ for name, cls in _CONFIG_REGISTRY.items():
+     try:
+         AutoConfig.register(name, cls)

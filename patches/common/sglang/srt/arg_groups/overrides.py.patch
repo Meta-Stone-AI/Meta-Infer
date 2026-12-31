@@ -1,0 +1,1013 @@
+--- a/srt/arg_groups/overrides.py
++++ b/srt/arg_groups/overrides.py
+@@ -20,9 +20,12 @@
+ """
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import json
+ import logging
++if _mi_hy4:
++    import os
+ import math
+ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+ 
+@@ -502,83 +505,175 @@
+     return declared
+ 
+ 
+-@register_post_process
+-def _dsa_kv_cache_dtype_default(view: Any) -> dict:
+-    """Default DSA KV-cache dtype before resolving split attention backends."""
+-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
++if _mi_hy4:
++    @register_post_process
++    def _dsa_kv_cache_dtype_default(view: Any) -> dict:
++        """Default DSA KV-cache dtype before resolving split attention backends."""
++        from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+-    hf_config = model_config_of(view).hf_config
+-    kimi_k31 = is_kimi_k31(hf_config)
+-    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
+-        return {}
+-    if not is_deepseek_dsa(hf_config):
+-        return {}
+-    if get_platform().is_npu:
+-        return {}
+-    if get_platform().is_xpu:
+-        if view.kv_cache_dtype == "auto":
+-            logger.warning(
+-                "Setting KV cache dtype to bfloat16 for DeepSeek DSA on XPU."
+-            )
+-            return {"kv_cache_dtype": "bfloat16"}
+-        return {}
+-
+-    if kimi_k31:
+-        return _kimi_k31_kv_cache_dtype(view)
++        hf_config = model_config_of(view).hf_config
++        kimi_k31 = is_kimi_k31(hf_config)
++        if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
++            return {}
++        if not is_deepseek_dsa(hf_config):
++            return {}
++        if get_platform().is_npu:
++            return {}
++        if get_platform().is_xpu:
++            if view.kv_cache_dtype == "auto":
++                logger.warning(
++                    "Setting KV cache dtype to bfloat16 for DeepSeek DSA on XPU."
++                )
++                return {"kv_cache_dtype": "bfloat16"}
++            return {}
+ 
+-    import torch
++        if kimi_k31:
++            return _kimi_k31_kv_cache_dtype(view)
++
++        import torch
++
++        major, _ = torch.cuda.get_device_capability()
++
++        # If user specified a backend but didn't explicitly set kv_cache_dtype,
++        # suggest them to be explicit about kv_cache_dtype to avoid surprises
++        if (
++            view.dsa_prefill_backend is not None or view.dsa_decode_backend is not None
++        ) and view.kv_cache_dtype == "auto":
++            logger.warning(
++                "When specifying --dsa-prefill-backend or --dsa-decode-backend, "
++                "you should also explicitly set --kv-cache-dtype (e.g., 'fp8_e4m3' or 'bfloat16'). "
++                "DeepSeek V3.2 defaults to FP8 KV cache which may not be compatible with all backends."
++            )
++
++        kv_cache_dtype = view.kv_cache_dtype
++        has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
++        if has_attention_sinks and kv_cache_dtype not in (
++            "auto",
++            "bf16",
++            "bfloat16",
++            "fp8_e4m3",
++        ):
++            raise ValueError(
++                "Learnable DSA attention sinks require a bfloat16 or fp8_e4m3 KV cache; "
++                f"got kv_cache_dtype={kv_cache_dtype}."
++            )
++        if kv_cache_dtype == "auto":
++            # gfx950 reports capability 9.x, but its triton/tilelang DSA kernels
++            # take fp8 KV and the gfx950-tuned sparse-MLA path requires it. The raw
++            # fp8 MLA layout is only read back on the aiter path (forward_mha.py).
++            hip_gfx95_fp8 = (
++                get_platform().is_hip
++                and is_gfx95_supported()
++                and envs.SGLANG_USE_AITER.get()
++                and view.dsa_prefill_backend in (None, "triton", "tilelang")
++                and view.dsa_decode_backend in (None, "triton", "tilelang")
++            )
++            kv_cache_dtype = (
++                "fp8_e4m3"
++                if (major >= 10 or hip_gfx95_fp8) and not has_attention_sinks
++                else "bfloat16"
++            )
++            logger.warning(
++                f"Setting KV cache dtype to {kv_cache_dtype} for DeepSeek DSA "
++                f"(device capability major {major})."
++            )
++        if kv_cache_dtype == "bf16":
++            kv_cache_dtype = "bfloat16"
++        assert kv_cache_dtype in [
++            "bfloat16",
++            "fp8_e4m3",
++        ], "DeepSeek DSA only supports bf16/bfloat16 or fp8_e4m3 kv_cache_dtype"
++        if kv_cache_dtype != view.kv_cache_dtype:
++            return {"kv_cache_dtype": kv_cache_dtype}
++        return {}
++else:
++    @register_post_process
++    def _dsa_kv_cache_dtype_default(view: Any) -> dict:
++        """Default DSA KV-cache dtype before resolving split attention backends."""
++        from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+-    major, _ = torch.cuda.get_device_capability()
++        hf_config = model_config_of(view).hf_config
++        kimi_k31 = is_kimi_k31(hf_config)
++        if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
++            return {}
++        if not is_deepseek_dsa(hf_config):
++            return {}
++        if get_platform().is_npu:
++            return {}
++        if get_platform().is_xpu:
++            if view.kv_cache_dtype == "auto":
++                logger.warning(
++                    "Setting KV cache dtype to bfloat16 for DeepSeek DSA on XPU."
++                )
++                return {"kv_cache_dtype": "bfloat16"}
++            return {}
++
++        if kimi_k31:
++            return _kimi_k31_kv_cache_dtype(view)
+ 
+-    # If user specified a backend but didn't explicitly set kv_cache_dtype,
+-    # suggest them to be explicit about kv_cache_dtype to avoid surprises
+-    if (
+-        view.dsa_prefill_backend is not None or view.dsa_decode_backend is not None
+-    ) and view.kv_cache_dtype == "auto":
+-        logger.warning(
+-            "When specifying --dsa-prefill-backend or --dsa-decode-backend, "
+-            "you should also explicitly set --kv-cache-dtype (e.g., 'fp8_e4m3' or 'bfloat16'). "
+-            "DeepSeek V3.2 defaults to FP8 KV cache which may not be compatible with all backends."
+-        )
++        import torch
+ 
+-    kv_cache_dtype = view.kv_cache_dtype
+-    has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
+-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+-        raise ValueError(
+-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
+-            f"got kv_cache_dtype={kv_cache_dtype}."
+-        )
+-    if kv_cache_dtype == "auto":
+-        # gfx950 reports capability 9.x, but its triton/tilelang DSA kernels
+-        # take fp8 KV and the gfx950-tuned sparse-MLA path requires it. The raw
+-        # fp8 MLA layout is only read back on the aiter path (forward_mha.py).
+-        hip_gfx95_fp8 = (
+-            get_platform().is_hip
+-            and is_gfx95_supported()
+-            and envs.SGLANG_USE_AITER.get()
+-            and view.dsa_prefill_backend in (None, "triton", "tilelang")
+-            and view.dsa_decode_backend in (None, "triton", "tilelang")
+-        )
+-        kv_cache_dtype = (
+-            "fp8_e4m3"
+-            if (major >= 10 or hip_gfx95_fp8) and not has_attention_sinks
+-            else "bfloat16"
+-        )
+-        logger.warning(
+-            f"Setting KV cache dtype to {kv_cache_dtype} for DeepSeek DSA "
+-            f"(device capability major {major})."
+-        )
+-    if kv_cache_dtype == "bf16":
+-        kv_cache_dtype = "bfloat16"
+-    assert kv_cache_dtype in [
+-        "bfloat16",
+-        "fp8_e4m3",
+-    ], "DeepSeek DSA only supports bf16/bfloat16 or fp8_e4m3 kv_cache_dtype"
+-    if kv_cache_dtype != view.kv_cache_dtype:
+-        return {"kv_cache_dtype": kv_cache_dtype}
+-    return {}
++        major, _ = torch.cuda.get_device_capability()
+ 
++        # If user specified a backend but didn't explicitly set kv_cache_dtype,
++        # suggest them to be explicit about kv_cache_dtype to avoid surprises
++        if (
++            view.dsa_prefill_backend is not None or view.dsa_decode_backend is not None
++        ) and view.kv_cache_dtype == "auto":
++            logger.warning(
++                "When specifying --dsa-prefill-backend or --dsa-decode-backend, "
++                "you should also explicitly set --kv-cache-dtype (e.g., 'fp8_e4m3' or 'bfloat16'). "
++                "DeepSeek V3.2 defaults to FP8 KV cache which may not be compatible with all backends."
++            )
+ 
++        kv_cache_dtype = view.kv_cache_dtype
++        has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
++        if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
++            raise ValueError(
++                "Learnable DSA attention sinks require a bfloat16 KV cache; "
++                f"got kv_cache_dtype={kv_cache_dtype}."
++            )
++        if kv_cache_dtype == "auto":
++            # gfx950 reports capability 9.x, but its triton/tilelang DSA kernels
++            # take fp8 KV and the gfx950-tuned sparse-MLA path requires it. The raw
++            # fp8 MLA layout is only read back on the aiter path (forward_mha.py).
++            hip_gfx95_fp8 = (
++                get_platform().is_hip
++                and is_gfx95_supported()
++                and envs.SGLANG_USE_AITER.get()
++                and view.dsa_prefill_backend in (None, "triton", "tilelang")
++                and view.dsa_decode_backend in (None, "triton", "tilelang")
++            )
++            kv_cache_dtype = (
++                "fp8_e4m3"
++                if (major >= 10 or hip_gfx95_fp8) and not has_attention_sinks
++                else "bfloat16"
++            )
++            logger.warning(
++                f"Setting KV cache dtype to {kv_cache_dtype} for DeepSeek DSA "
++                f"(device capability major {major})."
++            )
++        if kv_cache_dtype == "nvfp4" and hf_config.model_type == "glm_moe_dsa":
++            if (
++                major != 12 or not get_platform().is_cuda
++                or getattr(hf_config, "kv_lora_rank", None) != 512
++                or getattr(hf_config, "qk_rope_head_dim", None) != 64
++                or getattr(hf_config, "index_topk", None) != 2048
++                or view.enable_hisparse or view.enable_unified_memory
++            ):
++                raise ValueError("GLM DSA packed NVFP4 requires SM120/121 and 512+64 sparse MLA")
++            return {}
++        if kv_cache_dtype == "bf16":
++            kv_cache_dtype = "bfloat16"
++        assert kv_cache_dtype in [
++            "bfloat16",
++            "fp8_e4m3",
++        ], "DeepSeek DSA only supports bf16/bfloat16 or fp8_e4m3 kv_cache_dtype"
++        if kv_cache_dtype != view.kv_cache_dtype:
++            return {"kv_cache_dtype": kv_cache_dtype}
++        return {}
++
++
+ def _check_dsa_backend_constraints(
+     kv_cache_dtype: str,
+     prefill_backend: Optional[str],
+@@ -644,102 +739,561 @@
+     )
+ 
+ 
+-@register_post_process
+-def _dsa_split_backend_resolution(view: Any) -> dict:
+-    """Resolve DSA split backends from KV-cache dtype and device capability.
++# FlashInfer v0.7.0.post1-v0.7.4 TllmGenFmhaRunner (fmhaRunner.cuh) accepts only these SMs;
++# SM12x has a separate sparse MLA backend that the DSA trtllm path does not request.
++if _mi_hy4:
++    _TRTLLM_GEN_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
+ 
+-    HiSparse settings take precedence when enabled.
+-    """
+-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+-    hf_config = model_config_of(view).hf_config
+-    kimi_k31 = is_kimi_k31(hf_config)
+-    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
+-        return {}
+-    if not is_deepseek_dsa(hf_config):
+-        return {}
+-    if get_platform().is_npu:
+-        return {}
+-    if get_platform().is_xpu:
++    def _reject_unsupported_sink_fp8_kv(
++        view: Any, *, model_arch: str, capability: tuple[int, int]
++    ) -> None:
++        unsupported = []
++        if capability not in _TRTLLM_GEN_CAPABILITIES:
++            unsupported.append("SM{}{}".format(*capability))
++        if (getattr(view, "dcp_size", 1) or 1) > 1:
++            unsupported.append(f"dcp_size={view.dcp_size!r}")
++        if view.enable_prefill_cp:
++            unsupported.append("--enable-prefill-cp")
++        if unsupported:
++            raise ValueError(
++                f"--kv-cache-dtype fp8_e4m3 for {model_arch} with learnable attention "
++                "sinks is supported only on SM100, SM103 and SM107, where the TRT-LLM-gen "
++                "sparse MLA kernel reads the FP8 cache, and without decode or prefill "
++                "context parallelism. Got " + ", ".join(unsupported) + "."
++            )
++
++
++    def _learnable_sink_dsa_backends(
++        view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
++    ) -> dict:
++        fp8_kv = kv_cache_dtype == "fp8_e4m3"
++        if fp8_kv:
++            _reject_unsupported_sink_fp8_kv(
++                view, model_arch=model_arch, capability=capability
++            )
++        dcp = (getattr(view, "dcp_size", 1) or 1) > 1
++        # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
++        # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
++        trtllm_only = dcp or fp8_kv
++        backend = "trtllm" if trtllm_only else "flashmla_sparse"
++        allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
++        if dcp:
++            condition = " under --dcp-size > 1"
++        elif fp8_kv:
++            condition = " with --kv-cache-dtype fp8_e4m3"
++        else:
++            condition = ""
++        for field in ("dsa_prefill_backend", "dsa_decode_backend"):
++            value = getattr(view, field)
++            if value is not None and value not in allowed:
++                option = "--" + field.replace("_", "-")
++                raise ValueError(
++                    f"{model_arch} uses learnable attention sinks and requires "
++                    f"{option} in {allowed!r}{condition}; got {value!r}"
++                )
+         declared: Dict[str, Any] = {}
+         if view.dsa_prefill_backend is None:
+-            declared["dsa_prefill_backend"] = "intel_xpu"
++            declared["dsa_prefill_backend"] = backend
+         if view.dsa_decode_backend is None:
+-            declared["dsa_decode_backend"] = "intel_xpu"
++            declared["dsa_decode_backend"] = backend
++        prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++        decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++        if "trtllm" in (prefill, decode) and capability not in _TRTLLM_GEN_CAPABILITIES:
++            remedy = (
++                "drop --dcp-size, since no other sink backend returns the LSE the DCP "
++                "merge needs"
++                if dcp
++                else "use the default flashmla_sparse DSA backends"
++            )
++            raise ValueError(
++                f"{model_arch} uses learnable attention sinks and resolved DSA backends "
++                f"prefill={prefill}, decode={decode}{condition}, but the TRT-LLM-gen "
++                "sparse MLA kernel runs only on SM100, SM103 and SM107. "
++                f"Got SM{capability[0]}{capability[1]}; {remedy}."
++            )
+         logger.warning(
+-            "Set DSA backends for XPU: prefill=%s, decode=%s, topk=%s.",
+-            declared.get("dsa_prefill_backend", view.dsa_prefill_backend),
+-            declared.get("dsa_decode_backend", view.dsa_decode_backend),
+-            declared.get("dsa_topk_backend", view.dsa_topk_backend),
++            "Set DSA backends for learnable attention sinks: "
++            f"prefill={prefill}, decode={decode}."
+         )
+         return declared
+ 
+-    import torch
+ 
+-    major, _ = torch.cuda.get_device_capability()
+-    if kimi_k31:
+-        return _kimi_k31_dsa_backends(view)
++    if _mi_prefill:
++        @register_post_process
++        def _dsa_split_backend_resolution(view: Any) -> dict:
++            """Resolve DSA split backends from KV-cache dtype and device capability.
+ 
+-    kv_cache_dtype = view.kv_cache_dtype
+-    user_set_prefill = view.dsa_prefill_backend is not None
+-    user_set_decode = view.dsa_decode_backend is not None
+-    declared: Dict[str, Any] = {}
+-    model_arch = hf_config.architectures[0]
+-    is_glm_sm12_fp8 = (
+-        model_arch == "GlmMoeDsaForCausalLM"
+-        and major == 12
+-        and kv_cache_dtype == "fp8_e4m3"
+-        and not get_platform().is_hip
+-    )
++    HiSparse settings take precedence when enabled.
++    """
++            from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+-    if getattr(hf_config, "learnable_sink", False):
+-        backend = "flashmla_sparse"
+-        declared = _pin_dsa_backends(
+-            view,
+-            backend,
+-            lambda option, value: (
+-                f"{model_arch} uses learnable attention sinks and requires "
+-                f"{option} {backend!r}; got {value!r}"
+-            ),
+-        )
+-        logger.warning(
+-            "Set DSA backends for learnable attention sinks: "
+-            f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
+-            f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
+-        )
+-        return declared
++            hf_config = model_config_of(view).hf_config
++            kimi_k31 = is_kimi_k31(hf_config)
++            if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
++                return {}
++            if not is_deepseek_dsa(hf_config):
++                return {}
++            if get_platform().is_npu:
++                return {}
++            if get_platform().is_xpu:
++                declared: Dict[str, Any] = {}
++                if view.dsa_prefill_backend is None:
++                    declared["dsa_prefill_backend"] = "intel_xpu"
++                if view.dsa_decode_backend is None:
++                    declared["dsa_decode_backend"] = "intel_xpu"
++                logger.warning(
++                    "Set DSA backends for XPU: prefill=%s, decode=%s, topk=%s.",
++                    declared.get("dsa_prefill_backend", view.dsa_prefill_backend),
++                    declared.get("dsa_decode_backend", view.dsa_decode_backend),
++                    declared.get("dsa_topk_backend", view.dsa_topk_backend),
++                )
++                return declared
+ 
+-    if is_glm_sm12_fp8:
+-        backend = "flashinfer_sparse_mla"
+-        if not user_set_prefill:
+-            declared["dsa_prefill_backend"] = backend
+-        if not user_set_decode:
+-            declared["dsa_decode_backend"] = backend
+-        logger.warning(
+-            "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
+-            f"prefill={backend}, decode={backend}."
+-        )
+-        return declared
++            import torch
+ 
+-    if view.enable_hisparse:
+-        from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
++            major, minor = torch.cuda.get_device_capability()
++            if kimi_k31:
++                return _kimi_k31_dsa_backends(view)
+ 
+-        backend = _hisparse_default_backend(kv_cache_dtype)
+-        if not user_set_prefill:
+-            declared["dsa_prefill_backend"] = backend
+-        if not user_set_decode:
+-            declared["dsa_decode_backend"] = backend
++            kv_cache_dtype = view.kv_cache_dtype
++            user_set_prefill = view.dsa_prefill_backend is not None
++            user_set_decode = view.dsa_decode_backend is not None
++            declared: Dict[str, Any] = {}
++            model_arch = hf_config.architectures[0]
++            is_glm_sm12_fp8 = (
++                model_arch == "GlmMoeDsaForCausalLM"
++                and major == 12
++                and kv_cache_dtype == "fp8_e4m3"
++                and not get_platform().is_hip
++            )
++
++            if getattr(hf_config, "learnable_sink", False):
++                if (
++                    model_arch == "HYV4VLForConditionalGeneration"
++                    and (major, minor) == (12, 0)
++                    and kv_cache_dtype == "fp8_e4m3"
++                    and hf_config.kv_lora_rank == 512
++                    and hf_config.qk_rope_head_dim == 64
++                    and view.dsa_prefill_backend == view.dsa_decode_backend == "triton"
++                    and (
++                        (not view.enable_prefill_cp and view.attn_cp_size == 1)
++                        or (
++                            os.getenv("METAINFER_HY4_ENABLE_REPLICATED_PD_CP") == "1"
++                            and view.enable_prefill_cp
++                            and view.attn_cp_size == 4
++                            and view.cp_strategy == "interleave"
++                            and view.dcp_size == 1
++                        )
++                    )
++                    and not view.enable_hisparse
++                    and view.speculative_algorithm is None
++                ):
++                    # The SM120 Triton path reads scaled FP8 rows and folds the sink
++                    # into the per-head softmax denominator in both forward modes.
++                    return {}
++                return _learnable_sink_dsa_backends(
++                    view,
++                    model_arch=model_arch,
++                    kv_cache_dtype=kv_cache_dtype,
++                    capability=(major, minor),
++                )
++
++            if is_glm_sm12_fp8:
++                backend = "flashinfer_sparse_mla"
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = backend
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = backend
++                logger.warning(
++                    "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
++                    f"prefill={backend}, decode={backend}."
++                )
++                return declared
++
++            if view.enable_hisparse:
++                from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
++
++                backend = _hisparse_default_backend(kv_cache_dtype)
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = backend
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = backend
++                prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++                decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++                if (
++                    not get_platform().is_hip
++                    and kv_cache_dtype == "fp8_e4m3"
++                    and "tilelang" in (prefill, decode)
++                ):
++                    raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
++                # The hisparse allow-list in hisparse_hook is platform- but not
++                # dtype-aware, so an explicitly requested backend still has to clear the
++                # shared backend/kv-cache-dtype rules before this arm returns early.
++                _check_dsa_backend_constraints(
++                    kv_cache_dtype,
++                    prefill,
++                    decode,
++                    hip=get_platform().is_hip,
++                    dcp_size=getattr(view, "dcp_size", 1) or 1,
++                )
++                logger.warning(
++                    f"HiSparse enabled ({kv_cache_dtype}): using DSA backends "
++                    f"prefill={prefill}, decode={decode}."
++                )
++                return declared
++
++            if get_platform().is_hip:
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = "triton"
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = "triton"
++            elif kv_cache_dtype == "fp8_e4m3":
++                # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
++                default = "trtllm" if major >= 10 else "flashmla_kv"
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = default
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = default
++            else:
++                # Set prefill/decode backends based on hardware architecture.
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = "flashmla_sparse"
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = "trtllm" if major >= 10 else "fa3"
++
++            prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++            decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++            _check_dsa_backend_constraints(
++                kv_cache_dtype,
++                prefill,
++                decode,
++                hip=get_platform().is_hip,
++                dcp_size=getattr(view, "dcp_size", 1) or 1,
++            )
++            logger.warning(
++                f"Set DSA backends for {kv_cache_dtype} KV Cache: "
++                f"prefill={prefill}, decode={decode}."
++            )
++            return declared
++    else:
++        @register_post_process
++        def _dsa_split_backend_resolution(view: Any) -> dict:
++            """Resolve DSA split backends from KV-cache dtype and device capability.
++
++    HiSparse settings take precedence when enabled.
++    """
++            from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
++
++            hf_config = model_config_of(view).hf_config
++            kimi_k31 = is_kimi_k31(hf_config)
++            if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
++                return {}
++            if not is_deepseek_dsa(hf_config):
++                return {}
++            if get_platform().is_npu:
++                return {}
++            if get_platform().is_xpu:
++                declared: Dict[str, Any] = {}
++                if view.dsa_prefill_backend is None:
++                    declared["dsa_prefill_backend"] = "intel_xpu"
++                if view.dsa_decode_backend is None:
++                    declared["dsa_decode_backend"] = "intel_xpu"
++                logger.warning(
++                    "Set DSA backends for XPU: prefill=%s, decode=%s, topk=%s.",
++                    declared.get("dsa_prefill_backend", view.dsa_prefill_backend),
++                    declared.get("dsa_decode_backend", view.dsa_decode_backend),
++                    declared.get("dsa_topk_backend", view.dsa_topk_backend),
++                )
++                return declared
++
++            import torch
++
++            major, minor = torch.cuda.get_device_capability()
++            if kimi_k31:
++                return _kimi_k31_dsa_backends(view)
++
++            kv_cache_dtype = view.kv_cache_dtype
++            user_set_prefill = view.dsa_prefill_backend is not None
++            user_set_decode = view.dsa_decode_backend is not None
++            declared: Dict[str, Any] = {}
++            model_arch = hf_config.architectures[0]
++            is_glm_sm12_fp8 = (
++                model_arch == "GlmMoeDsaForCausalLM"
++                and major == 12
++                and kv_cache_dtype == "fp8_e4m3"
++                and not get_platform().is_hip
++            )
++
++            if getattr(hf_config, "learnable_sink", False):
++                if (
++                    os.getenv("METAINFER_HY4_ENABLE_DFLY_TRITON") == "1"
++                    and model_arch == "HYV4VLForConditionalGeneration"
++                    and (major, minor) == (12, 0)
++                    and (kv_cache_dtype == "bfloat16" or (
++                        os.getenv("METAINFER_HY4_ENABLE_DFLY_FP8") == "1" and kv_cache_dtype == "fp8_e4m3"
++                    ))
++                    and hf_config.kv_lora_rank == 512 and hf_config.qk_rope_head_dim == 64
++                    and (view.disaggregation_mode == "null" or (
++                        os.getenv("METAINFER_HY4_ENABLE_DFLY_PD") == "1"
++                        and view.disaggregation_mode == "decode" and view.dcp_size == 4
++                        and view.disaggregation_transfer_backend == "mooncake"
++                    ))
++                    and view.attn_cp_size == 1
++                    and (view.dcp_size == 1 or (os.getenv("METAINFER_HY4_ENABLE_DFLY_DCP4") == "1"
++                         and view.dcp_size == 4 and view.tp_size == 8 and kv_cache_dtype == "fp8_e4m3"))
++                    and not view.enable_prefill_cp and not view.enable_hisparse
++                    and view.speculative_algorithm in (None, "DFLY")
++                    and view.dsa_prefill_backend == view.dsa_decode_backend == "triton"
++                ):
++                    return {}
++                if (
++                    model_arch == "HYV4VLForConditionalGeneration"
++                    and (major, minor) == (12, 0)
++                    and kv_cache_dtype == "fp8_e4m3"
++                    and hf_config.kv_lora_rank == 512
++                    and hf_config.qk_rope_head_dim == 64
++                    and view.dsa_prefill_backend == view.dsa_decode_backend == "triton"
++                    and (
++                        (not view.enable_prefill_cp and view.attn_cp_size == 1)
++                        or (
++                            os.getenv("METAINFER_HY4_ENABLE_REPLICATED_PD_CP") == "1"
++                            and view.enable_prefill_cp
++                            and view.attn_cp_size == 4
++                            and view.cp_strategy == "interleave"
++                            and view.dcp_size == 1
++                        )
++                    )
++                    and not view.enable_hisparse
++                    and view.speculative_algorithm is None
++                ):
++                    # The SM120 Triton path reads scaled FP8 rows and folds the sink
++                    # into the per-head softmax denominator in both forward modes.
++                    return {}
++                return _learnable_sink_dsa_backends(
++                    view,
++                    model_arch=model_arch,
++                    kv_cache_dtype=kv_cache_dtype,
++                    capability=(major, minor),
++                )
++
++            if is_glm_sm12_fp8:
++                backend = "flashinfer_sparse_mla"
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = backend
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = backend
++                logger.warning(
++                    "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
++                    f"prefill={backend}, decode={backend}."
++                )
++                return declared
++
++            if view.enable_hisparse:
++                from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
++
++                backend = _hisparse_default_backend(kv_cache_dtype)
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = backend
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = backend
++                prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++                decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++                if (
++                    not get_platform().is_hip
++                    and kv_cache_dtype == "fp8_e4m3"
++                    and "tilelang" in (prefill, decode)
++                ):
++                    raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
++                # The hisparse allow-list in hisparse_hook is platform- but not
++                # dtype-aware, so an explicitly requested backend still has to clear the
++                # shared backend/kv-cache-dtype rules before this arm returns early.
++                _check_dsa_backend_constraints(
++                    kv_cache_dtype,
++                    prefill,
++                    decode,
++                    hip=get_platform().is_hip,
++                    dcp_size=getattr(view, "dcp_size", 1) or 1,
++                )
++                logger.warning(
++                    f"HiSparse enabled ({kv_cache_dtype}): using DSA backends "
++                    f"prefill={prefill}, decode={decode}."
++                )
++                return declared
++
++            if get_platform().is_hip:
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = "triton"
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = "triton"
++            elif kv_cache_dtype == "fp8_e4m3":
++                # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
++                default = "trtllm" if major >= 10 else "flashmla_kv"
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = default
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = default
++            else:
++                # Set prefill/decode backends based on hardware architecture.
++                if not user_set_prefill:
++                    declared["dsa_prefill_backend"] = "flashmla_sparse"
++                if not user_set_decode:
++                    declared["dsa_decode_backend"] = "trtllm" if major >= 10 else "fa3"
++
++            prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++            decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++            _check_dsa_backend_constraints(
++                kv_cache_dtype,
++                prefill,
++                decode,
++                hip=get_platform().is_hip,
++                dcp_size=getattr(view, "dcp_size", 1) or 1,
++            )
++            logger.warning(
++                f"Set DSA backends for {kv_cache_dtype} KV Cache: "
++                f"prefill={prefill}, decode={decode}."
++            )
++            return declared
++else:
++    @register_post_process
++    def _dsa_split_backend_resolution(view: Any) -> dict:
++        """Resolve DSA split backends from KV-cache dtype and device capability.
++
++    HiSparse settings take precedence when enabled.
++    """
++        from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
++
++        hf_config = model_config_of(view).hf_config
++        kimi_k31 = is_kimi_k31(hf_config)
++        if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
++            return {}
++        if not is_deepseek_dsa(hf_config):
++            return {}
++        if get_platform().is_npu:
++            return {}
++        if get_platform().is_xpu:
++            declared: Dict[str, Any] = {}
++            if view.dsa_prefill_backend is None:
++                declared["dsa_prefill_backend"] = "intel_xpu"
++            if view.dsa_decode_backend is None:
++                declared["dsa_decode_backend"] = "intel_xpu"
++            logger.warning(
++                "Set DSA backends for XPU: prefill=%s, decode=%s, topk=%s.",
++                declared.get("dsa_prefill_backend", view.dsa_prefill_backend),
++                declared.get("dsa_decode_backend", view.dsa_decode_backend),
++                declared.get("dsa_topk_backend", view.dsa_topk_backend),
++            )
++            return declared
++
++        import torch
++
++        major, _ = torch.cuda.get_device_capability()
++        if kimi_k31:
++            return _kimi_k31_dsa_backends(view)
++
++        kv_cache_dtype = view.kv_cache_dtype
++        user_set_prefill = view.dsa_prefill_backend is not None
++        user_set_decode = view.dsa_decode_backend is not None
++        declared: Dict[str, Any] = {}
++        model_arch = hf_config.architectures[0]
++        is_glm_sm12_fp8 = (
++            model_arch == "GlmMoeDsaForCausalLM"
++            and major == 12
++            and kv_cache_dtype == "fp8_e4m3"
++            and not get_platform().is_hip
++        )
++
++        if getattr(hf_config, "learnable_sink", False):
++            backend = "flashmla_sparse"
++            declared = _pin_dsa_backends(
++                view,
++                backend,
++                lambda option, value: (
++                    f"{model_arch} uses learnable attention sinks and requires "
++                    f"{option} {backend!r}; got {value!r}"
++                ),
++            )
++            logger.warning(
++                "Set DSA backends for learnable attention sinks: "
++                f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
++                f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
++            )
++            return declared
++
++        if kv_cache_dtype == "nvfp4" and hf_config.model_type == "glm_moe_dsa":
++            backend = "flashinfer_sparse_mla"
++            if any(
++                value not in (None, backend)
++                for value in (view.dsa_prefill_backend, view.dsa_decode_backend)
++            ):
++                raise ValueError("GLM DSA packed NVFP4 requires both sparse MLA backends")
++            return {"dsa_prefill_backend": backend, "dsa_decode_backend": backend}
++
++        if is_glm_sm12_fp8:
++            backend = "flashinfer_sparse_mla"
++            if not user_set_prefill:
++                declared["dsa_prefill_backend"] = backend
++            if not user_set_decode:
++                declared["dsa_decode_backend"] = backend
++            logger.warning(
++                "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
++                f"prefill={backend}, decode={backend}."
++            )
++            return declared
++
++        if view.enable_hisparse:
++            from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
++
++            backend = _hisparse_default_backend(kv_cache_dtype)
++            if not user_set_prefill:
++                declared["dsa_prefill_backend"] = backend
++            if not user_set_decode:
++                declared["dsa_decode_backend"] = backend
++            prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
++            decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
++            if (
++                not get_platform().is_hip
++                and kv_cache_dtype == "fp8_e4m3"
++                and "tilelang" in (prefill, decode)
++            ):
++                raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
++            # The hisparse allow-list in hisparse_hook is platform- but not
++            # dtype-aware, so an explicitly requested backend still has to clear the
++            # shared backend/kv-cache-dtype rules before this arm returns early.
++            _check_dsa_backend_constraints(
++                kv_cache_dtype,
++                prefill,
++                decode,
++                hip=get_platform().is_hip,
++                dcp_size=getattr(view, "dcp_size", 1) or 1,
++            )
++            logger.warning(
++                f"HiSparse enabled ({kv_cache_dtype}): using DSA backends "
++                f"prefill={prefill}, decode={decode}."
++            )
++            return declared
++
++        if get_platform().is_hip:
++            if not user_set_prefill:
++                declared["dsa_prefill_backend"] = "triton"
++            if not user_set_decode:
++                declared["dsa_decode_backend"] = "triton"
++        elif kv_cache_dtype == "fp8_e4m3":
++            # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
++            default = "trtllm" if major >= 10 else "flashmla_kv"
++            if not user_set_prefill:
++                declared["dsa_prefill_backend"] = default
++            if not user_set_decode:
++                declared["dsa_decode_backend"] = default
++        else:
++            # Set prefill/decode backends based on hardware architecture.
++            if not user_set_prefill:
++                declared["dsa_prefill_backend"] = "flashmla_sparse"
++            if not user_set_decode:
++                declared["dsa_decode_backend"] = "trtllm" if major >= 10 else "fa3"
++
+         prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+         decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+-        if (
+-            not get_platform().is_hip
+-            and kv_cache_dtype == "fp8_e4m3"
+-            and "tilelang" in (prefill, decode)
+-        ):
+-            raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
+-        # The hisparse allow-list in hisparse_hook is platform- but not
+-        # dtype-aware, so an explicitly requested backend still has to clear the
+-        # shared backend/kv-cache-dtype rules before this arm returns early.
+         _check_dsa_backend_constraints(
+             kv_cache_dtype,
+             prefill,
+@@ -748,44 +1302,10 @@
+             dcp_size=getattr(view, "dcp_size", 1) or 1,
+         )
+         logger.warning(
+-            f"HiSparse enabled ({kv_cache_dtype}): using DSA backends "
++            f"Set DSA backends for {kv_cache_dtype} KV Cache: "
+             f"prefill={prefill}, decode={decode}."
+         )
+         return declared
+-
+-    if get_platform().is_hip:
+-        if not user_set_prefill:
+-            declared["dsa_prefill_backend"] = "triton"
+-        if not user_set_decode:
+-            declared["dsa_decode_backend"] = "triton"
+-    elif kv_cache_dtype == "fp8_e4m3":
+-        # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
+-        default = "trtllm" if major >= 10 else "flashmla_kv"
+-        if not user_set_prefill:
+-            declared["dsa_prefill_backend"] = default
+-        if not user_set_decode:
+-            declared["dsa_decode_backend"] = default
+-    else:
+-        # Set prefill/decode backends based on hardware architecture.
+-        if not user_set_prefill:
+-            declared["dsa_prefill_backend"] = "flashmla_sparse"
+-        if not user_set_decode:
+-            declared["dsa_decode_backend"] = "trtllm" if major >= 10 else "fa3"
+-
+-    prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+-    decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+-    _check_dsa_backend_constraints(
+-        kv_cache_dtype,
+-        prefill,
+-        decode,
+-        hip=get_platform().is_hip,
+-        dcp_size=getattr(view, "dcp_size", 1) or 1,
+-    )
+-    logger.warning(
+-        f"Set DSA backends for {kv_cache_dtype} KV Cache: "
+-        f"prefill={prefill}, decode={decode}."
+-    )
+-    return declared
+ 
+ 
+ def _pin_dsa_backends(
+@@ -876,24 +1396,46 @@
+ 
+ 
+ # Keep in sync with the DeepSeek family list on _deepseek_family_overrides.
+-_DEEPSEEK_FAMILY_ARCHS = frozenset(
+-    {
+-        "DeepseekV3ForCausalLM",
+-        "DeepseekV32ForCausalLM",
+-        "KimiK25ForConditionalGeneration",
+-        "MistralLarge3ForCausalLM",
+-        "PixtralForConditionalGeneration",
+-        "GlmMoeDsaForCausalLM",
+-        "Glm5NextForConditionalGeneration",
+-        "HYV4ForCausalLM",
+-        "HYV4ForCausalLMNextN",
+-        "LongcatFlashForCausalLM",
+-        "LongcatFlashForCausalLMNextN",
+-        "Dots3NoteForCausalLM",
+-        "Xing4_0ForCausalLM",
+-        "KimiK31ForConditionalGeneration",
+-    }
+-)
++if _mi_hy4:
++    _DEEPSEEK_FAMILY_ARCHS = frozenset(
++        {
++            "DeepseekV3ForCausalLM",
++            "DeepseekV32ForCausalLM",
++            "KimiK25ForConditionalGeneration",
++            "MistralLarge3ForCausalLM",
++            "PixtralForConditionalGeneration",
++            "GlmMoeDsaForCausalLM",
++            "Glm5NextForConditionalGeneration",
++            "HYV4ForCausalLM",
++            "HYV4ForCausalLMNextN",
++            "HYV4VLForConditionalGeneration",
++            "HYV4FlashForConditionalGeneration",
++            "LongcatFlashForCausalLM",
++            "LongcatFlashForCausalLMNextN",
++            "Dots3NoteForCausalLM",
++            "Xing4_0ForCausalLM",
++            "KimiK31ForConditionalGeneration",
++        }
++    )
++else:
++    _DEEPSEEK_FAMILY_ARCHS = frozenset(
++        {
++            "DeepseekV3ForCausalLM",
++            "DeepseekV32ForCausalLM",
++            "KimiK25ForConditionalGeneration",
++            "MistralLarge3ForCausalLM",
++            "PixtralForConditionalGeneration",
++            "GlmMoeDsaForCausalLM",
++            "Glm5NextForConditionalGeneration",
++            "HYV4ForCausalLM",
++            "HYV4ForCausalLMNextN",
++            "LongcatFlashForCausalLM",
++            "LongcatFlashForCausalLMNextN",
++            "Dots3NoteForCausalLM",
++            "Xing4_0ForCausalLM",
++            "KimiK31ForConditionalGeneration",
++        }
++    )
+ 
+ 
+ @register_post_process

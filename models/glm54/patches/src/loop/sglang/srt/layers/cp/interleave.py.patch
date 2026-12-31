@@ -1,0 +1,142 @@
+--- a/sglang/srt/layers/cp/interleave.py
++++ b/sglang/srt/layers/cp/interleave.py
+@@ -61,6 +61,98 @@
+ from sglang.srt.runtime_context import get_parallel
+ 
+ 
++# GLM54 loop eager, replicated FP8 KV only. Do not put new hidden-state
++# quantization on the MoE path or alter the BF16 attention input of cold batches.
++import os as _glm54_os
++
++_GLM54_CP_PACK = _glm54_os.getenv("METAINFER_GLM54_CP_KV_PACK_MODE", "0")
++_GLM54_CP_LOGGED = False
++_GLM54_CHECKED = set()
++
++
++def _glm54_cp_pack(layer, batch, nope, rope):
++    global _GLM54_CP_LOGGED
++    if _GLM54_CP_PACK not in ("1", "check"):
++        return None
++    from sglang.srt.model_executor.forward_context import get_attn_backend
++    from sglang.srt.runtime_context import get_disagg
++
++    p = get_parallel()
++    if not (
++        p.pp_size == 3
++        and p.pp_rank == 1
++        and p.attn_cp_size == 8
++        and p.attn_tp_size == 1
++        and p.attn_dcp_size == 1
++        and get_disagg().disaggregation_mode == "prefill"
++        and is_interleave_extend(batch)
++        and not is_in_breakable_cuda_graph()
++        and layer is not None
++        and getattr(layer, "loop_force_mla", False)
++        and batch.extend_prefix_lens_cpu is not None
++        and any(batch.extend_prefix_lens_cpu)
++        and nope is not None
++        and rope is not None
++        and nope.dtype == rope.dtype == torch.bfloat16
++        and nope.shape[-1] == 512
++        and rope.shape[-1] == 64
++        and nope.is_cuda
++        and not torch.cuda.is_current_stream_capturing()
++        and batch.attn_cp_metadata.total_seq_lens >= 512
++    ):
++        return None
++    backend = get_attn_backend().resolve(batch.forward_mode)
++    if not (
++        getattr(backend, "dsa_prefill_impl", None) == "flashmla_sparse"
++        and (
++            (
++                backend.dsa_kv_cache_store_fp8
++                and backend.kv_cache_dtype == torch.float8_e4m3fn
++                and backend.kv_cache_dim == 656
++            )
++            or (backend.dsa_kv_cache_store_fp4 and backend.kv_cache_dim == 416)
++        )
++    ):
++        return None
++    pool = backend.kv_layers.layer(layer.layer_id).view
++    if not getattr(pool, "_glm54_cp_packed", False) or not (
++        pool.dsa_kv_cache_store_fp8 or (pool.dsa_kv_cache_store_fp4 and pool.kv_cache_dim == 416)
++    ):
++        return None
++    from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
++
++    def pack(n, r):
++        if pool.dsa_kv_cache_store_fp4:
++            from sglang.kernels.ops.kvcache.dsa_fp4 import pack_dense
++
++            return pack_dense(n, r)
++        a, b = quantize_k_cache_separate(n, r, scale_ue8m0=pool.kv_scale_ue8m0)
++        return torch.cat((a, b), dim=-1).squeeze(1)
++
++    nope, rope = nope.reshape(-1, 512), rope.reshape(-1, 64)
++    result = pack(nope, rope)
++    if not _GLM54_CP_LOGGED:
++        print(
++            f"GLM54 CP8 packed KV active rank={p.attn_cp_rank} mode={_GLM54_CP_PACK} bytes={result.shape[-1]}",
++            flush=True,
++        )
++        _GLM54_CP_LOGGED = True
++    if _GLM54_CP_PACK == "check" and layer.layer_id not in _GLM54_CHECKED:
++        _GLM54_CHECKED.add(layer.layer_id)
++        strategy = get_cp_strategy()
++        ref = strategy.gather_kv_cache(torch.cat((nope, rope), dim=-1), batch)
++        ref = pack(ref[:, :512], ref[:, 512:])
++        got = strategy.gather_kv_cache(result, batch)
++        bad = (ref != got).any(dim=-1).sum().item()
++        print(
++            f"GLM54 CP8 KV check rank={p.attn_cp_rank} layer={layer.layer_id} rows={ref.shape[0]} bad={bad}",
++            flush=True,
++        )
++        if bad:
++            raise RuntimeError("GLM54 CP8 KV byte mismatch")
++    return result
++
++
+ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
+     """Gather equal padded interleave shards in rank order, not token order.
+ 
+@@ -455,10 +547,14 @@
+         k_rope: Any,
+     ) -> Any:
+         kv_lora_rank = k_nope.shape[-1]
+-        latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
++        latent_cache = _glm54_cp_pack(layer, forward_batch, k_nope, k_rope)
++        if latent_cache is None:
++            latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
+         full_latent = self.gather_kv_cache(
+             latent_cache.contiguous(), forward_batch, torch.cuda.current_stream()
+         )
++        if full_latent.dtype == torch.uint8 and full_latent.shape[-1] == 416:
++            kv_lora_rank = 288
+         k_nope = full_latent[..., :kv_lora_rank].unsqueeze(1)
+         k_rope = full_latent[..., kv_lora_rank:].unsqueeze(1)
+         return k_nope, k_rope
+@@ -612,6 +708,10 @@
+         attention = self.attention
+         k_nope2 = k_nope.reshape(-1, attention.kv_lora_rank)
+         k_pe2 = k_pe.reshape(-1, attention.qk_rope_head_dim)
++        if attention.save_kv_cache and not getattr(attention, "_loop_mrope_deferred", False):
++            payload = _glm54_cp_pack(attention.attn_mqa, self.forward_batch, k_nope2, k_pe2)
++            if payload is not None:
++                return payload
+         packed = _as_packed_kv(k_nope2, k_pe2)
+         if packed is not None:
+             return packed
+@@ -702,8 +802,11 @@
+             )
+ 
+         if self._kv is not None:
+-            k_nope = self._kv[..., : attention.kv_lora_rank].unsqueeze(1)
+-            k_pe = self._kv[..., attention.kv_lora_rank :].unsqueeze(1)
++            split = (
++                288 if self._kv.dtype == torch.uint8 and self._kv.shape[-1] == 416 else attention.kv_lora_rank
++            )
++            k_nope = self._kv[..., :split].unsqueeze(1)
++            k_pe = self._kv[..., split:].unsqueeze(1)
+         elif (
+             not defer_materialization
+             and attention.save_kv_cache

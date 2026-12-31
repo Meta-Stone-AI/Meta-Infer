@@ -1,0 +1,250 @@
+--- a/flashinfer_cutlass.py
++++ b/flashinfer_cutlass.py
+@@ -8,6 +8,8 @@
+ 
+ from __future__ import annotations
+ 
++import os
++from pathlib import Path
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Optional
+ 
+@@ -27,6 +29,7 @@
+     MoeRunnerConfig,
+     register_fused_func,
+ )
++from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode as _is_model_graph
+ from sglang.srt.runtime_context import (
+     get_disagg,
+     get_parallel,
+@@ -353,6 +356,33 @@
+                 device=x.device,
+             )
+ 
++    # Keep other models, parallel layouts and eager/prefill calls on CUTLASS.
++    if (_USE_B12X or _USE_DRAFT_FP8) and _is_model_graph() and (
++        not enable_alltoall
++        and x_sf is None
++        and x.dtype == torch.bfloat16
++        and x.shape[1] == 4096
++        and topk_ids.shape[1] == 8
++        and runner_config.moe_tp_size == 8
++        and runner_config.moe_ep_size == 1
++        and runner_config.is_gated
++        and not runner_config.apply_router_weight_on_input
++        and runner_config.swiglu_limit == 10
++        and torch.cuda.get_device_capability(x.device) == (12, 0)
++    ):
++        if (
++            _USE_B12X and quant_info.quant_type == "fp4" and x.shape[0] in _NV_ROWS
++            and tuple(quant_info.w13_weight.shape) == (288, 512, 2048)
++            and tuple(quant_info.w2_weight.shape) == (288, 4096, 128)
++        ):
++            return _nv_target_verify(x, topk_ids, topk_weights, output, quant_info, runner_config)
++        if (
++            _USE_DRAFT_FP8 and quant_info.quant_type == "bf16" and x.shape[0] in (8, 16, 32, 64)
++            and tuple(quant_info.w13_weight.shape) == (288, 512, 4096)
++            and tuple(quant_info.w2_weight.shape) == (288, 4096, 256)
++        ):
++            return _fp8_draft_graph(x, topk_ids, topk_weights, output, quant_info, runner_config)
++
+     w13_weight = quant_info.w13_weight
+     w2_weight = quant_info.w2_weight
+     quant_scales = quant_info.quant_scales
+@@ -618,3 +648,196 @@
+         out = out[:, :origin_hidden].contiguous()
+ 
+     return StandardCombineInput(hidden_states=out)
++
++
++def _env_flag(name):
++    value = os.environ.get(name, "0")
++    if value not in ("0", "1"):
++        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++_USE_B12X = _env_flag("METAINFER_GLM_FLASH_B12X")
++_USE_DRAFT_FP8 = _env_flag("METAINFER_GLM_FLASH_DRAFT_FP8")
++_NV_ROWS = (48, 56, 64)
++_nv_layers = {}
++_nv_workspace = None
++
++
++def _nv_target_verify(x, ids, probs, output, quant, cfg):
++    global _nv_workspace
++    from flashinfer.fused_moe import B12xMoEWrapper
++    from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
++
++    layer = cfg.layer_id
++    key = (layer, quant.w13_weight.data_ptr(), quant.w2_weight.data_ptr())
++    state = _nv_layers.get(key)
++    if state is None:
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError("NVFP4 B12x was not initialized during graph warmup")
++        q = quant.quant_scales
++        w1, w2 = quant.w13_weight, quant.w2_weight
++        e, m, half_k = w1.shape
++        assert (e, m, half_k) == (288, 512, 2048) and tuple(w2.shape) == (
++            288,
++            4096,
++            128,
++        )
++        assert cfg.moe_tp_size == 8 and cfg.moe_ep_size == 1 and cfg.swiglu_limit == 10
++
++        def mma_view(scale):
++            e, m, k = scale.shape
++            return convert_sf_to_mma_layout(
++                scale.view(e * m, k), m=m, k=k * 16, num_groups=e
++            )
++
++        with torch.inference_mode(False):
++            # CUTLASS stores inverse activation scales. B12x W4A4 consumes dequant scales.
++            a1 = q[0].reciprocal().reshape(-1).expand(e).contiguous().clone()
++            a2 = q[3].reciprocal().reshape(-1).expand(e).contiguous().clone()
++            w1_alpha = q[2] / a1
++            shared = (
++                {}
++                if _nv_workspace is None
++                else {
++                    "shared_static_workspace": _nv_workspace._static_workspace,
++                    "shared_output": _nv_workspace._moe_output,
++                }
++            )
++            wrapper = B12xMoEWrapper(
++                num_experts=e,
++                top_k=8,
++                hidden_size=4096,
++                intermediate_size=256,
++                max_num_tokens=max(_NV_ROWS),
++                use_cuda_graph=True,
++                activation="swigluoai_uninterleave",
++                swiglu_alpha=1.0,
++                swiglu_beta=0.0,
++                swiglu_limit=10.0,
++                device=x.device,
++                **shared,
++            )
++            state = (
++                wrapper,
++                dict(
++                    w1_weight=w1,
++                    w1_weight_sf=mma_view(q[1]),
++                    w1_alpha=w1_alpha,
++                    input_global_scale=a1,
++                    fc2_input_scale=a2,
++                    w2_weight=w2,
++                    w2_weight_sf=mma_view(q[4]),
++                    w2_alpha=q[5],
++                ),
++            )
++        if _nv_workspace is None:
++            _nv_workspace = wrapper
++        _nv_layers[key] = state
++        with (Path("/var/log/meta-infer") / f"b12x-rank-{cfg.moe_tp_rank}.txt").open(
++            "a"
++        ) as log:
++            log.write(
++                f"{layer} {x.shape[0]} {wrapper._static_workspace.packed_input.data_ptr()}\n"
++            )
++    wrapper, weights = state
++    result = wrapper.run(
++        x=x,
++        token_selected_experts=ids.to(torch.int32),
++        token_final_scales=probs,
++        **weights,
++    )
++    # SGLang supplies the destination used by later reductions. Keep its lifetime.
++    return output.copy_(result)
++
++
++# Keep block-FP8 copies alive for the lifetime of captured draft graphs.
++_draft_fp8_cache = {}
++_draft_shapes_seen = set()
++
++
++def _pack_draft_matrix(weight, swap_halves):
++    experts, rows, cols = weight.shape
++    assert rows % 128 == 0 and cols % 128 == 0
++    packed = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
++    scales = torch.empty(
++        (experts, rows // 128, cols // 128), device=weight.device, dtype=torch.float32
++    )
++    for begin in range(0, experts, 4):
++        src = weight[begin : begin + 4].float()
++        if swap_halves:
++            up, gate = src.chunk(2, dim=1)
++            src = torch.cat((gate, up), dim=1)
++        blocks = src.reshape(len(src), rows // 128, 128, cols // 128, 128)
++        scale = (blocks.abs().amax(dim=(2, 4)) / 448.0).clamp_min(1e-12)
++        packed[begin : begin + len(src)].copy_(
++            (blocks / scale[:, :, None, :, None])
++            .clamp(-448, 448)
++            .reshape_as(src)
++            .to(torch.float8_e4m3fn)
++        )
++        scales[begin : begin + len(src)].copy_(scale)
++    return packed, scales
++
++
++def _fp8_draft_graph(x, topk_ids, topk_weights, output, quant, cfg):
++    from sglang.srt.layers.moe.moe_runner.triton_utils import override_config
++    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
++        fused_experts_impl,
++    )
++
++    k = (quant.w13_weight.data_ptr(), quant.w2_weight.data_ptr())
++    if k not in _draft_fp8_cache:
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError("NextN FP8 preparation must run before graph recording")
++        assert tuple(quant.w13_weight.shape) == (288, 512, 4096) and tuple(
++            quant.w2_weight.shape
++        ) == (288, 4096, 256)
++        assert (
++            cfg.moe_tp_size == 8
++            and cfg.moe_ep_size == 1
++            and not cfg.apply_router_weight_on_input
++            and cfg.is_gated
++        )
++        w1, s1 = _pack_draft_matrix(quant.w13_weight, True)
++        w2, s2 = _pack_draft_matrix(quant.w2_weight, False)
++        _draft_fp8_cache[k] = (w1, s1, w2, s2, quant.w13_weight, quant.w2_weight)
++    w1, s1, w2, s2 = _draft_fp8_cache[k][:4]
++    m = x.shape[0]
++    if m not in _draft_shapes_seen and not torch.cuda.is_current_stream_capturing():
++        _draft_shapes_seen.add(m)
++        with (
++            Path("/var/log/meta-infer") / f"draft-fp8-rank-{cfg.moe_tp_rank}.txt"
++        ).open("a") as f:
++            f.write(
++                f"{cfg.layer_id} {m} {w1.dtype} {w1.nbytes + w2.nbytes + s1.nbytes + s2.nbytes} {cfg.swiglu_limit}\n"
++            )
++    tile = dict(
++        BLOCK_SIZE_M=16,
++        BLOCK_SIZE_N=64 if m == 8 else 128,
++        BLOCK_SIZE_K=128,
++        GROUP_SIZE_M=16,
++        num_warps=4,
++        num_stages=3,
++    )
++    with override_config(tile):
++        result = fused_experts_impl(
++            x,
++            w1,
++            w2,
++            topk_weights,
++            topk_ids,
++            inplace=False,
++            activation=cfg.activation,
++            is_gated=True,
++            use_fp8_w8a8=True,
++            w1_scale=s1,
++            w2_scale=s2,
++            block_shape=[128, 128],
++            filter_expert=False,
++            swiglu_limit=cfg.swiglu_limit,
++            gate_up_interleaved=False,
++        )
++    output.copy_(result)
++    _maybe_apply_routed_scaling_factor(output, quant, cfg)
++    return output

@@ -1,0 +1,124 @@
+--- a/sglang/srt/managers/scheduler.py
++++ b/sglang/srt/managers/scheduler.py
+@@ -367,6 +367,11 @@
+     resolve_image_processor_backend,
+ )
+ from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
++from sglang.srt.utils.request_lifecycle_admission import newly_admitted_requests
++from sglang.srt.utils.request_lifecycle_logger import (
++    REQUEST_LIFECYCLE_LOG_ENABLED,
++    log_request_lifecycle,
++)
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+ from sglang.srt.utils.weight_versions import (
+     compute_weight_version_spans,
+@@ -1167,6 +1172,14 @@
+                 model_runner.prewarm_sampling()
+             else:
+                 self.draft_worker.prewarm_sampling()
++            if get_disagg().disaggregation_mode == "decode" and self.spec_algorithm.is_eagle():
++                from sglang.kernels.ops.speculative.sampling import _jit_sampling_module
++
++                vec_size = math.gcd(4, self.model_config.vocab_size)
++                started = time.perf_counter()
++                logger.info("[JIT-PREFLIGHT] speculative sampling compile/load start vec_size=%d deterministic=True", vec_size)
++                _jit_sampling_module(vec_size, deterministic=True)
++                logger.info("[JIT-PREFLIGHT] speculative sampling compile/load finished vec_size=%d elapsed_ms=%.1f", vec_size, 1000 * (time.perf_counter() - started))
+         if model_runner.token_to_kv_pool.post_capture_active:
+             tic = time.perf_counter()
+             model_runner.post_capture_resize_kv_pool(
+@@ -2933,7 +2946,9 @@
+         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
+     ) -> Req:
+         """Extension point for request-local state, including session requests."""
+-        return Req(*args, **kwargs)
++        req = Req(*args, **kwargs)
++        req.no_logs = recv_req.no_logs
++        return req
+ 
+     def handle_generate_request(
+         self,
+@@ -3486,16 +3501,19 @@
+                 return
+             self._prefetch_kvcache(req)
+             self.waiting_queue.append(req)
++            enqueued = True
+             req.time_stats.set_wait_queue_entry_time()
+             req.arrival_processed_tokens = self.processed_tokens_counter
+         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+             self._prefetch_kvcache(req)
+-            self.disagg_prefill_bootstrap_queue.add(
++            enqueued = self.disagg_prefill_bootstrap_queue.add(
+                 req, self.model_config.num_key_value_heads
+             )
+             req.time_stats.set_prefill_bootstrap_queue_entry_time()
+         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+-            self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
++            enqueued = self.disagg_decode_prealloc_queue.add(
++                req, is_retracted=is_retracted
++            )
+             if not is_retracted:
+                 req.time_stats.set_decode_prealloc_queue_entry_time()
+             else:
+@@ -3504,6 +3522,25 @@
+                 req.time_stats.set_wait_queue_entry_time()
+         else:
+             raise ValueError(f"Invalid {self.disaggregation_mode=}")
++
++        if REQUEST_LIFECYCLE_LOG_ENABLED and enqueued:
++            log_request_lifecycle(
++                "scheduler.enqueued",
++                req,
++                disaggregation_mode=self.disaggregation_mode.value,
++                is_retracted=is_retracted,
++                waiting_queue_size=len(self.waiting_queue),
++                prefill_bootstrap_queue_size=(
++                    len(self.disagg_prefill_bootstrap_queue.queue)
++                    if self.disaggregation_mode == DisaggregationMode.PREFILL
++                    else None
++                ),
++                decode_prealloc_queue_size=(
++                    len(self.disagg_decode_prealloc_queue.queue)
++                    if self.disaggregation_mode == DisaggregationMode.DECODE
++                    else None
++                ),
++            )
+ 
+     def _reject_sampling_mask_request(self, req: Req, error_msg: str) -> None:
+         """Return a sampling-mask validation error without running the model."""
+@@ -4177,6 +4214,13 @@
+                 self.page_size,
+             )
+             self.chunked_req = adder.add_chunked_req(self.chunked_req)
++            if (
++                self.chunked_req is not None
++                and self.chunked_req not in adder.can_run_list
++            ):
++                # A parked chunk must not be counted in flight by a batch built
++                # without it; skip the step so a decode step can retract.
++                return None, running_batch
+ 
+         if self.enable_lora:
+             running_loras = {
+@@ -4324,7 +4368,21 @@
+         if self.chunked_req is not None:
+             self.chunked_req.inflight_middle_chunks += 1
+ 
++        newly_admitted_reqs = newly_admitted_requests(can_run_list)
+         set_time_batch(can_run_list, "set_forward_entry_time")
++        if REQUEST_LIFECYCLE_LOG_ENABLED:
++            for req in newly_admitted_reqs:
++                log_request_lifecycle(
++                    "scheduler.admitted",
++                    req,
++                    stage=(
++                        "prefill"
++                        if self.disaggregation_mode == DisaggregationMode.PREFILL
++                        else "generation"
++                    ),
++                    batch_size=len(can_run_list),
++                    waiting_queue_size=len(self.waiting_queue),
++                )
+ 
+         # Create a new batch
+         new_batch = ScheduleBatch.init_new(

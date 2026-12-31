@@ -1,0 +1,379 @@
+--- a/srt/speculative/dflash_worker_v2.py
++++ b/srt/speculative/dflash_worker_v2.py
+@@ -1,3 +1,4 @@
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ import logging
+ import math
+ import os
+@@ -98,17 +99,31 @@
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+ from sglang.srt.speculative.dflash_sim_acc import SimAccLenRing
+-from sglang.srt.speculative.dflash_utils import (
+-    _get_or_create_chain_verify_buffers,
+-    apply_dflash_simulated_acceptance,
+-    apply_dflash_verify_logits_adjustments,
+-    can_dflash_use_fused_qkv_proj,
+-    compute_dflash_sampling_correct_drafts_and_bonus,
+-    get_dflash_attention_sliding_window_size,
+-    is_dense_head_weight,
+-    is_dflash_sampling_verify_available,
+-    parse_dflash_draft_config,
+-)
++if _mi_hy4:
++    from sglang.srt.speculative.dflash_utils import (
++        _get_or_create_chain_verify_buffers,
++        apply_dflash_simulated_acceptance,
++        apply_dflash_verify_logits_adjustments,
++        can_dflash_use_fused_qkv_proj,
++        commit_accept,
++        compute_dflash_sampling_correct_drafts_and_bonus,
++        get_dflash_attention_sliding_window_size,
++        is_dense_head_weight,
++        is_dflash_sampling_verify_available,
++        parse_dflash_draft_config,
++    )
++else:
++    from sglang.srt.speculative.dflash_utils import (
++        _get_or_create_chain_verify_buffers,
++        apply_dflash_simulated_acceptance,
++        apply_dflash_verify_logits_adjustments,
++        can_dflash_use_fused_qkv_proj,
++        compute_dflash_sampling_correct_drafts_and_bonus,
++        get_dflash_attention_sliding_window_size,
++        is_dense_head_weight,
++        is_dflash_sampling_verify_available,
++        parse_dflash_draft_config,
++    )
+ from sglang.srt.speculative.domino_utils import (
+     domino_greedy_rollout,
+     validate_domino_runtime,
+@@ -284,16 +299,15 @@
+         self.out[:n].copy_(selected.view(-1))
+ 
+ 
+-def _commit_accept(candidates, accept_len, bonus_tokens):
+-    """The committed block: drafted tokens shifted left, the bonus at the accept
++if not _mi_hy4:
++    def _commit_accept(candidates, accept_len, bonus_tokens):
++        """The committed block: drafted tokens shifted left, the bonus at the accept
+     boundary. Returns it with the commit lengths."""
+-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
+-    out_tokens[:, :-1].copy_(candidates[:, 1:])
+-    out_tokens[:, -1].fill_(0)
+-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
+-    return out_tokens, accept_len.to(torch.int32) + 1
+-
+-
++        out_tokens = torch.empty_like(candidates, dtype=torch.int64)
++        out_tokens[:, :-1].copy_(candidates[:, 1:])
++        out_tokens[:, -1].fill_(0)
++        out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
++        return out_tokens, accept_len.to(torch.int32) + 1
+ def _chain_accept_indices(commit_lens: torch.Tensor, block_size: int) -> torch.Tensor:
+     """[bs, block_size] flat offsets into the verify out_cache_loc of each
+     committed chain position, -1 past the commit length (EAGLE accept_index
+@@ -3538,108 +3552,212 @@
+         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
+         new_seq_lens = None
+         cap_trim_lens = None
+-        if verify_shard is not None:
+-            assert cutoff_verify_lens is None
+-            # Samples on the vocab shards; every rank gets rank 0's decision.
+-            selector_candidate_ids, selector_q_rows = self._selector_sample
+-            accept_len, bonus, target_predict = self._megakernel_sampled.sampled_accept(
+-                logits=verify_shard,
+-                temperatures=sampling_info.temperatures,
+-                candidates=candidates,
+-                candidate_ids=selector_candidate_ids,
+-                q_rows=selector_q_rows,
+-            )
+-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+-        # A resolved argmax (vocab-sharded verify) means the accept is greedy.
+-        elif target_predict is None and self._selector_sample is not None:
+-            selector_candidate_ids, selector_q_rows = self._selector_sample
+-            accept_len, bonus, cap_trim_lens = self._selector_sampling_accept(
+-                candidates=candidates,
+-                next_token_logits=next_token_logits,
+-                candidate_ids=selector_candidate_ids,
+-                q_rows=selector_q_rows,
+-                sampling_info=sampling_info,
+-                draft_input=draft_input,
+-                cutoff_verify_lens=cutoff_verify_lens,
+-            )
+-            bcast = self._megakernel_bcast
+-            if (
+-                bcast is None
+-                or cutoff_verify_lens is not None
+-                or not bcast.rank0_broadcast(accept_len, bonus)
+-            ):
+-                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
+-                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
+-                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+-        elif target_predict is None and (
+-            not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
+-        ):
+-            # Ragged modes require a selector draft (_init_verify_planner); this
+-            # kernel cannot stop at a planned verify length.
+-            assert cutoff_verify_lens is None
+-            accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+-                candidates=candidates,
+-                next_token_logits=next_token_logits,
+-                sampling_info=sampling_info,
+-                max_top_k=draft_input.max_top_k,
+-                uniform_top_k_value=draft_input.uniform_top_k_value,
+-            )
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
+-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+-        else:
+-            if target_predict is None:
+-                target_predict = torch.argmax(next_token_logits, dim=-1)
+-            target_predict = target_predict.view(bs, int(self.block_size))
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+-            if cutoff_verify_lens is not None:
+-                accept_len, bonus, cap_trim_lens = AcceptGreedy.execute(
++        if _mi_hy4:
++            if verify_shard is not None:
++                assert cutoff_verify_lens is None
++                # Samples on the vocab shards; every rank gets rank 0's decision.
++                selector_candidate_ids, selector_q_rows = self._selector_sample
++                accept_len, bonus, target_predict = self._megakernel_sampled.sampled_accept(
++                    logits=verify_shard,
++                    temperatures=sampling_info.temperatures,
+                     candidates=candidates,
+-                    target_logits=None,
+-                    target_predict=target_predict,
+-                    verify_num_draft_tokens=int(self.block_size),
++                    candidate_ids=selector_candidate_ids,
++                    q_rows=selector_q_rows,
++                )
++                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
++            # A resolved argmax (vocab-sharded verify) means the accept is greedy.
++            elif target_predict is None and self._selector_sample is not None:
++                selector_candidate_ids, selector_q_rows = self._selector_sample
++                accept_len, bonus, cap_trim_lens = self._selector_sampling_accept(
++                    candidates=candidates,
++                    next_token_logits=next_token_logits,
++                    candidate_ids=selector_candidate_ids,
++                    q_rows=selector_q_rows,
++                    sampling_info=sampling_info,
++                    draft_input=draft_input,
+                     cutoff_verify_lens=cutoff_verify_lens,
+                 )
+-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+-            elif self._use_triton_accept_bonus:
+-                try:
+-                    (
+-                        accept_len,
+-                        commit_lens,
+-                        bonus,
+-                        out_tokens,
+-                        new_seq_lens,
+-                    ) = self._next_accept_bonus_buffers(bs)
+-                    _compute_dflash_accept_bonus_triton_unchecked(
+-                        candidates=candidates,
+-                        target_top1=target_predict,
+-                        accept_lens_out=accept_len,
+-                        commit_lens_out=commit_lens,
+-                        bonus_ids_out=bonus,
+-                        out_tokens_out=out_tokens,
+-                        prefix_lens=prefix_lens,
+-                        new_seq_lens_out=new_seq_lens,
+-                    )
+-                except Exception as e:
+-                    self._use_triton_accept_bonus = False
+-                    logger.warning(
+-                        "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
+-                        e,
++                bcast = self._megakernel_bcast
++                if (
++                    bcast is None
++                    or cutoff_verify_lens is not None
++                    or not bcast.rank0_broadcast(accept_len, bonus)
++                ):
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
++                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
++            elif target_predict is None and (
++                not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
++            ):
++                # Ragged modes require a selector draft (_init_verify_planner); this
++                # kernel cannot stop at a planned verify length.
++                assert cutoff_verify_lens is None
++                accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
++                    candidates=candidates,
++                    next_token_logits=next_token_logits,
++                    sampling_info=sampling_info,
++                    max_top_k=draft_input.max_top_k,
++                    uniform_top_k_value=draft_input.uniform_top_k_value,
++                )
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
++                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
++            else:
++                if target_predict is None:
++                    target_predict = torch.argmax(next_token_logits, dim=-1)
++                target_predict = target_predict.view(bs, int(self.block_size))
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
++                if cutoff_verify_lens is not None:
++                    accept_len, bonus, cap_trim_lens = AcceptGreedy.execute(
++                        candidates=candidates,
++                        target_logits=None,
++                        target_predict=target_predict,
++                        verify_num_draft_tokens=int(self.block_size),
++                        cutoff_verify_lens=cutoff_verify_lens,
+                     )
++                    out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
++                elif self._use_triton_accept_bonus:
++                    try:
++                        (
++                            accept_len,
++                            commit_lens,
++                            bonus,
++                            out_tokens,
++                            new_seq_lens,
++                        ) = self._next_accept_bonus_buffers(bs)
++                        _compute_dflash_accept_bonus_triton_unchecked(
++                            candidates=candidates,
++                            target_top1=target_predict,
++                            accept_lens_out=accept_len,
++                            commit_lens_out=commit_lens,
++                            bonus_ids_out=bonus,
++                            out_tokens_out=out_tokens,
++                            prefix_lens=prefix_lens,
++                            new_seq_lens_out=new_seq_lens,
++                        )
++                    except Exception as e:
++                        self._use_triton_accept_bonus = False
++                        logger.warning(
++                            "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
++                            e,
++                        )
++                        accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
++                            candidates=candidates,
++                            target_predict=target_predict,
++                        )
++                        out_tokens, commit_lens = commit_accept(
++                            candidates, accept_len, bonus
++                        )
++                else:
+                     accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                         candidates=candidates,
+                         target_predict=target_predict,
+                     )
+-                    out_tokens, commit_lens = _commit_accept(
+-                        candidates, accept_len, bonus
+-                    )
+-            else:
+-                accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
++                    out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
++        else:
++            if verify_shard is not None:
++                assert cutoff_verify_lens is None
++                # Samples on the vocab shards; every rank gets rank 0's decision.
++                selector_candidate_ids, selector_q_rows = self._selector_sample
++                accept_len, bonus, target_predict = self._megakernel_sampled.sampled_accept(
++                    logits=verify_shard,
++                    temperatures=sampling_info.temperatures,
+                     candidates=candidates,
+-                    target_predict=target_predict,
++                    candidate_ids=selector_candidate_ids,
++                    q_rows=selector_q_rows,
++                )
++                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++            # A resolved argmax (vocab-sharded verify) means the accept is greedy.
++            elif target_predict is None and self._selector_sample is not None:
++                selector_candidate_ids, selector_q_rows = self._selector_sample
++                accept_len, bonus, cap_trim_lens = self._selector_sampling_accept(
++                    candidates=candidates,
++                    next_token_logits=next_token_logits,
++                    candidate_ids=selector_candidate_ids,
++                    q_rows=selector_q_rows,
++                    sampling_info=sampling_info,
++                    draft_input=draft_input,
++                    cutoff_verify_lens=cutoff_verify_lens,
+                 )
++                bcast = self._megakernel_bcast
++                if (
++                    bcast is None
++                    or cutoff_verify_lens is not None
++                    or not bcast.rank0_broadcast(accept_len, bonus)
++                ):
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
++                    self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++            elif target_predict is None and (
++                not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
++            ):
++                # Ragged modes require a selector draft (_init_verify_planner); this
++                # kernel cannot stop at a planned verify length.
++                assert cutoff_verify_lens is None
++                accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
++                    candidates=candidates,
++                    next_token_logits=next_token_logits,
++                    sampling_info=sampling_info,
++                    max_top_k=draft_input.max_top_k,
++                    uniform_top_k_value=draft_input.uniform_top_k_value,
++                )
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
++                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++            else:
++                if target_predict is None:
++                    target_predict = torch.argmax(next_token_logits, dim=-1)
++                target_predict = target_predict.view(bs, int(self.block_size))
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
++                if cutoff_verify_lens is not None:
++                    accept_len, bonus, cap_trim_lens = AcceptGreedy.execute(
++                        candidates=candidates,
++                        target_logits=None,
++                        target_predict=target_predict,
++                        verify_num_draft_tokens=int(self.block_size),
++                        cutoff_verify_lens=cutoff_verify_lens,
++                    )
++                    out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                elif self._use_triton_accept_bonus:
++                    try:
++                        (
++                            accept_len,
++                            commit_lens,
++                            bonus,
++                            out_tokens,
++                            new_seq_lens,
++                        ) = self._next_accept_bonus_buffers(bs)
++                        _compute_dflash_accept_bonus_triton_unchecked(
++                            candidates=candidates,
++                            target_top1=target_predict,
++                            accept_lens_out=accept_len,
++                            commit_lens_out=commit_lens,
++                            bonus_ids_out=bonus,
++                            out_tokens_out=out_tokens,
++                            prefix_lens=prefix_lens,
++                            new_seq_lens_out=new_seq_lens,
++                        )
++                    except Exception as e:
++                        self._use_triton_accept_bonus = False
++                        logger.warning(
++                            "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
++                            e,
++                        )
++                        accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
++                            candidates=candidates,
++                            target_predict=target_predict,
++                        )
++                        out_tokens, commit_lens = _commit_accept(
++                            candidates, accept_len, bonus
++                        )
++                else:
++                    accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
++                        candidates=candidates,
++                        target_predict=target_predict,
++                    )
++                    out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+         if SIMULATE_ACC_LEN > 0:
+             # new_seq_lens, if the Triton accept wrote it, holds the real
+             # accept; it comes back rewritten from the forced lengths, or None.

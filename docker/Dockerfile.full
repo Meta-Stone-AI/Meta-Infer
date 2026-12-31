@@ -1,0 +1,70 @@
+# Keep native SGLang and the GLM-5.4 named build context independently pinned.
+ARG SINGLE=metainfer:single-p1
+ARG SGLANG_BASE=lmsysorg/sglang@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
+
+# Apply TP4 changes after the shared Flash and TP8 patches.
+FROM ${SGLANG_BASE} AS fp8-source
+RUN --mount=type=bind,source=models/glm53_flash/optimizations,target=/src --mount=type=bind,source=patches/common/optimizations,target=/shared-optimizations \
+    --mount=type=bind,source=models/glm53_flash/fp8,target=/pack \
+    --mount=type=bind,source=tools,target=/tools \
+    /usr/bin/python3 -B /tools/flash_fp8.py install --source /src --pack /pack
+
+FROM fp8-source AS nvfp4-source
+RUN --mount=type=bind,source=models/glm53_flash/optimizations,target=/src --mount=type=bind,source=patches/common/optimizations,target=/shared-optimizations \
+    --mount=type=bind,source=models/glm53_flash/nvfp4,target=/pack \
+    --mount=type=bind,source=tools,target=/tools \
+    /usr/bin/python3 -B /tools/flash_nvfp4.py install --source /src --pack /pack && \
+    bash /opt/meta-infer/glm_flash/sm12x/nvfp4_collectives/build.sh
+
+FROM fp8-source AS flash8
+RUN --mount=type=bind,source=models/glm53_flash/optimizations,target=/src --mount=type=bind,source=patches/common/optimizations,target=/shared-optimizations --mount=type=bind,source=tools,target=/tools \
+    /usr/bin/python3 /tools/prepare.py /src/glm53-flash-fp8.json
+FROM nvfp4-source AS flash4
+RUN --mount=type=bind,source=models/glm53_flash/optimizations,target=/src --mount=type=bind,source=patches/common/optimizations,target=/shared-optimizations --mount=type=bind,source=tools,target=/tools \
+    /usr/bin/python3 /tools/prepare.py /src/glm53-flash-nvfp4.json
+FROM ${SINGLE} AS shared
+RUN --mount=type=bind,source=tools,target=/tools /bin/bash /tools/platform.sh
+
+RUN --mount=from=flash8,target=/inputs/glm53-flash-fp8 \
+    --mount=from=flash4,target=/inputs/glm53-flash-nvfp4 \
+    --mount=type=bind,source=tools,target=/build/tools \
+    --mount=type=bind,source=models,target=/build/models --mount=type=bind,source=patches/common/optimizations,target=/shared-optimizations \
+    PYTHONPATH=/app /usr/bin/python3 -B /build/tools/bundle_flash.py
+
+FROM ${SGLANG_BASE} AS glm54-source
+RUN --mount=from=glm54,source=/sglang,target=/upstream \
+    --mount=type=bind,source=models/glm54/patches,target=/patches \
+    --mount=type=bind,source=tools,target=/tools \
+    /usr/bin/python3 -B /tools/install_glm54.py /upstream /patches /private
+
+FROM scratch AS serving
+COPY --from=glm54 /site-packages/ /runtimes/glm54-nvfp4/site-packages/
+COPY --from=glm54 /bin/sgl-router /runtimes/glm54-nvfp4/bin/sgl-router
+COPY --from=glm54-source /private/ /runtimes/glm54-nvfp4/
+COPY --from=shared /platform/ /
+COPY --from=shared /usr/ /usr/
+COPY --from=shared /runtimes/ /runtimes/
+# Exclude at copy time. A later deletion would leave the files in the layer.
+COPY --from=shared --exclude=**/tornado/test/test.key /opt/ /runtimes/shared/opt/
+COPY --from=shared --exclude=**/.git /sgl-workspace/ /runtimes/shared/sgl-workspace/
+ENV PATH=/opt/sglang/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
+    LIBRARY_PATH=/usr/local/cuda/lib64/stubs SGLANG_RUST_BUILD_MODE=never \
+    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    CUDA_HOME=/usr/local/cuda VIRTUAL_ENV=/opt/sglang HOME=/root
+RUN set -eu; mkdir -p /runtimes/shared/hy4-align; \
+    for dir in /runtimes/*; do \
+      m=${dir##*/}; case "$m" in shared|pd) continue ;; esac; \
+      for path in opt sgl-workspace hy4-align; do ln -s "../shared/$path" "/runtimes/$m/$path"; done; \
+    done
+COPY --from=shared /app/ /app/
+WORKDIR /app
+COPY profiles/glm53-flash-*.json profiles/glm54-nvfp4.json profiles/
+ENV METAINFER_USE_UNIFIED_RUNTIME=1 METAINFER_HY4_ROUTER=sgl-router
+ARG METAINFER_VERSION
+ARG METAINFER_REVISION
+LABEL org.opencontainers.image.title="Meta-Infer" \
+      org.opencontainers.image.version="${METAINFER_VERSION}" \
+      org.opencontainers.image.revision="${METAINFER_REVISION}"
+ENTRYPOINT ["/usr/bin/python3","-m","metainfer"]
+CMD ["--help"]

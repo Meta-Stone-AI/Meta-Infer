@@ -1,0 +1,10 @@
+--- a/srt/server_args.py
++++ b/srt/server_args.py
+@@ -361,6 +361,7 @@
+         "Cosmos3ForConditionalGeneration",
+         "Cosmos3EdgeForConditionalGeneration",
+         "Gemma4ForConditionalGeneration",
++        "HYV4FlashForConditionalGeneration",
+     )
+ 
+     # The attention-backend allow-list is enforced via

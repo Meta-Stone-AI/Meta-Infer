@@ -1,0 +1,61 @@
+--- a/data/include/flashinfer/attention/sparse_mla_sm120/common/kv_cache_io.cuh
++++ b/data/include/flashinfer/attention/sparse_mla_sm120/common/kv_cache_io.cuh
+@@ -34,6 +34,7 @@
+ #include "../model/kv_cache_traits.cuh"
+ #include "../pipeline/staged_pipeline.cuh"
+ #include "zero_row.cuh"
++#include "glm_fp4_staging.cuh"
+ 
+ // KV cache IO: gather BI entries from global KV pool to smem.
+ //
+@@ -109,16 +110,19 @@
+                                                     uint64_t cache_policy = 0, PageGeom pg = {}) {
+   using KV = KVCacheTraits<MT>;
+   using IO = KVIOTraits<MT>;
+-  constexpr int COPY_BYTES = KV::KV_SMEM_COPY_BYTES;
++  constexpr int LEGACY_COPY_BYTES = KV::KV_SMEM_COPY_BYTES;
++  const int copy_bytes = MT == ModelType::GLM_NSA && kv_stride_bytes == flashinfer::sparse_mla_sm120::GLM_FP4_ROW_BYTES
++                             ? flashinfer::sparse_mla_sm120::GLM_FP4_ROPE_OFFSET
++                             : LEGACY_COPY_BYTES;
+   constexpr int SMEM_STRIDE = KV::KV_SMEM_STRIDE;
+   static_assert(TILE_BI <= TILE_IO_THREADS,
+                 "per-thread index staging assumes at most one candidate per IO thread");
+ 
+   if (io_tid == 0)
+-    flashinfer::sparse_mla_sm120::pipeline::BulkReady::expect(mbar, TILE_BI * COPY_BYTES);
++    flashinfer::sparse_mla_sm120::pipeline::BulkReady::expect(mbar, TILE_BI * copy_bytes);
+   if (io_tid >= TILE_BI) return;
+ 
+-  static_assert(COPY_BYTES <= SPARSE_MLA_ZERO_ROW_BYTES);
++  static_assert(LEGACY_COPY_BYTES <= SPARSE_MLA_ZERO_ROW_BYTES);
+   const bool valid = idx >= 0;
+   idx = valid ? idx : 0;
+ 
+@@ -135,9 +139,9 @@
+   }
+   src = valid ? src : sparse_mla_zero_row;
+   if constexpr (USE_L2_HINT)
+-    cp_async_bulk_g2s_l2hint(dst + io_tid * SMEM_STRIDE, src, COPY_BYTES, mbar, cache_policy);
++    cp_async_bulk_g2s_l2hint(dst + io_tid * SMEM_STRIDE, src, copy_bytes, mbar, cache_policy);
+   else
+-    cp_async_bulk_g2s(dst + io_tid * SMEM_STRIDE, src, COPY_BYTES, mbar);
++    cp_async_bulk_g2s(dst + io_tid * SMEM_STRIDE, src, copy_bytes, mbar);
+ }
+ 
+ // Warm L2 for a candidate row ahead of its gather; issued by IO threads idle
+@@ -170,10 +174,13 @@
+                             (size_t)(idx % pbs) * KV::SCALE_BYTES_PER_TOKEN;
+     prefetch_l2_line(footer);
+   }
++  const int prefetch_bytes = MT == ModelType::GLM_NSA && kv_stride_bytes == flashinfer::sparse_mla_sm120::GLM_FP4_ROW_BYTES
++                                 ? flashinfer::sparse_mla_sm120::GLM_FP4_ROW_BYTES
++                                 : IO::IO_STRIDE;
+   if constexpr (USE_L2_HINT)
+-    cp_async_bulk_prefetch_l2_hint(src, IO::IO_STRIDE, cache_policy);
++    cp_async_bulk_prefetch_l2_hint(src, prefetch_bytes, cache_policy);
+   else
+-    cp_async_bulk_prefetch_l2(src, IO::IO_STRIDE);
++    cp_async_bulk_prefetch_l2(src, prefetch_bytes);
+ }
+ 
+ // `idx` is the same per-thread staged value passed to io_bulk_gather_tile, so

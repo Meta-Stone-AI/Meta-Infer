@@ -1,0 +1,38 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/layers/cp/interleave.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/layers/cp/interleave.py
+@@ -502,6 +502,35 @@
+         from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
+ 
+         attention = self.attention
++        from sglang.srt.models.hy4_prefill_alignment import ARM
++        if "kv" in ARM.get() and self._kv is None:
++            from sglang.kernels.ops.kvcache.hy4_nvfp4_kv import pack_prefill_rows
++            from sglang.srt.mem_cache.memory_pool import KVWriteLoc
++            from sglang.srt.model_executor.forward_context import get_attn_backend
++            from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
++            from sglang.srt.models.hy4_alignment_extra import packed_kv_eligible
++
++            backend = get_attn_backend()
++            batch = self.forward_batch
++            if not get_is_capture_mode() and packed_kv_eligible(
++                backend, attention, batch, k_nope, k_pe, defer=defer_materialization
++            ):
++                packed = pack_prefill_rows(k_nope, k_pe)
++                if self._deferred is not None:
++                    topk, packed = indexer_with_cp_kv(
++                        attention.indexer, kv_local=packed, **self._deferred
++                    )
++                else:
++                    packed = get_cp_strategy().gather_kv_cache(packed, batch)
++                layer = attention.attn_mqa
++                backend.kv_layers.layer(layer.layer_id).store_mla(
++                    layer, KVWriteLoc.for_layer(batch, layer), packed, None
++                )
++                from sglang.srt.models.hy4_prefill_alignment import mark_path
++                mark_path("kv-packed-store")
++                attention._kv_cache_saved_early = True
++                return q_nope, q_pe, k_nope, k_pe, topk
++
+         if self._deferred is not None:
+             if defer_materialization:
+                 from sglang.kernels.ops.attention.utils import (

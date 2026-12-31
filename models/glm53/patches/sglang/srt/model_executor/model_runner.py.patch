@@ -1,0 +1,144 @@
+--- a/srt/model_executor/model_runner.py
++++ b/srt/model_executor/model_runner.py
+@@ -14,9 +14,11 @@
+ """ModelRunner runs the forward passes of the models."""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import contextlib
+ import inspect
++import os
+ import logging
+ import time
+ from dataclasses import dataclass
+@@ -1189,6 +1191,14 @@
+         self.attn_backend = backends.attn_backend
+         self.runner_ids.bind_and_verify_backends([self.attn_backend])
+ 
++        if (_mi_hy4 and not _mi_prefill and os.getenv("METAINFER_HY4_ENABLE_DCP4_OPTIMIZATIONS") == "1"
++            and get_parallel().dcp_enabled and not self.is_draft_worker
++            and not get_parallel().dcp_replicate_q_proj and torch.cuda.is_available()
++            and torch.cuda.get_device_capability()[0] == 12
++            and self.model_config.hf_config.model_type == 'hy_v4_vl'):
++            from sglang.srt.layers.dcp.comm import init_hy4_dcp_q_ipc
++            init_hy4_dcp_q_ipc(get_parallel().dcp_group)
++
+         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
+             self._prepare_replicated_q_proj()
+ 
+@@ -1600,14 +1610,30 @@
+         """Unload a lora adapter that was previously loaded during initialization or dynamic loading."""
+         return self.lora_manager.unload_lora_adapter(lora_ref)
+ 
+-    @property
+-    def logical_max_total_num_tokens(self):
+-        """Request-token capacity in logical tokens, not per-rank DCP rows."""
+-        return self.req_to_token_pool.schedulable_token_capacity(
+-            self.kv_cache_configurator.logical_token_capacity(
++    if _mi_hy4:
++        @property
++        def logical_max_total_num_tokens(self):
++            """Request-token capacity in logical tokens, not per-rank DCP rows."""
++            return self.req_to_token_pool.schedulable_token_capacity(
++                self.kv_cache_configurator.logical_token_capacity(
++                    max_total_num_tokens=self.max_total_num_tokens
++                )
++            )
++    else:
++        @property
++        def logical_max_total_num_tokens(self):
++            """Request-token capacity in logical tokens, not per-rank DCP rows."""
++            capacity = self.kv_cache_configurator.logical_token_capacity(
+                 max_total_num_tokens=self.max_total_num_tokens
+             )
+-        )
++            if self.enable_hisparse:
++                # HiSparse allocates request IDs from the host-backed logical pool.
++                # The target GPU pool is only the resident subset of those IDs.
++                try:
++                    capacity = self.token_to_kv_pool_allocator.size_full
++                except AttributeError as exc:
++                    raise RuntimeError("HiSparse allocator must expose logical capacity size_full") from exc
++            return self.req_to_token_pool.schedulable_token_capacity(capacity)
+ 
+     @property
+     def effective_logical_max_total_num_tokens(self):
+@@ -1666,27 +1692,57 @@
+             logger.info(f"Using draft model load_format: '{load_format}'")
+         return load_format
+ 
+-    def configure_kv_cache_dtype(self):
+-        spec_algorithm = getattr(self, "spec_algorithm", None)
+-        # Backends read this runner's own label, not get_model().kv_cache_dtype:
+-        # a draft runner does not publish its args, so that would be the target's.
+-        self.kv_cache_dtype_str, self.kv_cache_dtype = (
+-            kv_cache_dtype.configure_kv_cache_dtype(
+-                server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+-                quant_config=getattr(
+-                    getattr(self, "model", None), "quant_config", None
+-                ),
+-                model_dtype=getattr(self, "dtype", torch.bfloat16),
+-                is_draft_worker=getattr(self, "is_draft_worker", False),
+-                is_dflash=(
+-                    spec_algorithm.is_dflash_family()
+-                    if spec_algorithm is not None
+-                    else False
+-                ),
+-                speculative_draft_attention_backend=self.draft_attention_backend,
+-                speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
++    if _mi_hy4:
++        def configure_kv_cache_dtype(self):
++            spec_algorithm = getattr(self, "spec_algorithm", None)
++            # Backends read this runner's own label, not get_model().kv_cache_dtype:
++            # a draft runner does not publish its args, so that would be the target's.
++            self.kv_cache_dtype_str, self.kv_cache_dtype = (
++                kv_cache_dtype.configure_kv_cache_dtype(
++                    server_args_kv_cache_dtype=get_model().kv_cache_dtype,
++                    quant_config=getattr(
++                        getattr(self, "model", None), "quant_config", None
++                    ),
++                    model_dtype=getattr(self, "dtype", torch.bfloat16),
++                    is_draft_worker=getattr(self, "is_draft_worker", False),
++                    is_dflash=(
++                        spec_algorithm.is_dflash_family()
++                        if spec_algorithm is not None
++                        else False
++                    ),
++                    speculative_draft_attention_backend=self.draft_attention_backend,
++                    speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
++                )
+             )
+-        )
++    else:
++        def configure_kv_cache_dtype(self):
++            spec_algorithm = getattr(self, "spec_algorithm", None)
++            # Backends read this runner's own label, not get_model().kv_cache_dtype:
++            # a draft runner does not publish its args, so that would be the target's.
++            self.kv_cache_dtype_str, self.kv_cache_dtype = (
++                kv_cache_dtype.configure_kv_cache_dtype(
++                    server_args_kv_cache_dtype=get_model().kv_cache_dtype,
++                    quant_config=getattr(
++                        getattr(self, "model", None), "quant_config", None
++                    ),
++                    model_dtype=getattr(self, "dtype", torch.bfloat16),
++                    is_draft_worker=getattr(self, "is_draft_worker", False),
++                    is_dflash=(
++                        spec_algorithm.is_dflash_family()
++                        if spec_algorithm is not None
++                        else False
++                    ),
++                    speculative_draft_attention_backend=self.draft_attention_backend,
++                    speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
++                )
++            )
++
++            if (
++                self.kv_cache_dtype_str == "nvfp4"
++                and self.model_config.hf_config.model_type == "glm_moe_dsa"
++            ):
++                # Each token is a byte record including scales and BF16 RoPE.
++                self.kv_cache_dtype = torch.uint8
+ 
+     def _get_attention_backend(self, init_new_workspace: bool = False):
+         return get_attention_backend(

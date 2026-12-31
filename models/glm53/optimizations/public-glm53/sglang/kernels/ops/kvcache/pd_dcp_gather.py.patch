@@ -1,0 +1,36 @@
+--- a/sglang/kernels/ops/kvcache/pd_dcp_gather.py
++++ b/sglang/kernels/ops/kvcache/pd_dcp_gather.py
+@@ -1,4 +1,4 @@
+-from typing import Optional, Sequence
++from typing import Callable, Optional, Sequence
+ 
+ import torch
+ import triton
+@@ -37,6 +37,7 @@
+     pack: torch.Tensor,
+     token_item_lens: Sequence[int],
+     src_token_item_lens: Optional[Sequence[int]] = None,
++    metadata_factory: Optional[Callable] = None,
+ ) -> None:
+     if src_token_item_lens is None:
+         src_token_item_lens = token_item_lens
+@@ -60,7 +61,18 @@
+         metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
+         offset += n * item_len
+ 
+-    src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
++    if metadata_factory is None:
++        src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
++    else:
++        src_metadata = metadata_factory(metadata, pack.device)
++        if (
++            not isinstance(src_metadata, torch.Tensor)
++            or src_metadata.dtype != torch.int64
++            or src_metadata.device != pack.device
++            or src_metadata.numel() != len(metadata)
++            or not src_metadata.is_contiguous()
++        ):
++            raise ValueError("DCP metadata factory returned an incompatible tensor")
+     max_item_len = max(int(item_len) for item_len in token_item_lens)
+     grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
+     _copy_mla_rows_into_pack_kernel[grid](

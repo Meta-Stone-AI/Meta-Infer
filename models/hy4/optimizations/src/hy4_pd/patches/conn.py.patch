@@ -1,0 +1,55 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/mooncake/conn.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/disaggregation/mooncake/conn.py
+@@ -1981,10 +1981,48 @@
+                 if pack_buffer is not None:
+                     concurrent.futures.wait(futures)
+ 
+-        transfer_blocks = []
+-        for layer_params in layers_params:
+-            transfer_blocks.extend(set_transfer_blocks(*layer_params))
+-        ret = self._transfer_data(mooncake_session_id, transfer_blocks)
++        native = getattr(getattr(self.engine, "engine", None), "batch_transfer_sync_write_arrays", None)
++        if os.environ.get("METAINFER_HY4_ENABLE_MOONCAKE_DCP_ARRAYS") == "1" and callable(native) and layers_params:
++            from itertools import groupby
++            segments = []
++            for _, run in groupby(layers_params, key=lambda item: id(item[3])):
++                layers = list(run)
++                source_groups, target_groups = layers[0][3]
++                if not len(source_groups):
++                    continue
++                indices = np.fromiter((g[0] for g in source_groups), dtype=np.uint64)
++                target_indices = np.fromiter((g[0] for g in target_groups), dtype=np.uint64)
++                spans = np.fromiter(map(len, source_groups), dtype=np.uint64)
++                source, target, stride = np.asarray([l[:3] for l in layers], dtype=np.uint64).T
++                segments.append(((source[:, None]+stride[:, None]*indices).ravel(),
++                                 (target[:, None]+stride[:, None]*target_indices).ravel(),
++                                 (stride[:, None]*spans).ravel()))
++            if segments:
++                arrays = segments[0] if len(segments)==1 else tuple(np.concatenate(v) for v in zip(*segments))
++                if not getattr(self, "_dcp_vector_seen", False):
++                    original = [t for layer in layers_params for t in set_transfer_blocks(*layer)]
++                    assert all(np.array_equal(v, ref) for v, ref in zip(arrays,np.asarray(original,dtype=np.uint64).T))
++                    self._dcp_vector_seen = True
++                    logger.info("DCP vector verified blocks=%d segments=%d bytes=%d", len(arrays[0]),len(segments),int(arrays[2].sum()))
++                try:
++                    ret = native(mooncake_session_id, *arrays)
++                except Exception:
++                    # Match batch_transfer_sync: report failure to the worker
++                    # that owns session and room state. Never replay a write
++                    # that may have partially reached the peer.
++                    logger.warning(
++                        "Mooncake array transfer failed for session %s",
++                        mooncake_session_id,
++                        exc_info=True,
++                    )
++                    ret = -1
++            else:
++                ret = 0
++        else:
++            transfer_blocks = []
++            for layer_params in layers_params:
++                transfer_blocks.extend(set_transfer_blocks(*layer_params))
++            ret = self._transfer_data(mooncake_session_id, transfer_blocks)
+         if ret != 0 or not sliced_draft_params:
+             return ret
+         return process_sliced_draft(sliced_draft_params)

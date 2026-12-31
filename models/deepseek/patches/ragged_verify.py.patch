@@ -1,0 +1,13 @@
+--- a/srt/speculative/ragged_verify.py
++++ b/srt/speculative/ragged_verify.py
+@@ -18,6 +18,10 @@
+ 
+ def read_ragged_verify_mode() -> RaggedVerifyMode:
+     value = envs.SGLANG_RAGGED_VERIFY_MODE.get()
++    import os
++    if int(os.environ.get('METAINFER_DSV41_PACK_VERIFY','0')):
++        assert value in ('static','compact')
++        value = 'compact' 
+     for mode in RaggedVerifyMode:
+         if value == mode.value:
+             return mode

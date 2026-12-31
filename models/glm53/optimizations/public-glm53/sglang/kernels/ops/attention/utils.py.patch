@@ -1,0 +1,32 @@
+--- a/sglang/kernels/ops/attention/utils.py
++++ b/sglang/kernels/ops/attention/utils.py
+@@ -1,6 +1,10 @@
+ import torch
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
++from sglang.srt.layers.attention.glm53_prefill import (
++    QPREP_DIRECT as _GLM53_QPREP_DIRECT,
++    reuse_direct_q,
++)
+ from sglang.srt.utils import is_cuda
+ 
+ _is_cuda = is_cuda()
+@@ -155,6 +159,18 @@
+ 
+ 
+ def concat_mla_absorb_q_general(q_nope, q_rope):
++    if (
++        _GLM53_QPREP_DIRECT
++        and q_nope.ndim == 3
++        and q_nope.shape[-1] == 512
++        and q_nope.stride() == (q_nope.shape[1] * 576, 576, 1)
++    ):
++        packed = reuse_direct_q(q_nope, q_rope)
++        if packed is not None:
++            return packed
++        # Ownership can be lost through a new view or backend transform.
++        # torch.cat supports the padded strided layout in that fallback.
++        return torch.cat([q_nope, q_rope], dim=-1)
+     if _is_cuda and q_nope.shape[-1] == 512 and q_rope.shape[-1] == 64:
+         return concat_mla_absorb_q(q_nope, q_rope)
+     else:

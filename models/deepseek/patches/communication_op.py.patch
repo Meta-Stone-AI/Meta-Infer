@@ -1,0 +1,15 @@
+--- a/srt/distributed/communication_op.py
++++ b/srt/distributed/communication_op.py
+@@ -20,6 +20,12 @@
+ 
+ def tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
+     """All-reduce the input tensor across model parallel group."""
++    if input_.numel() >= 8 * 1024 * 1024:
++        from sglang.srt.layers.dsv41_cp_fp8_collectives import all_reduce
++
++        summed = all_reduce(input_, get_tp_group())
++        if summed is not None:
++            return summed
+     return get_tp_group().all_reduce(input_)
+ 
+ 

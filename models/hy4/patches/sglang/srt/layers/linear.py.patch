@@ -1,0 +1,210 @@
+--- a/srt/layers/linear.py
++++ b/srt/layers/linear.py
+@@ -3,6 +3,7 @@
+ """Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/linear.py"""
+ 
+ from __future__ import annotations
++from mi_runtime import HY4 as _mi_hy4, PREFILL as _mi_prefill
+ 
+ import itertools
+ import logging
+@@ -290,6 +291,14 @@
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         raise NotImplementedError
++
++    if _mi_hy4:
++        def _scale_block_size(self) -> list[int]:
++            # A mixed-precision compressed-tensors config publishes no config-wide
++            # block size; its block-FP8 scheme records this layer's own.
++            return (
++                self.quant_method.quant_config.weight_block_size or self.weight_block_size
++            )
+ 
+ 
+ class ReplicatedLinear(LinearBase):
+@@ -967,7 +976,10 @@
+         Handle block-wise scale loading for MergedColumnParallelLinear.
+         Similar to QKVParallelLinear._load_qkv_block_scale, but for merged column layers.
+         """
+-        weight_block_size = self.quant_method.quant_config.weight_block_size
++        if _mi_hy4:
++            weight_block_size = self._scale_block_size()
++        else:
++            weight_block_size = self.quant_method.quant_config.weight_block_size
+         block_n, _ = weight_block_size[0], weight_block_size[1]
+         block_n = 1 if getattr(param, "format_ue8m0", False) else block_n
+ 
+@@ -1067,19 +1079,34 @@
+ 
+         assert loaded_shard_id < len(self.output_sizes)
+ 
+-        if isinstance(param, BlockQuantScaleParameter):
+-            weight_block_size = self.quant_method.quant_config.weight_block_size
+-            raw_block_n, _ = weight_block_size[0], weight_block_size[1]
+-            block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
+-            shard_offset = (
+-                (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) // block_n
+-            ) // tp_size
+-            shard_size = (
+-                (self.output_sizes[loaded_shard_id] + block_n - 1) // block_n // tp_size
+-            )
++        if _mi_hy4:
++            if isinstance(param, BlockQuantScaleParameter):
++                weight_block_size = self._scale_block_size()
++                raw_block_n, _ = weight_block_size[0], weight_block_size[1]
++                block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
++                shard_offset = (
++                    (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) // block_n
++                ) // tp_size
++                shard_size = (
++                    (self.output_sizes[loaded_shard_id] + block_n - 1) // block_n // tp_size
++                )
++            else:
++                shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
++                shard_size = self.output_sizes[loaded_shard_id] // tp_size
+         else:
+-            shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
+-            shard_size = self.output_sizes[loaded_shard_id] // tp_size
++            if isinstance(param, BlockQuantScaleParameter):
++                weight_block_size = self.quant_method.quant_config.weight_block_size
++                raw_block_n, _ = weight_block_size[0], weight_block_size[1]
++                block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
++                shard_offset = (
++                    (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) // block_n
++                ) // tp_size
++                shard_size = (
++                    (self.output_sizes[loaded_shard_id] + block_n - 1) // block_n // tp_size
++                )
++            else:
++                shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
++                shard_size = self.output_sizes[loaded_shard_id] // tp_size
+ 
+         param.load_merged_column_weight(
+             loaded_weight=loaded_weight,
+@@ -1258,36 +1285,68 @@
+                 )
+             self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+ 
+-    def _load_qkv_block_scale(
+-        self, param: BasevLLMParameter, loaded_weight: torch.Tensor
+-    ):
+-        block_n, _ = self.quant_method.quant_config.weight_block_size
+-        q_size = self.total_num_heads * self.head_size // block_n
+-        k_size = self.total_num_kv_heads * self.head_size // block_n
+-        v_size = self.total_num_kv_heads * self.v_head_size // block_n
+-        shard_offsets = [
+-            # (shard_id, shard_offset, shard_size)
+-            ("q", 0, q_size),
+-            ("k", q_size, k_size),
+-            ("v", q_size + k_size, v_size),
+-        ]
+-        kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
+-        tp_rank, _ = get_group_rank_size(self.tp_group)
+-        for shard_id, shard_offset, shard_size in shard_offsets:
+-            loaded_weight_shard = loaded_weight.narrow(
+-                param.output_dim, shard_offset, shard_size
+-            )
+-            rank_shard_offset = self._get_shard_offset_mapping(shard_id) // block_n
+-            rank_shard_size = self._get_shard_size_mapping(shard_id) // block_n
+-            param.load_qkv_weight(
+-                loaded_weight=loaded_weight_shard,
+-                num_heads=self.num_kv_head_replicas,
+-                shard_id=shard_id,
+-                shard_offset=rank_shard_offset,
+-                shard_size=rank_shard_size,
+-                tp_rank=(tp_rank if shard_id == "q" else kv_tp_rank),
+-                use_presharded_weights=self.use_presharded_weights,
+-            )
++    if _mi_hy4:
++        def _load_qkv_block_scale(
++            self, param: BasevLLMParameter, loaded_weight: torch.Tensor
++        ):
++            block_n, _ = self._scale_block_size()
++            q_size = self.total_num_heads * self.head_size // block_n
++            k_size = self.total_num_kv_heads * self.head_size // block_n
++            v_size = self.total_num_kv_heads * self.v_head_size // block_n
++            shard_offsets = [
++                # (shard_id, shard_offset, shard_size)
++                ("q", 0, q_size),
++                ("k", q_size, k_size),
++                ("v", q_size + k_size, v_size),
++            ]
++            kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
++            tp_rank, _ = get_group_rank_size(self.tp_group)
++            for shard_id, shard_offset, shard_size in shard_offsets:
++                loaded_weight_shard = loaded_weight.narrow(
++                    param.output_dim, shard_offset, shard_size
++                )
++                rank_shard_offset = self._get_shard_offset_mapping(shard_id) // block_n
++                rank_shard_size = self._get_shard_size_mapping(shard_id) // block_n
++                param.load_qkv_weight(
++                    loaded_weight=loaded_weight_shard,
++                    num_heads=self.num_kv_head_replicas,
++                    shard_id=shard_id,
++                    shard_offset=rank_shard_offset,
++                    shard_size=rank_shard_size,
++                    tp_rank=(tp_rank if shard_id == "q" else kv_tp_rank),
++                    use_presharded_weights=self.use_presharded_weights,
++                )
++    else:
++        def _load_qkv_block_scale(
++            self, param: BasevLLMParameter, loaded_weight: torch.Tensor
++        ):
++            block_n, _ = self.quant_method.quant_config.weight_block_size
++            q_size = self.total_num_heads * self.head_size // block_n
++            k_size = self.total_num_kv_heads * self.head_size // block_n
++            v_size = self.total_num_kv_heads * self.v_head_size // block_n
++            shard_offsets = [
++                # (shard_id, shard_offset, shard_size)
++                ("q", 0, q_size),
++                ("k", q_size, k_size),
++                ("v", q_size + k_size, v_size),
++            ]
++            kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
++            tp_rank, _ = get_group_rank_size(self.tp_group)
++            for shard_id, shard_offset, shard_size in shard_offsets:
++                loaded_weight_shard = loaded_weight.narrow(
++                    param.output_dim, shard_offset, shard_size
++                )
++                rank_shard_offset = self._get_shard_offset_mapping(shard_id) // block_n
++                rank_shard_size = self._get_shard_size_mapping(shard_id) // block_n
++                param.load_qkv_weight(
++                    loaded_weight=loaded_weight_shard,
++                    num_heads=self.num_kv_head_replicas,
++                    shard_id=shard_id,
++                    shard_offset=rank_shard_offset,
++                    shard_size=rank_shard_size,
++                    tp_rank=(tp_rank if shard_id == "q" else kv_tp_rank),
++                    use_presharded_weights=self.use_presharded_weights,
++                )
+ 
+     def weight_loader_v2(
+         self,
+@@ -1326,12 +1385,20 @@
+         shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
+         shard_size = self._get_shard_size_mapping(loaded_shard_id)
+ 
+-        if isinstance(param, BlockQuantScaleParameter):
+-            weight_block_size = self.quant_method.quant_config.weight_block_size
+-            raw_block_n, _ = weight_block_size[0], weight_block_size[1]
+-            block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
+-            shard_offset = (shard_offset + block_n - 1) // block_n
+-            shard_size = (shard_size + block_n - 1) // block_n
++        if _mi_hy4:
++            if isinstance(param, BlockQuantScaleParameter):
++                weight_block_size = self._scale_block_size()
++                raw_block_n, _ = weight_block_size[0], weight_block_size[1]
++                block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
++                shard_offset = (shard_offset + block_n - 1) // block_n
++                shard_size = (shard_size + block_n - 1) // block_n
++        else:
++            if isinstance(param, BlockQuantScaleParameter):
++                weight_block_size = self.quant_method.quant_config.weight_block_size
++                raw_block_n, _ = weight_block_size[0], weight_block_size[1]
++                block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
++                shard_offset = (shard_offset + block_n - 1) // block_n
++                shard_size = (shard_size + block_n - 1) // block_n
+ 
+         kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
+         tp_rank, _ = get_group_rank_size(self.tp_group)

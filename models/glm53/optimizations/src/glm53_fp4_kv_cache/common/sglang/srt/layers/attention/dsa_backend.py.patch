@@ -1,0 +1,17 @@
+--- a/srt/layers/attention/dsa_backend.py
++++ b/srt/layers/attention/dsa_backend.py
+@@ -2267,11 +2267,12 @@
+                     if not layer.is_cross_attention
+                     else forward_batch.encoder_out_cache_loc
+                 )
++                rope_offset = self.kv_cache_dim - 128
+                 self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                     layer,
+                     cache_loc,
+-                    k if packed_kv is None else packed_kv[..., :528],
+-                    k_rope if packed_kv is None else packed_kv[..., 528:],
++                    k if packed_kv is None else packed_kv[..., :rope_offset],
++                    k_rope if packed_kv is None else packed_kv[..., rope_offset:],
+                     **({} if packed_kv is None else {"prequantized": True}),
+                 )
+ 

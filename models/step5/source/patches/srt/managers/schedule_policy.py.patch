@@ -1,0 +1,45 @@
+--- a/srt/managers/schedule_policy.py
++++ b/srt/managers/schedule_policy.py
+@@ -464,6 +464,8 @@
+                         waiting_queue, self.priority_sign
+                     )
+             elif isinstance(policy, CacheAwarePolicy):
++                # Load reporting reads matched-token counts for the entire queue.
++                # Limit SPF sorting only, never the prefix-matching pass.
+                 temporary_deprioritized = self._compute_prefix_matches(
+                     waiting_queue, policy
+                 )
+@@ -478,11 +480,20 @@
+                         waiting_queue, temporary_deprioritized, processed_tokens
+                     )
+                 elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
++                    head_only = (
++                        len(waiting_queue) > 8
++                        and get_disagg().disaggregation_mode == "prefill"
++                        and not self.enable_priority_scheduling
++                        and all(not r.output_ids for r in waiting_queue)
++                    )
++                    candidates = waiting_queue[:8] if head_only else waiting_queue
+                     self._sort_by_shortest_prefill(
+-                        waiting_queue,
++                        candidates,
+                         temporary_deprioritized,
+                         processed_tokens=processed_tokens,
+                     )
++                    if head_only:
++                        waiting_queue[:8] = candidates
+                     self._shortest_prefill_calls += 1
+                     if waiting_queue and self._shortest_prefill_calls % 128 == 1:
+                         logger.info(
+@@ -752,7 +763,10 @@
+         # share a prefix, only one runs, so the shared prefix is computed once.
+         candidates = []
+         for r in waiting_queue:
+-            prefix_ids = r.origin_input_ids + r.output_ids
++            if not r.output_ids and policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
++                prefix_ids = r.origin_input_ids
++            else:
++                prefix_ids = r.origin_input_ids + r.output_ids
+             match_kv_cache(r, self.tree_cache, prefix_ids)
+             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.

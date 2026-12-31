@@ -1,0 +1,21 @@
+--- a/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
++++ b/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
+@@ -152,6 +152,18 @@
+     pool_label: str = "kv",
+ ):
+     host_input = kv_pool.get_device_pool_infos()[0].buffer_info
++    from mi_runtime import MODEL, ROLE
++    if MODEL == "step5" and ROLE == "prefill" and pool_label == "full":
++        import msgspec
++        from sglang.srt.mem_cache.step5_kv_pool import _Step5QuantizedFullKVPool
++        if isinstance(kv_pool, _Step5QuantizedFullKVPool):
++            # _Step5SwaStrategy registers K/V scales as independent page sidecars.
++            # Only the host payload view excludes scales, never the device descriptor.
++            if host_input.scales is None or host_input.scales.layout.value != "token":
++                raise ValueError("Step5 expects token scales for its two host sidecars")
++            host_input = msgspec.structs.replace(host_input, scales=None,
++                head_dim=host_input.buffers.k[0].shape[-1],
++                v_head_dim=host_input.buffers.v[0].shape[-1])
+     use_mla = isinstance(host_input, MLABufferInfo)
+     if use_mla:
+         kv_host_pool_cls, mha_kwargs = MLATokenToKVPoolHost, {}

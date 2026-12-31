@@ -1,0 +1,91 @@
+--- a/opt/meta-infer/hy4-prefill/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/opt/meta-infer/hy4-prefill/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -1897,7 +1897,13 @@
+         token_to_batch_idx = metadata.get_token_to_batch_idx()
+         q_offset = ks.shape[0]
+         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
++        from sglang.srt.models.hy4_prefill_alignment import ARM
++        from sglang.srt.models.hy4_prefill_alignment import mark_path
++        aligned_indexer = "indexer" in ARM.get()
++        if aligned_indexer and not self.logits_with_pp_recv and 98304 <= max_seq_len < 524288:
++            mark_path("indexer-threshold")
+         control = os.environ.get("METAINFER_HY4_PREFILL_FUSED_INDEXER_CONTROL_FILE")
++        singleton = aligned_indexer and batch_size == forward_batch.batch_size == 1
+         if (
+             os.environ.get("METAINFER_HY4_ENABLE_PREFILL_FUSED_INDEXER") == "1"
+             and (not control or os.path.isfile(control))
+@@ -1909,10 +1915,11 @@
+             and isinstance(metadata, DSAIndexerMetadata)
+             and metadata.dcp_size == 1
+             and metadata.topk_backend.is_sgl_kernel()
+-            and metadata.topk_transform_method.name == "PAGED"
++            and (metadata.topk_transform_method.name == "PAGED"
++                 or (singleton and metadata.force_unfused_topk))
+             and metadata.attn_metadata.indexer_logical_page_table is None
+             and 1 <= batch_size <= 8
+-            and max_seq_len >= 98304
++            and max_seq_len >= (524288 if aligned_indexer and not self.logits_with_pp_recv else 98304)
+             and q_offset >= 128
+             and self.index_topk == 2048
+             and self.num_init_tokens == self.num_local_tokens == 0
+@@ -1930,28 +1937,38 @@
+             if (
+                 cp_size in (2, 4)
+                 and isinstance(get_cp_strategy(), InterleaveCPStrategy)
+-                and len(counts) == batch_size
+-                and min(counts) > 0
+-                and sum(counts) == q_offset
+                 and seq_len_sum == k_offset
+-                and attn.cu_seqlens_q.numel() == batch_size + 1
+-                and attn.cu_seqlens_k.numel() == batch_size + 1
+                 and token_to_batch_idx.numel() == q_offset
++                and (singleton or (
++                    len(counts) == batch_size and min(counts) > 0
++                    and sum(counts) == q_offset
++                    and attn.cu_seqlens_q.numel() == batch_size + 1
++                    and attn.cu_seqlens_k.numel() == batch_size + 1
++                ))
+             ):
+                 from sglang.srt.layers.attention.dsa.fused_sm120._api import (
+                     dsa_indexer_det_topk,
+                 )
+ 
+-                first_rows = attn.cu_seqlens_q[:-1].long()
++                if singleton:
++                    mark_path("indexer-singleton")
++                    cu_q = ks.new_tensor([0, q_offset])
++                    cu_k = ks.new_tensor([0, k_offset])
++                    offsets = (ke[:1] - ks[:1] - 1).long()
++                else:
++                    cu_q = attn.cu_seqlens_q
++                    cu_k = attn.cu_seqlens_k
++                    first_rows = cu_q[:-1].long()
++                    offsets = (ke[first_rows] - ks[first_rows] - 1).long()
+                 out = topk_result[:q_offset]
+                 dsa_indexer_det_topk(
+                     q_fp8[:q_offset],
+                     k_fp8,
+                     weights[:q_offset],
+-                    attn.cu_seqlens_q,
+-                    attn.cu_seqlens_k,
++                    cu_q,
++                    cu_k,
+                     k_scale=k_scale,
+-                    q_causal_offsets=(ke[first_rows] - ks[first_rows] - 1).long(),
++                    q_causal_offsets=offsets,
+                     query_stride=cp_size,
+                     reserved_sms=int(self.logits_with_pp_recv),
+                     top_k=self.index_topk,
+@@ -2117,6 +2134,12 @@
+             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
+             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
+             max_rows = min(max_rows, q_offset)
++            if (aligned_indexer and k_offset >= 32768 and not bf16_logits
++                    and q_fp8.shape[1:] == (32, 128)
++                    and torch.cuda.get_device_capability(device) == (12, 0)):
++                sms = torch.cuda.get_device_properties(device).multi_processor_count
++                mark_path("indexer-wave-limit")
++                max_rows = min(max_rows, 1024, 4 * max(1, sms - int(self.logits_with_pp_recv)))
+ 
+         global_topk_offset = metadata.attn_metadata.topk_indices_offset
+         cu_seqlens_q_full = None

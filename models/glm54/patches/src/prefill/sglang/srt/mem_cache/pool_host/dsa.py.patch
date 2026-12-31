@@ -1,0 +1,35 @@
+--- a/sglang/srt/mem_cache/pool_host/dsa.py
++++ b/sglang/srt/mem_cache/pool_host/dsa.py
+@@ -152,6 +152,24 @@
+         self.indexer_page_stride_size = (
+             buffer_info.kernel_page_bytes // buffer_info.page_size
+         ) * transfer_page_size
++        if __import__("os").environ.get("METAINFER_GLM54_ENABLE_DCP_HOST_CACHE") == "1" and buffers:
++            # A replicated draft allocation row contains four contiguous 64-token kernel pages.
++            if buffer_info.page_size == 256 and buffer_info.kernel_page_size == 64:
++                if transfer_page_size != 256 or self.dcp_size != 1 or buffer_info.page_bytes != 33792:
++                    raise ValueError("unexpected replicated index geometry")
++                self.indexer_page_stride_size = buffer_info.page_bytes
++            if self.indexer_page_stride_size != buffers[0].shape[1]:
++                raise ValueError(
++                    f"index stride mismatch {self.indexer_page_stride_size} {buffers[0].shape} {transfer_page_size}"
++                )
++            print(
++                "GLM54_HC index verified",
++                self.layer_num,
++                self.indexer_page_stride_size,
++                transfer_page_size,
++                num_host_pages,
++                flush=True,
++            )
+         self._initialize_host_buffers()
+ 
+     def _initialize_host_buffers(self):
+@@ -411,6 +429,7 @@
+                     )
+             elif self.layout in ("page_first", "page_unified"):
+                 transfer_kv_per_layer_mla_pf_lf(
++                    block_quota=64,
+                     src=self.index_k_with_scale_buffer,
+                     dst=self.packed_device_index_buffers[host_layer_id],
+                     src_indices=host_page_indices,

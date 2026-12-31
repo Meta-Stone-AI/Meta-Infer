@@ -1,0 +1,90 @@
+--- a/srt/disaggregation/common/conn.py
++++ b/srt/disaggregation/common/conn.py
+@@ -4,6 +4,7 @@
+ import concurrent.futures
+ import dataclasses
+ import logging
++import os
+ import threading
+ import time
+ from collections import defaultdict
+@@ -106,6 +107,30 @@
+     return session
+ 
+ 
++def _kv_cache_dtype_for_transfer(args, is_mla_backend: bool) -> str:
++    if os.getenv("METAINFER_HY4_ENABLE_NVFP4_MLA_KV") != "1":
++        return args.kv_cache_dtype_str
++
++    # P and D register target buffers first and append the draft buffers.
++    # Each registered MLA target item is one page of actual pool storage.
++    target_count = len(args.kv_item_lens) - args.num_draft_entries
++    target_page_bytes = set(args.kv_item_lens[:max(0, target_count)])
++    expected_page_bytes = 432 * args.page_size
++    if (
++        not is_mla_backend
++        or args.kv_cache_dtype_str != "fp8_e4m3"
++        or target_page_bytes != {expected_page_bytes}
++    ):
++        raise RuntimeError(
++            "METAINFER_HY4_ENABLE_NVFP4_MLA_KV=1 requires 432-byte packed target MLA KV "
++            "before PD registration; "
++            f"got dtype={args.kv_cache_dtype_str}, mla={is_mla_backend}, "
++            f"target page bytes={sorted(target_page_bytes)}, "
++            f"expected page bytes={expected_page_bytes}."
++        )
++    return "hy4_nvfp4_mla_432"
++
++
+ class KVTransferError(Exception):
+     def __init__(
+         self,
+@@ -361,7 +386,7 @@
+             get_disagg().disaggregation_max_top_logprobs_num
+             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+         )
+-        self.kv_cache_dtype_str = args.kv_cache_dtype_str
++        self.kv_cache_dtype_str = _kv_cache_dtype_for_transfer(args, is_mla_backend)
+         self.kv_layout = args.kv_layout
+         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
+         self.spec_kv_layout = get_spec_kv_layout(args)
+@@ -1621,9 +1646,19 @@
+                 raise RuntimeError(
+                     "PD decode DCP requires an MLA or hybrid-MLA KV pool."
+                 )
+-            if info.attn_cp_size != 1:
++            replicated_hyv4_cp = (
++                os.getenv("METAINFER_HY4_ENABLE_REPLICATED_PD_CP") == "1"
++                and self.is_mla_backend
++                and not self.is_hybrid_mla_backend
++                and StateType.DSA in self.kv_args.state_types
++                and info.attn_cp_size == 4
++                and not info.enable_dsa_cache_layer_split
++                and not info.enable_kv_cache_sharding
++                and not self.enable_all_cp_ranks_for_transfer
++            )
++            if info.attn_cp_size != 1 and not replicated_hyv4_cp:
+                 raise RuntimeError(
+-                    "PD decode DCP currently requires prefill attention CP=1, "
++                    "PD decode DCP requires a CP1 prefill or qualified replicated CP4, "
+                     f"got {info.attn_cp_size}."
+                 )
+             if info.enable_kv_cache_sharding:
+@@ -2518,6 +2553,8 @@
+         state_indices: Optional[List] = None,
+         num_kv_tokens: Optional[int] = None,
+         indices_event: Optional[object] = None,
++        *,
++        omit_aux: bool = False,
+     ):
+         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+             return
+@@ -2543,7 +2580,7 @@
+             kv_indices,
+             index_slice,
+             is_last_chunk,
+-            aux_index=self.aux_index if is_last_chunk else None,
++            aux_index=self.aux_index if is_last_chunk and not omit_aux else None,
+             state_indices=state_indices if is_last_chunk else None,
+             num_kv_tokens=num_kv_tokens,
+             wait_event=wait_event,

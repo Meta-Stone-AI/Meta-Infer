@@ -1,0 +1,108 @@
+--- a/sglang/srt/models/deepseek_v2.py
++++ b/sglang/srt/models/deepseek_v2.py
+@@ -229,6 +229,10 @@
+     _is_xpu,
+     is_wint4afp8_or_wint4a16_config,
+ )
++from sglang.srt.models.glm54_online_fp8 import (
++    attention_config as online_attention_fp8_config,
++    shared_config as online_shared_fp8_config,
++)
+ from sglang.srt.models.utils import configure_dflash_capture, is_non_idle_and_non_empty
+ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+ from sglang.srt.runtime_context import (
+@@ -343,6 +347,11 @@
+     return q, scale
+ 
+ 
++import os as _glm54_os
++
++_GLM54_SILU = _glm54_os.getenv("METAINFER_GLM54_DECODE_SILU_FP8_MODE", "0")
++
++
+ class DeepseekV2MLP(nn.Module):
+     def __init__(
+         self,
+@@ -506,6 +515,39 @@
+                 x = (x, None, y)
+ 
+             gate_up, _ = self.gate_up_proj(x)
++
++        if (
++            _GLM54_SILU in ("1", "check")
++            and _is_cuda
++            and self.swiglu_limit is None
++            and self.allow_fused_down
++            and self.down_proj.input_is_parallel
++            and not self.down_proj.reduce_results
++            and not get_forward().sp_active
++            and isinstance(gate_up, torch.Tensor)
++            and gate_up.ndim == 2
++            and gate_up.dtype == torch.bfloat16
++            and gate_up.is_cuda
++            and 0 < gate_up.shape[0] <= 64
++            and gate_up.shape[1] == 512
++            and gate_up.is_contiguous()
++            and gate_up.data_ptr() % 16 == 0
++            and isinstance(self.down_proj.quant_method, Fp8LinearMethod)
++            and not self.down_proj.quant_method.block_quant
++            and not self.down_proj.quant_method.use_marlin
++            and not self.down_proj.quant_method.use_mxfp8
++            and self.down_proj.bias is None
++            and getattr(self.down_proj, "input_scale", None) is None
++            and self.down_proj.weight.shape == (256, 6144)
++            and self.down_proj.weight.dtype == torch.float8_e4m3fn
++            and self.down_proj.weight_scale.numel() == 6144
++            and not get_lora().enable_lora
++            and not get_lora().lora_paths
++            and not get_exec().deterministic.enable_deterministic_inference
++        ):
++            from metainfer_glm54.silu_quantize_fp8 import apply as _glm54_shared
++
++            return _glm54_shared(self, gate_up, _GLM54_SILU == "check")
+ 
+         if _is_sail and self.allow_fused_down:
+             # Imported here so that no other platform loads the SAIL package.
+@@ -1076,11 +1118,14 @@
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
+             )
++            _shared_quant_config = online_shared_fp8_config()
++            if _shared_quant_config is None:
++                _shared_quant_config = quant_config
+             self.shared_experts = DeepseekV2MLP(
+                 hidden_size=config.hidden_size,
+                 intermediate_size=intermediate_size,
+                 hidden_act=config.hidden_act,
+-                quant_config=quant_config,
++                quant_config=_shared_quant_config,
+                 reduce_results=False,
+                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                 enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
+@@ -3521,7 +3566,7 @@
+             self.num_heads * self.v_head_dim,
+             self.hidden_size,
+             bias=False,
+-            quant_config=quant_config,
++            quant_config=self._get_online_prefill_o_proj_quant_config(quant_config),
+             reduce_results=reduce_results,
+             prefix=add_prefix("o_proj", prefix),
+             parallel_group="attn_tp",
+@@ -3988,7 +4033,17 @@
+         return q.view(-1, self.num_local_heads, self.qk_head_dim)
+ 
+     @staticmethod
++    def _get_online_prefill_o_proj_quant_config(quant_config):
++        online_fp8 = online_attention_fp8_config()
++        if online_fp8 is not None:
++            return online_fp8
++        return quant_config
++
++    @staticmethod
+     def _get_q_b_proj_quant_config(quant_config):
++        online_fp8 = online_attention_fp8_config()
++        if online_fp8 is not None:
++            return online_fp8
+         if envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.get():
+             # refer to real DeepSeek V3 quant config
+             return Fp8Config(
